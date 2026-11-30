@@ -23,6 +23,8 @@ from sglang.kernels.ops.speculative.dspark.markov_sample import (
 )
 
 _BLOCK = 4096
+# Six stats per row, padded to 32 bytes so the NVLink gather can push the rows.
+_STATS = tl.constexpr(8)
 _ACCEPT_STEP, _BONUS_STEP = tl.constexpr(0xFFFFFFFE), tl.constexpr(0xFFFFFFFF)
 
 
@@ -90,7 +92,7 @@ def _stats_kernel(
         d_m, d_s = _fold(d_m, d_s, d * inv_t)
     x = tl.load(CAND + r + 1, has_x, -1) - START
     own = has_x & (x >= 0) & (x < WIDTH)
-    out = STATS + r * 6
+    out = STATS + r * _STATS
     tl.store(out, t_m)
     tl.store(out + 1, t_s)
     tl.store(out + 2, tl.load(target + x, own, -float("inf")).to(tl.float32) * inv_t)
@@ -138,7 +140,7 @@ def _accept_kernel(
     slot = tl.arange(0, SLOTS_P2)
     rank = tl.arange(0, WORLD_P2)
     mask = (slot < SLOTS)[:, None] & (rank < WORLD)[None, :]
-    stats = STATS + (rank[None, :] * BS * SLOTS + b * SLOTS + slot[:, None]) * 6
+    stats = STATS + (rank[None, :] * BS * SLOTS + b * SLOTS + slot[:, None]) * _STATS
     t_m, t_s = _merge(
         tl.load(stats, mask, -float("inf")), tl.load(stats + 1, mask, 0.0)
     )
@@ -223,7 +225,7 @@ def accept_sampling_sharded(
     parts = triton.cdiv(padded, _BLOCK)
 
     # Per row, target then draft: (max logit, sum-exp, drafted token's logit)
-    stats = torch.empty((bs * slots, 6), dtype=torch.float32, device=device)
+    stats = torch.empty((bs * slots, _STATS.value), dtype=torch.float32, device=device)
     _stats_kernel[(bs * slots,)](
         target_logits,
         draft_logits,

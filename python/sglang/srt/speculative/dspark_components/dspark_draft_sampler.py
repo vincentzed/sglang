@@ -103,7 +103,7 @@ class DsparkDraftSampler:
             )
         self.greedy_draft = greedy_draft
         self.sharded_accept = sharded_accept
-        self._noise = noise
+        self.noise = noise
         self._tp_sync = tp_sync
         self.sampling_params_table = sampling_params_table
         self._force_greedy = ForceGreedy(device)
@@ -122,7 +122,7 @@ class DsparkDraftSampler:
             gamma=self.gamma,
             max_bs=self.max_bs,
             greedy_draft=self.greedy_draft,
-            noise=self._noise,
+            noise=self.noise,
             draft_tokens=self.out,
             step_temperatures=self.params.step_temperatures,
             # Temperature-0 rows may be left unwritten, while mixed accept still
@@ -250,7 +250,7 @@ class DsparkDraftSampler:
             anchor_tokens=anchor,
             draft_hidden=sample_hidden,
             step_temperatures=self.params.step_temperatures[:bs],
-            noise=self._noise,
+            noise=self.noise,
             tp_sync=self._tp_sync,
             logits_out=None
             if self.greedy_draft

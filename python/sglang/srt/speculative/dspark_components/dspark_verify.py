@@ -28,7 +28,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     build_ring_commit_inject_layout,
     scatter_compact_to_strided_into,
 )
-from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
+from sglang.kernels.ops.speculative.dspark.sharded_accept import (
     accept_sampling_sharded,
 )
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (

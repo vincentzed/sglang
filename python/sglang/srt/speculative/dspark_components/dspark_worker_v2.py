@@ -9,6 +9,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -104,7 +105,6 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import (
     is_cuda,
     is_cuda_alike,
-    is_hip,
     is_npu,
 )
 from sglang.srt.utils.device import async_h2d
@@ -426,11 +426,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
         self._sharded_accept = (
-            is_hip()
+            is_cuda_alike()
             and not self._greedy_draft
             and self._acceptance_estimator is None
             and markov_head is not None
             and markov_head.vocab_shard is not None
+            # The megakernel draft writes whole-vocab step logits.
+            and megakernel_draft_sampler(self.draft_model) is None
         )
         if self._sharded_accept and self._target_tp_rank == 0:
             logger.info("DSpark sampling accept runs on the vocab shards.")

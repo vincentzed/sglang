@@ -78,6 +78,7 @@ def sampling_accept_commit_lens(
     bs, stride = io.candidates.shape
     params = draft_sampler.params
     draft_tokens = io.candidates[:, 1:]
+    sharded = draft_sampler.sharded_accept
     draft_block = DraftBlockResult(
         draft_tokens=draft_tokens,
         corrected_logits=(
@@ -86,6 +87,8 @@ def sampling_accept_commit_lens(
         greedy_mask=params.greedy_mask[:bs],
         temperatures=params.temperatures[:bs],
         greedy_draft=draft_sampler.greedy_draft,
+        vocab_shard=draft_sampler.markov_head.vocab_shard if sharded else None,
+        noise=draft_sampler.noise if sharded else None,
     )
     correct_len, bonus, cap_trim_lens = accept_draft_tokens(
         candidates=io.candidates,

@@ -38,7 +38,7 @@ def _tp_sync():
 # ---------------------------------------------------------------- GPU parity
 
 
-def _gpu_case(*, bs, graph_bs, vocab, seed):
+def _gpu_case(*, bs, graph_bs, vocab, seed, sharded=False):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     dev = "cuda"
     target = torch.randn(graph_bs * STRIDE, vocab, device=dev, generator=gen) * 3
@@ -62,7 +62,22 @@ def _gpu_case(*, bs, graph_bs, vocab, seed):
         params=SimpleNamespace(
             temperatures=temps, greedy_mask=torch.zeros(8, dtype=torch.bool, device=dev)
         ),
+        sharded_accept=sharded,
+        markov_head=None,
+        noise=None,
     )
+    if sharded:
+        from sglang.srt.distributed.device_communicators.vocab_gather import (
+            LocalVocabGather,
+        )
+        from sglang.srt.models.dspark import VocabShard
+        from sglang.srt.speculative.dspark_components.dspark_draft import DraftNoise
+
+        shard = VocabShard(start=0, width=vocab, gather=LocalVocabGather())
+        sampler.markov_head = SimpleNamespace(vocab_shard=shard)
+        sampler.noise = DraftNoise(
+            key=99, offset=torch.tensor([5], dtype=torch.int64, device=dev)
+        )
     epi = dspark_verify.DsparkVerifyEpilogue(
         max_bs=8, verify_num_draft_tokens=STRIDE, device=dev, tp_sync=_tp_sync()
     )
@@ -75,12 +90,15 @@ def _eager_reference(io, sampler, bs, rejection_noise=None):
     """The worker's eager sampling accept on the live rows only."""
     cand = io.candidates[:bs]
     params = sampler.params
+    sharded = sampler.sharded_accept
     block = DraftBlockResult(
         draft_tokens=cand[:, 1:],
         corrected_logits=sampler.step_logits[:bs],
         greedy_mask=params.greedy_mask[:bs],
         temperatures=params.temperatures[:bs],
         greedy_draft=False,
+        vocab_shard=sampler.markov_head.vocab_shard if sharded else None,
+        noise=sampler.noise if sharded else None,
     )
     info = sag.GraphSamplingInfo(temperatures=params.temperatures[:bs].view(bs, 1))
     correct_len, bonus, trim = dspark_verify.accept_draft_tokens(
@@ -189,6 +207,28 @@ def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
     )
 
     io, sampler, epi = _gpu_case(bs=bs, graph_bs=bs, vocab=2048, seed=100 + bs)
+    graph = _graph(epi, sampler, monkeypatch, make_rejection_noise(1234, "cuda"))
+    ref_noise = make_rejection_noise(1234, "cuda")
+    for step in range(4):  # eager warm-up, capture + replay, then replays
+        ref = _eager_reference(io, sampler, bs, rejection_noise=ref_noise)
+        out = graph.run(bs=bs, target_logits=io.logits)
+        torch.cuda.synchronize()
+        got, want = msgspec.structs.asdict(out), msgspec.structs.asdict(ref)
+        for name in _FIELDS:
+            assert torch.equal(got[name], want[name]), (step, name)
+    assert graph.num_replays == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_sharded_replay_equals_eager_sharded_accept(monkeypatch):
+    """With the draft logits on vocab shards the region takes the sharded accept;
+    block-wise rejection would read one shard as the whole draft vocab."""
+    from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
+        make_rejection_noise,
+    )
+
+    bs = 3
+    io, sampler, epi = _gpu_case(bs=bs, graph_bs=bs, vocab=2048, seed=7, sharded=True)
     graph = _graph(epi, sampler, monkeypatch, make_rejection_noise(1234, "cuda"))
     ref_noise = make_rejection_noise(1234, "cuda")
     for step in range(4):  # eager warm-up, capture + replay, then replays
