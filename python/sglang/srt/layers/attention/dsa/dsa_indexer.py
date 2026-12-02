@@ -1263,10 +1263,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 return
             if (
                 not _is_fp8_fnuz
+                and not self.fp4_index_k
                 and out_cache_loc is not None
                 and not dsa_shards_index_k()
                 and can_use_dsa_fused_store(
-                    torch.bfloat16, out_cache_loc.dtype, page_size
+                    key_raw.dtype, out_cache_loc.dtype, page_size
                 )
             ):
                 for buf, loc, rows in _index_k_write_targets(
@@ -1447,7 +1448,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q.contiguous(),
                 weights_raw,
                 self.softmax_scale,
-                self.scale_fmt,
+                self.scale_fmt if self.bf16_head_gate else None,
                 bf16_head_gate=self.bf16_head_gate,
                 ssmax_log1p_pos=ssmax_log1p_pos,
                 ssmax_s=self.ssmax_scaling_s,
