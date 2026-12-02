@@ -802,13 +802,22 @@ class DeepseekV2MoE(nn.Module):
             )
         else:
             # Default: grouped noaux_tc top-k. Covers V3/V3.2/GLM-5/Glm4MoeLite.
+            # Unbiased single-group routing (e.g. Mistral Large 4: n_group=1,
+            # topk_group=1, correction_bias=None) is equivalent to plain top-k,
+            # unlocking TRT-LLM bypassed routing, deferred finalize, and
+            # dual-stream CUDA-graph shared-expert overlap.
+            use_grouped_topk = not (
+                config.n_group == 1
+                and config.topk_group == 1
+                and self.gate.e_score_correction_bias is None
+            )
             topk_kwargs = dict(
                 top_k=config.num_experts_per_tok,
                 layer_id=self.layer_id,
                 renormalize=config.norm_topk_prob,
-                use_grouped_topk=True,
-                num_expert_group=config.n_group,
-                topk_group=config.topk_group,
+                use_grouped_topk=use_grouped_topk,
+                num_expert_group=config.n_group if use_grouped_topk else None,
+                topk_group=config.topk_group if use_grouped_topk else None,
                 scoring_func=config.scoring_func,
                 correction_bias=self.gate.e_score_correction_bias,
                 quant_config=quant_config,
