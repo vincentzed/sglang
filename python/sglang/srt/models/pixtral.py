@@ -27,9 +27,6 @@ from transformers import PixtralVisionConfig, PretrainedConfig
 from transformers.models.pixtral.modeling_pixtral import (
     PixtralVisionRotaryEmbedding,
 )
-from transformers.models.pixtral.modeling_pixtral import (
-    generate_block_attention_mask as _get_pixtral_attention_mask,
-)
 
 from sglang.kernels.ops.attention.vision_rope_interleaved import (
     apply_interleaved_rope_qk_inplace,
@@ -743,7 +740,7 @@ class PixtralHFTransformerBlock(nn.Module):
             quant_config=quant_config,
             dropout=0.0,
             use_context_forward=False,
-            flatten_batch=False,
+            flatten_batch=True,
             qkv_bias=False,
             proj_bias=False,
             prefix=f"{prefix}.attention",
@@ -760,6 +757,8 @@ class PixtralHFTransformerBlock(nn.Module):
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor],
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        cu_seqlens: Optional[torch.Tensor] = None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> torch.Tensor:
         # Ensure hidden_states has the batch dimension [batch, seq_len, hidden_dim]
         batch_size, seq_len, hidden_dim = hidden_states.shape
@@ -773,24 +772,21 @@ class PixtralHFTransformerBlock(nn.Module):
         attention_output = self.attention(
             attn_normalized,
             attention_mask=attention_mask,
-            cu_seqlens=None,
+            cu_seqlens=cu_seqlens,
             position_embeddings=position_embeddings,
+            forward_metadata=forward_metadata,
         )
 
-        # Apply first residual connection
-        hidden_states = hidden_states + attention_output
-
-        # Apply feed-forward norm - normalize along the last dimension
-        ffn_normalized = self.ffn_norm(hidden_states.view(-1, hidden_dim)).view(
-            batch_size, seq_len, hidden_dim
+        # Apply first residual connection and feed-forward norm in one kernel
+        ffn_normalized, residual = self.ffn_norm(
+            attention_output.view(-1, hidden_dim), hidden_states.view(-1, hidden_dim)
         )
-
-        # Pass through feed-forward layer
-        # First reshape to 2D for the feed-forward network, then reshape back
-        ffn_output = self.feed_forward(ffn_normalized)
+        ffn_output = self.feed_forward(
+            ffn_normalized.view(batch_size, seq_len, hidden_dim)
+        )
 
         # Apply second residual connection
-        output = hidden_states + ffn_output
+        output = residual.view(batch_size, seq_len, hidden_dim) + ffn_output
 
         return output
 
@@ -1055,6 +1051,8 @@ class PixtralHFTransformer(nn.Module):
         attention_mask: Optional[torch.Tensor],
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]],
         return_all_hidden_states: bool = False,
+        cu_seqlens: Optional[torch.Tensor] = None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> Union[torch.Tensor, List[torch.Tensor]]:
         """Forward pass through transformer layers.
 
@@ -1073,7 +1071,13 @@ class PixtralHFTransformer(nn.Module):
         all_hidden_states = [hidden_states] if return_all_hidden_states else None
 
         for i, layer in enumerate(self.layers):
-            hidden_states = layer(hidden_states, attention_mask, position_embeddings)
+            hidden_states = layer(
+                hidden_states,
+                attention_mask,
+                position_embeddings,
+                cu_seqlens=cu_seqlens,
+                forward_metadata=forward_metadata,
+            )
             if return_all_hidden_states:
                 all_hidden_states.append(hidden_states)
 
@@ -1175,20 +1179,42 @@ class PixtralHFVisionModel(nn.Module):
 
         # Axial rope indexes the (h, w) grid coordinates directly, so the ids are
         # per-patch pairs rather than the flattened `h * max_width + w` offsets.
-        position_ids = position_meshgrid(embeds_2d).to(self.device)
+        position_ids = position_meshgrid(embeds_2d, device=embeds_featurized.device)
 
         position_embedding = self.patch_positional_embedding(
             embeds_featurized, position_ids
         )
-        attention_mask = _get_pixtral_attention_mask(
-            [p.shape[-2] * p.shape[-1] for p in embeds_2d], embeds_featurized
+        seqlens = [p.shape[-2] * p.shape[-1] for p in embeds_2d]
+        cu = [0]
+        for sl in seqlens:
+            cu.append(cu[-1] + sl)
+        cu_seqlens = torch.tensor(
+            cu, dtype=torch.int32, device=embeds_featurized.device
         )
+        max_seqlen = max(seqlens) if seqlens else 0
+        first_attn = (
+            self.transformer.layers[0].attention if self.transformer.layers else None
+        )
+        if first_attn is not None and first_attn.qkv_backend_name == "flashinfer_cudnn":
+            forward_metadata = prepare_flashinfer_cudnn_vision_attention_metadata(
+                cu_seqlens,
+                device=embeds_featurized.device,
+                elem_per_token=first_attn.q_size,
+            )
+        else:
+            forward_metadata = prepare_vision_attention_metadata(
+                cu_seqlens,
+                device=embeds_featurized.device,
+                max_seqlen=max_seqlen,
+            )
 
         transformer_outputs = self.transformer(
             embeds_featurized,  # add batch dimension
-            attention_mask,
+            None,
             position_embedding,
             return_all_hidden_states=output_hidden_states,
+            cu_seqlens=cu_seqlens,
+            forward_metadata=forward_metadata,
         )
 
         # Store all hidden states if requested
