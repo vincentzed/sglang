@@ -867,6 +867,10 @@ class DeepseekV2MoE(nn.Module):
             swiglu_limit=getattr(config, "swiglu_limit", None),
             prefix=add_prefix("experts", prefix),
             uses_expert_location=uses_expert_location,
+            enable_qwen35_fp8_deferred_finalize=(
+                envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
+                and getattr(config, "model_type", None) == "mistral_large_4"
+            ),
         )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
