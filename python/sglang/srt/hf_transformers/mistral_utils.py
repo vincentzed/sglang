@@ -6,6 +6,7 @@ import glob
 import json
 import math
 import os
+import re
 import tempfile
 from functools import lru_cache
 from pathlib import Path
@@ -1100,6 +1101,82 @@ def retry_without_mistral_common_kwargs(tokenizer_name, *args, **common_kwargs):
     return AutoTokenizer.from_pretrained(tokenizer_name, *args, **stripped)
 
 
+_PIXTRAL_MARKER_RE = re.compile(r"\[IMG(?:_BREAK|_END)?\]")
+
+
+def _adapt_placeholder_content_for_mistral_common(content):
+    if not isinstance(content, list):
+        return content
+
+    rendered_parts = []
+    has_placeholder = False
+    for part in content:
+        if not isinstance(part, dict):
+            return content
+        part_type = part.get("type")
+        if part_type in ("text", "input_text"):
+            rendered_parts.append(part.get("text", ""))
+        elif part_type == "image" and not any(
+            key in part for key in ("url", "path", "base64")
+        ):
+            has_placeholder = True
+            rendered_parts.append("[IMG]")
+        elif part_type in ("audio", "video") and not any(
+            key in part for key in ("url", "path", "base64")
+        ):
+            has_placeholder = True
+            continue
+        else:
+            return content
+
+    return "".join(rendered_parts) if has_placeholder else content
+
+
+def _assistant_content_is_empty(content):
+    if content is None:
+        return True
+    if isinstance(content, str):
+        return not content.strip()
+    if isinstance(content, list):
+        return all(
+            isinstance(part, dict)
+            and part.get("type") in ("text", "input_text")
+            and not str(part.get("text") or "").strip()
+            for part in content
+        )
+    return False
+
+
+def _prepare_messages_for_mistral_common(messages):
+    """Adapt multimodal placeholders and drop empty assistant turns in one pass."""
+    if not isinstance(messages, (list, tuple)):
+        return messages
+
+    prepared = []
+    for msg in messages:
+        if isinstance(msg, (list, tuple)):
+            prepared.append(_prepare_messages_for_mistral_common(msg))
+            continue
+        if not isinstance(msg, dict):
+            prepared.append(msg)
+            continue
+
+        has_content = "content" in msg
+        orig_content = msg["content"] if has_content else ""
+        new_content = _adapt_placeholder_content_for_mistral_common(orig_content)
+        if (
+            msg.get("role") == "assistant"
+            and not msg.get("tool_calls")
+            and _assistant_content_is_empty(new_content)
+        ):
+            continue
+        if has_content and new_content is orig_content:
+            prepared.append(msg)
+        else:
+            prepared.append({**msg, "content": new_content})
+    return prepared
+
+
 def patch_mistral_common_tokenizer(tokenizer):
     """Patch MistralCommonTokenizer/Backend to be compatible with HF tokenizer API.
 
@@ -1170,29 +1247,31 @@ def patch_mistral_common_tokenizer(tokenizer):
         }
 
         def _text_to_ids_with_pixtral_markers(text, add_special_tokens):
-            if not isinstance(text, str) or not any(
-                marker in text for marker in marker_to_id
-            ):
+            if not isinstance(text, str) or "[IMG" not in text:
+                return _orig_text_to_ids(text, add_special_tokens)
+
+            match_iter = _PIXTRAL_MARKER_RE.finditer(text)
+            first_match = next(match_iter, None)
+            if first_match is None:
                 return _orig_text_to_ids(text, add_special_tokens)
 
             ids = []
             pos = 0
-            while pos < len(text):
-                next_marker = None
-                next_idx = len(text)
-                for marker in marker_to_id:
-                    marker_idx = text.find(marker, pos)
-                    if marker_idx != -1 and marker_idx < next_idx:
-                        next_marker = marker
-                        next_idx = marker_idx
+            start, end = first_match.span()
+            if start > 0:
+                ids.extend(_orig_text_to_ids(text[:start], False))
+            ids.append(marker_to_id[first_match.group(0)])
+            pos = end
 
-                if next_marker is None:
-                    ids.extend(_orig_text_to_ids(text[pos:], False))
-                    break
-                if next_idx > pos:
-                    ids.extend(_orig_text_to_ids(text[pos:next_idx], False))
-                ids.append(marker_to_id[next_marker])
-                pos = next_idx + len(next_marker)
+            for match in match_iter:
+                start, end = match.span()
+                if start > pos:
+                    ids.extend(_orig_text_to_ids(text[pos:start], False))
+                ids.append(marker_to_id[match.group(0)])
+                pos = end
+
+            if pos < len(text):
+                ids.extend(_orig_text_to_ids(text[pos:], False))
 
             if add_special_tokens:
                 return tokenizer.build_inputs_with_special_tokens(ids)
@@ -1202,96 +1281,9 @@ def patch_mistral_common_tokenizer(tokenizer):
 
     tokenizer._orig_apply_chat_template = tokenizer.apply_chat_template
 
-    def _adapt_placeholder_content_for_mistral_common(content):
-        if not isinstance(content, list):
-            return content
-
-        rendered_parts = []
-        has_placeholder = False
-        for part in content:
-            if not isinstance(part, dict):
-                return content
-            part_type = part.get("type")
-            if part_type in ("text", "input_text"):
-                rendered_parts.append(part.get("text", ""))
-            elif part_type == "image" and not any(
-                key in part for key in ("url", "path", "base64")
-            ):
-                has_placeholder = True
-                rendered_parts.append("[IMG]")
-            elif part_type in ("audio", "video") and not any(
-                key in part for key in ("url", "path", "base64")
-            ):
-                has_placeholder = True
-                continue
-            else:
-                return content
-
-        return "".join(rendered_parts) if has_placeholder else content
-
-    def _adapt_placeholder_messages_for_mistral_common(messages):
-        if not isinstance(messages, (list, tuple)):
-            return messages
-
-        adapted = []
-        for msg in messages:
-            if isinstance(msg, (list, tuple)):
-                adapted.append(_adapt_placeholder_messages_for_mistral_common(msg))
-            elif isinstance(msg, dict):
-                adapted.append(
-                    {
-                        **msg,
-                        "content": _adapt_placeholder_content_for_mistral_common(
-                            msg.get("content", "")
-                        ),
-                    }
-                )
-            else:
-                adapted.append(msg)
-        return adapted
-
-    def _assistant_content_is_empty(content):
-        if content is None:
-            return True
-        if isinstance(content, str):
-            return not content.strip()
-        if isinstance(content, list):
-            return all(
-                isinstance(part, dict)
-                and part.get("type") in ("text", "input_text")
-                and not str(part.get("text") or "").strip()
-                for part in content
-            )
-        return False
-
-    def _drop_empty_assistant_messages(messages):
-        """Drop assistant turns with neither content nor tool calls, which
-        mistral_common rejects while other chat templates ignore them. A trailing
-        assistant turn is consumed upstream as the continue_final_message prefix,
-        so this cannot drop a prefill.
-        """
-        if not isinstance(messages, (list, tuple)):
-            return messages
-
-        kept = []
-        for msg in messages:
-            if isinstance(msg, (list, tuple)):
-                kept.append(_drop_empty_assistant_messages(msg))
-                continue
-            if (
-                isinstance(msg, dict)
-                and msg.get("role") == "assistant"
-                and not msg.get("tool_calls")
-                and _assistant_content_is_empty(msg.get("content"))
-            ):
-                continue
-            kept.append(msg)
-        return kept
-
     def _safe_apply_chat_template(messages, **kwargs):
         kwargs.pop("add_generation_prompt", None)
-        messages = _adapt_placeholder_messages_for_mistral_common(messages)
-        messages = _drop_empty_assistant_messages(messages)
+        messages = _prepare_messages_for_mistral_common(messages)
         return tokenizer._orig_apply_chat_template(messages, **kwargs)
 
     tokenizer.apply_chat_template = _safe_apply_chat_template
@@ -1311,17 +1303,27 @@ def patch_mistral_common_tokenizer(tokenizer):
 
         try:
             placeholder = "<|xg_special_token_{}|>"
-            encoded_vocab = []
-            for token_id in range(tekken.n_words):
-                piece = (
-                    tekken.id_to_piece(token_id)
-                    if token_id < tekken.num_special_tokens
-                    else tekken.id_to_byte_piece(token_id)
-                )
-                # XGrammar reserves b"\x00"-prefixed tokens as special markers.
-                if isinstance(piece, bytes) and piece.startswith(b"\x00"):
-                    piece = placeholder.format(f"nul{token_id}")
-                encoded_vocab.append(piece)
+            id_to_piece = tekken.id_to_piece
+            id_to_byte_piece = tekken.id_to_byte_piece
+            n_words = tekken.n_words
+            n_special = min(tekken.num_special_tokens, n_words)
+            # XGrammar reserves b"\x00"-prefixed tokens as special markers.
+            encoded_vocab = [
+                placeholder.format(f"nul{tid}")
+                if isinstance(piece := id_to_piece(tid), bytes)
+                and piece.startswith(b"\x00")
+                else piece
+                for tid in range(n_special)
+            ]
+            encoded_vocab.extend(
+                [
+                    placeholder.format(f"nul{tid}")
+                    if isinstance(piece := id_to_byte_piece(tid), bytes)
+                    and piece.startswith(b"\x00")
+                    else piece
+                    for tid in range(n_special, n_words)
+                ]
+            )
 
             eos_token_id = getattr(tokenizer, "eos_token_id", None)
             override_stop_tokens = [eos_token_id] if eos_token_id is not None else None
