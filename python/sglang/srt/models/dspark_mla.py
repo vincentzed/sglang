@@ -532,6 +532,9 @@ _MTP_DSPARK_NAMES = (
 )
 # fmt: on
 _MTP_DSPARK_PREFIX = "mtp_dspark."
+_COMPILED_MTP_DSPARK_NAMES = tuple(
+    (re.compile(pattern), target) for pattern, target in _MTP_DSPARK_NAMES
+)
 
 
 def mistral_large_4_dspark_weight_name(name: str) -> Optional[str]:
@@ -540,9 +543,10 @@ def mistral_large_4_dspark_weight_name(name: str) -> Optional[str]:
     if not name.startswith(_MTP_DSPARK_PREFIX):
         return None
     name = name.removeprefix(_MTP_DSPARK_PREFIX)
-    for pattern, target in _MTP_DSPARK_NAMES:
-        if re.fullmatch(pattern, name):
-            return re.sub(pattern, target, name)
+    for regex, target in _COMPILED_MTP_DSPARK_NAMES:
+        match = regex.fullmatch(name)
+        if match is not None:
+            return match.expand(target)
     raise ValueError(f"Unrecognized Mistral Large 4 DSpark weight: mtp_dspark.{name}")
 
 

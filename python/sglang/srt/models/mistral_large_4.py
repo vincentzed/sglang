@@ -487,6 +487,13 @@ MISTRAL_LARGE_4_REMAPPING = {
 }
 # fmt: on
 
+_COMPILED_ML4_REMAPPING = tuple(
+    (re.compile(pattern), target)
+    for pattern, target in MISTRAL_LARGE_4_REMAPPING.items()
+)
+_EXPERT_WEIGHT_RE = re.compile(r"layers\.(\d+)\.experts\.(\d+)\.(w[123])\.(\w+)")
+_EXPERT_PROJ_MAP = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
+
 _ROUTED_EXPERTS = re.compile(r"layers\.(\d+)\.experts")
 _PACKED_SHARDS = {".gate_proj": ".gate_up_proj", ".up_proj": ".gate_up_proj"}
 
@@ -509,15 +516,30 @@ def mistral_large_4_weight_name(
     if block_quant and name.endswith(".qscale_act"):
         # Block FP8 quantizes activations dynamically.
         return None
+
+    # ~98.5% of checkpoint tensors are routed expert weights/scales; match them in one shot.
+    expert_match = _EXPERT_WEIGHT_RE.fullmatch(name)
+    if expert_match is not None:
+        layer_id, expert_id, proj, suffix = expert_match.groups()
+        if suffix == "qscale_weight":
+            suffix = "weight_scale_inv" if block_quant else "weight_scale"
+        elif suffix == "qscale_act":
+            suffix = "input_scale"
+        return (
+            f"model.layers.{layer_id}.mlp.experts.{expert_id}"
+            f".{_EXPERT_PROJ_MAP[proj]}.{suffix}"
+        )
+
     projection = _KV_PROJECTION.match(name)
     if projection is not None:
         layer_id = int(projection.group(1))
         if kv_sources[layer_id] != layer_id:
             return None
 
-    for pattern, target in MISTRAL_LARGE_4_REMAPPING.items():
-        if re.fullmatch(pattern, name):
-            name = re.sub(pattern, target, name)
+    for regex, target in _COMPILED_ML4_REMAPPING:
+        match = regex.fullmatch(name)
+        if match is not None:
+            name = match.expand(target)
             break
     else:
         raise ValueError(f"Unrecognized Mistral Large 4 weight: {name}")
@@ -540,12 +562,13 @@ def mistral_large_4_modelopt_layers(quantized_layers: dict) -> dict:
             modules = [f"model.layers.{experts.group(1)}.mlp.experts"]
         else:
             weight = f"{name}.weight"
-            for pattern, target in MISTRAL_LARGE_4_REMAPPING.items():
-                if re.fullmatch(pattern, weight):
+            for regex, target in _COMPILED_ML4_REMAPPING:
+                match = regex.fullmatch(weight)
+                if match is not None:
+                    module = match.expand(target).removesuffix(".weight")
                     break
             else:
                 raise ValueError(f"Unrecognized Mistral Large 4 ModelOpt layer: {name}")
-            module = re.sub(pattern, target, weight).removesuffix(".weight")
             modules = [module]
             for shard, fused in _PACKED_SHARDS.items():
                 if module.endswith(shard):
