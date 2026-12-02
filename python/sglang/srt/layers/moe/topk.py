@@ -653,7 +653,10 @@ def _can_bypass_trtllm_routing(config: TopKConfig) -> bool:
         or config.num_shared_topk_slots != 0
     ):
         return False
-    plain = not config.use_grouped_topk and config.correction_bias is None
+    plain = (
+        not config.use_grouped_topk
+        or (config.num_expert_group == 1 and config.topk_group == 1)
+    ) and config.correction_bias is None
     if method == RoutingMethodType.Llama4:
         return (
             plain
