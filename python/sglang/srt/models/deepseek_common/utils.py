@@ -238,4 +238,6 @@ def tiny_router_gemm_max_tokens(
 
     if not can_use_tiny_gemm(num_experts, hidden_size):
         return -1
+    if _device_sm >= 100 and num_experts == 128 and hidden_size == 6144:
+        return 64
     return 16
