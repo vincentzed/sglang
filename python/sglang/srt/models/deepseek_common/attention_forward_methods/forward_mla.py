@@ -421,6 +421,7 @@ class DeepseekMLAForwardMixin:
         *,
         q_replicate_active: bool,
         prev_topk_indices: Optional[torch.Tensor],
+        fuse_bmm_attention: bool = False,
     ):
         q, latent_cache, k_nope, topk_indices = self.prepare_q_latent_without_q_lora(
             positions,
@@ -429,7 +430,21 @@ class DeepseekMLAForwardMixin:
             q_replicate_active=q_replicate_active,
             prev_topk_indices=prev_topk_indices,
         )
-        return q, latent_cache, k_nope, topk_indices, None, None, None, None
+        if fuse_bmm_attention:
+            q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+            fusion_plan = self._make_mla_bmm_fusion_plan(q, q_nope)
+            return (
+                q,
+                latent_cache,
+                k_nope,
+                topk_indices,
+                q_nope,
+                q_pe,
+                k_pe,
+                None,
+                fusion_plan,
+            )
+        return q, latent_cache, k_nope, topk_indices, None, None, None, None, None
 
     def run_mla_indexer(
         self: DeepseekV2AttentionMLA,
@@ -498,10 +513,8 @@ class DeepseekMLAForwardMixin:
             is DeepseekMLAForwardMixin.run_mla_indexer
             else None
         )
-        fuse_bmm_attention = (
-            self.q_lora_rank is not None
-            and self._can_fuse_bmm_into_attention(forward_batch)
-            and (cp_overlap is None or cp_overlap.can_fuse_bmm)
+        fuse_bmm_attention = self._can_fuse_bmm_into_attention(forward_batch) and (
+            cp_overlap is None or cp_overlap.can_fuse_bmm
         )
         # --dcp-replicate-q-proj: project full-head Q locally from pre-gathered
         # weights and skip the per-layer Q all-gather.
@@ -710,12 +723,14 @@ class DeepseekMLAForwardMixin:
                 q_pe,
                 k_pe,
                 q_nope_out_alt,
+                fusion_plan,
             ) = self.prepare_q_latent_and_absorb_without_q_lora(
                 positions,
                 hidden_states,
                 forward_batch,
                 q_replicate_active=q_replicate_active,
                 prev_topk_indices=prev_topk_indices,
+                fuse_bmm_attention=fuse_bmm_attention,
             )
 
         if q_nope is None:

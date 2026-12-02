@@ -249,8 +249,33 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         *,
         q_replicate_active: bool,
         prev_topk_indices: Optional[torch.Tensor],
+        fuse_bmm_attention: bool = False,
     ):
         from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        if fuse_bmm_attention:
+            q = self.q_proj(hidden_states)[0].view(
+                -1, self.num_local_heads, self.qk_head_dim
+            )
+            q = self._apply_ssmax(q, positions, forward_batch, inplace=True)
+            latent_cache, k_nope = self._project_kv_latent(hidden_states)
+            k_nope = k_nope.unsqueeze(1)
+            q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+            fusion_plan = self._make_mla_bmm_fusion_plan(q, q_nope)
+            topk_indices = self._select_topk(
+                positions, hidden_states, forward_batch, prev_topk_indices
+            )
+            return (
+                q,
+                latent_cache,
+                k_nope,
+                topk_indices,
+                q_nope,
+                q_pe,
+                k_pe,
+                None,
+                fusion_plan,
+            )
 
         if (
             self.alt_stream is not None
@@ -325,6 +350,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
                 q_pe,
                 k_pe,
                 q_nope_out_alt,
+                None,
             )
 
         return super().prepare_q_latent_and_absorb_without_q_lora(
@@ -333,6 +359,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             forward_batch,
             q_replicate_active=q_replicate_active,
             prev_topk_indices=prev_topk_indices,
+            fuse_bmm_attention=fuse_bmm_attention,
         )
 
     def _select_topk(
