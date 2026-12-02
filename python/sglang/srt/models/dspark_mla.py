@@ -21,6 +21,7 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     recommended_max_tokens,
 )
 from sglang.srt.hf_transformers import get_rope_config
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     flashinfer_ar_fusion_applies,
@@ -322,6 +323,7 @@ _HEAD_PREFIXES = ("markov_head.", "confidence_head.")
 class MistralDSparkMLADraftModel(DFlashDraftModel):
     decoder_layer_cls = MistralDSparkMLADecoderLayer
     supports_fused_context_kv = False
+    supports_fc_tp_split = False
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         # Strict: a silently random draft parameter only shows up as low acceptance.
@@ -610,6 +612,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         self._fc_gatherer: Optional[MultimemAllGatherer] = None
         if (
             not parallel.attn_dp_enabled
+            and not is_dp_attention_enabled()
             and parallel.attn_cp_size <= 1
             and parallel.tp_size > 1
             and hidden_size % parallel.tp_size == 0
@@ -636,6 +639,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         self._use_fused_allreduce_norm = (
             get_exec().comm.flashinfer_allreduce_fusion_backend is not None
             and not parallel.attn_dp_enabled
+            and not is_dp_attention_enabled()
             and parallel.attn_cp_size == 1
             and parallel.tp_size > 1
             and parallel.attn_tp_size == parallel.tp_size

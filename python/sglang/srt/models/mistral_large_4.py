@@ -134,7 +134,9 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             torch.empty(self.num_local_heads, dtype=torch.float32),
             requires_grad=False,
         )
-        set_weight_attrs(param, {"weight_loader": sharded_weight_loader(0)})
+        set_weight_attrs(
+            param, {"weight_loader": sharded_weight_loader(0, parallel_group="attn_tp")}
+        )
         return param
 
     def _apply_ssmax(
