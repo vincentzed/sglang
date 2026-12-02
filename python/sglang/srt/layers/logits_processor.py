@@ -1262,8 +1262,13 @@ class LogitsProcessor(nn.Module):
         if (
             self.defer_verify_gather
             and logits_metadata.forward_mode.is_target_verify()
-            and self._can_defer_plain_gather(
-                logits, local_hidden_states, lm_head, logits_metadata
+            and (
+                self._can_defer_plain_gather(
+                    logits, local_hidden_states, lm_head, logits_metadata
+                )
+                or self._can_defer_softcap_gather(
+                    logits, local_hidden_states, lm_head, logits_metadata
+                )
             )
         ):
             return logits
@@ -1334,6 +1339,28 @@ class LogitsProcessor(nn.Module):
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
             and logits.dtype == torch.float32
+            and logits.dim() == 2
+            and logits.is_contiguous()
+            and not self._can_use_tp_lm_head_all_to_all(
+                logits, local_hidden_states, lm_head, logits_metadata
+            )
+        )
+
+    def _can_defer_softcap_gather(
+        self,
+        logits: torch.Tensor,
+        local_hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ) -> bool:
+        return (
+            self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and bool(self.final_logit_softcapping)
+            and logits.is_cuda
+            and not (_is_npu or _is_cpu)
+            and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
             and logits.dim() == 2
             and logits.is_contiguous()
             and not self._can_use_tp_lm_head_all_to_all(
