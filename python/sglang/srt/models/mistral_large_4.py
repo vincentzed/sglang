@@ -201,13 +201,19 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             and get_is_capture_mode()
         ):
             current_stream = torch.cuda.current_stream()
+            capturing = torch.cuda.is_current_stream_capturing()
             self.alt_stream.wait_stream(current_stream)
+            if not capturing:
+                hidden_states.record_stream(self.alt_stream)
             q = self.q_proj(hidden_states)[0].view(
                 -1, self.num_local_heads, self.qk_head_dim
             )
             q = self._apply_ssmax(q, positions, forward_batch, inplace=True)
             with torch.cuda.stream(self.alt_stream):
                 latent_cache, k_nope = self._project_kv_latent(hidden_states)
+            if not capturing:
+                latent_cache.record_stream(current_stream)
+                k_nope.record_stream(current_stream)
             current_stream.wait_stream(self.alt_stream)
         else:
             q = self.q_proj(hidden_states)[0].view(
@@ -272,7 +278,11 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             and not q_replicate_active
         ):
             current_stream = torch.cuda.current_stream()
+            capturing = torch.cuda.is_current_stream_capturing()
             self.alt_stream.wait_stream(current_stream)
+            if not capturing:
+                hidden_states.record_stream(self.alt_stream)
+                positions.record_stream(self.alt_stream)
             topk_indices = self._select_topk(
                 positions, hidden_states, forward_batch, prev_topk_indices
             )
@@ -312,7 +322,10 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
                         self.rotary_emb is None
                         and self.save_kv_cache
                         and self.dcp_size == 1
+                        and not forward_batch.forward_mode.is_idle()
                     ):
+                        if not capturing and forward_batch.out_cache_loc is not None:
+                            forward_batch.out_cache_loc.record_stream(self.alt_stream)
                         get_token_to_kv_pool().set_mla_kv_buffer(
                             self.attn_mqa,
                             KVWriteLoc.for_batch(forward_batch),
@@ -320,6 +333,10 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
                             k_pe,
                         )
                         self._kv_cache_saved_early = True
+            if not capturing:
+                for t in (q, latent_cache, k_nope, q_nope, q_pe, k_pe, q_nope_out_alt):
+                    if t is not None:
+                        t.record_stream(current_stream)
             current_stream.wait_stream(self.alt_stream)
             return (
                 q,

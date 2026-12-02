@@ -1616,11 +1616,13 @@ class DeepseekV2MoE(nn.Module):
         )
         if overlap_deferred_shared:
             current_stream = torch.cuda.current_stream()
+            capturing = torch.cuda.is_current_stream_capturing()
             self.alt_stream.wait_stream(current_stream)
-            hidden_states.record_stream(self.alt_stream)
-            if pre_quant_input is not None:
-                for t in pre_quant_input:
-                    t.record_stream(self.alt_stream)
+            if not capturing:
+                hidden_states.record_stream(self.alt_stream)
+                if pre_quant_input is not None:
+                    for t in pre_quant_input:
+                        t.record_stream(self.alt_stream)
 
         if pre_quant_input is not None:
             final_hidden_states = self.experts(
@@ -1649,6 +1651,8 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     pre_quant_input=pre_quant_input,
                 )
+            if shared_output is not None and not capturing:
+                shared_output.record_stream(current_stream)
             current_stream.wait_stream(self.alt_stream)
         elif (
             defer_shared

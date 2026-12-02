@@ -825,6 +825,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if (
                 not torch.compiler.is_compiling()
                 and cached_pos.device == positions.device
+                and cached_pos.dtype == positions.dtype
                 and cached_pos.ndim == 1
                 and positions.ndim == 1
                 and cached_pos.data_ptr() == positions.data_ptr()
