@@ -396,16 +396,24 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         """Update in place so existing cache references see the LeRoPE frequencies."""
         assert lerope_alpha.shape == (self.rotary_dim // 2,), lerope_alpha.shape
         assert not _is_npu, "LeRoPE does not rebuild the NPU cos/sin tables"
+        device = self.cos_sin_cache.device
         self.lerope_alpha = lerope_alpha.detach().to(
-            device=self.cos_sin_cache.device, dtype=torch.float32
+            device=device, dtype=torch.float32
         )
         with torch.no_grad():
-            cache = self._compute_cos_sin_cache()
-            assert cache.shape == self.cos_sin_cache.shape, (
-                cache.shape,
-                self.cos_sin_cache.shape,
+            inv_freq = self._compute_inv_freq(self.scaling_factor).to(
+                device=device, dtype=torch.float32
             )
-            self.cos_sin_cache.copy_(cache)
+            num_pos, cache_dim = self.cos_sin_cache.shape
+            half = self.rotary_dim // 2
+            assert cache_dim == self.rotary_dim, (cache_dim, self.rotary_dim)
+            chunk_size = 65536
+            for start in range(0, num_pos, chunk_size):
+                end = min(start + chunk_size, num_pos)
+                t = torch.arange(start, end, device=device, dtype=torch.float32)
+                freqs = torch.outer(t, inv_freq)
+                self.cos_sin_cache[start:end, :half].copy_(freqs.cos() * self.mscale)
+                self.cos_sin_cache[start:end, half:].copy_(freqs.sin() * self.mscale)
         self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
