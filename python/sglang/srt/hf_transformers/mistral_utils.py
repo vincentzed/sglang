@@ -878,17 +878,23 @@ def is_bare_tekken_checkpoint(tokenizer_name, revision=None) -> bool:
     return not _remote_file_exists(tokenizer_name, "tokenizer.json", revision)
 
 
-def is_mistral_common_tokenizer(tokenizer) -> bool:
-    if tokenizer is None:
-        return False
+@lru_cache(maxsize=1)
+def _get_mistral_common_tokenizer_cls():
     from transformers.utils import is_mistral_common_available
 
     if not is_mistral_common_available():
-        return False
+        return None
     # lazy: tokenization_mistral_common fails at import without mistral_common.
     from transformers.tokenization_mistral_common import MistralCommonTokenizer
 
-    return isinstance(tokenizer, MistralCommonTokenizer)
+    return MistralCommonTokenizer
+
+
+def is_mistral_common_tokenizer(tokenizer) -> bool:
+    if tokenizer is None:
+        return False
+    cls = _get_mistral_common_tokenizer_cls()
+    return cls is not None and isinstance(tokenizer, cls)
 
 
 def to_mistral_common_response_format(response_format) -> Optional[dict]:
@@ -910,19 +916,35 @@ def to_mistral_common_response_format(response_format) -> Optional[dict]:
     }
 
 
-def check_mistral_common_reasoning_effort(reasoning_effort) -> None:
+_UNSET_DEFAULT_EFFORT = object()
+
+
+@lru_cache(maxsize=1)
+def _supported_mistral_common_reasoning_efforts() -> tuple[frozenset[str], list[str]]:
     from mistral_common.protocol.instruct.request import ReasoningEffort
 
     supported = [e.value for e in ReasoningEffort]
-    if reasoning_effort is not None and reasoning_effort not in supported:
+    return frozenset(supported), supported
+
+
+def check_mistral_common_reasoning_effort(reasoning_effort) -> None:
+    if reasoning_effort is None:
+        return
+    supported_set, supported_list = _supported_mistral_common_reasoning_efforts()
+    if reasoning_effort not in supported_set:
         raise ValueError(
             f"reasoning_effort={reasoning_effort} is not supported by Mistral "
-            f"models. Supported values are: {supported}."
+            f"models. Supported values are: {supported_list}."
         )
 
 
 def mistral_common_default_reasoning_effort(tokenizer) -> Optional[str]:
     """The effort mistral-common renders when a request leaves it unset."""
+    cached = getattr(
+        tokenizer, "_cached_mistral_default_reasoning_effort", _UNSET_DEFAULT_EFFORT
+    )
+    if cached is not _UNSET_DEFAULT_EFFORT:
+        return cached
     instruct = getattr(
         getattr(tokenizer, "tokenizer", None), "instruct_tokenizer", None
     )
@@ -931,7 +953,12 @@ def mistral_common_default_reasoning_effort(tokenizer) -> Optional[str]:
     )
     default = getattr(getattr(builder, "reasoning_effort", None), "default", None)
     default = getattr(default, "value", default)
-    return default if isinstance(default, str) else None
+    result = default if isinstance(default, str) else None
+    try:
+        setattr(tokenizer, "_cached_mistral_default_reasoning_effort", result)
+    except (AttributeError, TypeError):
+        pass
+    return result
 
 
 def mistral_template_renders_null_effort(
