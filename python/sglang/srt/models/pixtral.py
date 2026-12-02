@@ -547,7 +547,7 @@ class VisionTransformer(nn.Module):
             ],
             dim=0,
         )
-        patch_embeds = self.ln_pre(patch_embeds).unsqueeze(0)
+        patch_embeds = self.ln_pre(patch_embeds)
 
         # positional embeddings
         positions = position_meshgrid(
@@ -587,8 +587,8 @@ class VisionTransformer(nn.Module):
         )
         if len(patch_embeds_list) == 1 and patch_embeds_list[0].shape[0] > 1:
             bsz = patch_embeds_list[0].shape[0]
-            out = out.view(bsz, -1, out.shape[-1])
-        return out
+            return out.view(bsz, -1, out.shape[-1])
+        return out.unsqueeze(0)
 
 
 def position_meshgrid(
@@ -896,21 +896,22 @@ class TransformerBlock(nn.Module):
         cu_seqlens: torch.Tensor,
         freqs_cis: torch.Tensor,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
-    ) -> torch.Tensor:
-        attention_norm_x = self.attention_norm(x.view(-1, x.shape[-1]))
-        attention_norm_x = attention_norm_x.view(x.shape)
+        residual: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = x
+            x = self.attention_norm(x)
+        else:
+            x, residual = self.attention_norm(x, residual)
         r = self.attention(
-            attention_norm_x,
+            x.unsqueeze(0),
             cu_seqlens=cu_seqlens,
             position_embeddings=freqs_cis,
             forward_metadata=forward_metadata,
-        )
-        h = x + r
-        ffn_norm_h = self.ffn_norm(h.view(-1, h.shape[-1]))
-        ffn_norm_h = ffn_norm_h.view(h.shape)
-        r = self.feed_forward.forward(ffn_norm_h)
-        out = h + r
-        return out
+        ).squeeze(0)
+        x, residual = self.ffn_norm(r, residual)
+        x = self.feed_forward(x)
+        return x, residual
 
 
 class Transformer(nn.Module):
@@ -927,13 +928,17 @@ class Transformer(nn.Module):
         freqs_cis: torch.Tensor | None,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> torch.Tensor:
+        residual: Optional[torch.Tensor] = None
         for layer in self.layers:
-            x = layer(
+            x, residual = layer(
                 x,
                 cu_seqlens=cu_seqlens,
                 freqs_cis=freqs_cis,
                 forward_metadata=forward_metadata,
+                residual=residual,
             )
+        if residual is not None:
+            x = x + residual
         return x
 
 
