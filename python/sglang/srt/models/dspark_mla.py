@@ -11,7 +11,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
-from sglang.kernels.ops.speculative.dspark.mla_qkv_prep import fused_dspark_mla_qkv_prep
+from sglang.kernels.ops.speculative.dspark.mla_qkv_prep import (
+    fused_dspark_mla_qkv_prep,
+    strided_rmsnorm,
+)
 from sglang.srt.configs.model_config import compute_mla_mscale_scaling
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -190,7 +193,21 @@ class MistralDSparkMLAAttention(nn.Module):
         self, latent_pe: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         latent, k_pe = latent_pe.split([self.kv_lora_rank, self.qk_rope_head_dim], -1)
-        kv, _ = self.kv_b_proj(self.kv_a_layernorm(latent.contiguous()))
+        if (
+            latent.is_cuda
+            and latent.stride(-1) == 1
+            and not latent.is_contiguous()
+            and not torch.compiler.is_compiling()
+            and isinstance(self.kv_a_layernorm, RMSNorm)
+        ):
+            normed_latent = strided_rmsnorm(
+                latent,
+                self.kv_a_layernorm.weight.data,
+                self.kv_a_layernorm.variance_epsilon,
+            )
+        else:
+            normed_latent = self.kv_a_layernorm(latent.contiguous())
+        kv, _ = self.kv_b_proj(normed_latent)
         return kv.view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim), k_pe
 
     def _project_kv_from_latent_pe(
@@ -370,6 +387,43 @@ def _checkpoint_shape(
 
 
 class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
+    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        super().__init__(config, quant_config=quant_config, prefix=prefix)
+        self._stacked_kv_a_weight: Optional[torch.Tensor] = None
+        self._stacked_kv_a_width: int = 0
+
+    def _build_stacked_kv_a_weight(self) -> None:
+        if (
+            len(self.layers) <= 1
+            or type(self).prepare_context_hidden_for_kv
+            is not DFlashDraftModel.prepare_context_hidden_for_kv
+        ):
+            self._stacked_kv_a_weight = None
+            return
+        weights = []
+        width = None
+        dtype = None
+        for layer in self.layers:
+            attn = layer.self_attn
+            proj = attn.kv_a_proj_with_mqa
+            w = getattr(proj, "weight", None)
+            w_dim = attn.kv_lora_rank + attn.qk_rope_head_dim
+            if (
+                not isinstance(w, torch.Tensor)
+                or proj.bias is not None
+                or w.dtype not in (torch.bfloat16, torch.float16)
+                or w.shape != (w_dim, attn.hidden_size)
+                or (width is not None and w_dim != width)
+                or (dtype is not None and w.dtype != dtype)
+            ):
+                self._stacked_kv_a_weight = None
+                return
+            width = w_dim
+            dtype = w.dtype
+            weights.append(w.data)
+        self._stacked_kv_a_weight = torch.cat(weights, dim=0).contiguous()
+        self._stacked_kv_a_width = int(width)
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         weights = list(weights)
         super().load_weights(weights)
@@ -383,6 +437,7 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
             raise ValueError(
                 f"MLA DSpark draft checkpoint is missing Markov head weights: {missing}."
             )
+        self._build_stacked_kv_a_weight()
 
     prune_to_ctx_kv_injection = DSparkDraftModel.prune_to_ctx_kv_injection
 
@@ -403,11 +458,22 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
             if target_hidden_is_projected
             else self.project_target_hidden(target_hidden)
         )
-        for layer in self.layers:
+        stacked_w = self._stacked_kv_a_weight
+        latent_pe_all = (
+            F.linear(ctx_hidden, stacked_w) if stacked_w is not None else None
+        )
+        kv_a_width = self._stacked_kv_a_width
+        for i, layer in enumerate(self.layers):
             attn = layer.self_attn
-            k, v = attn.context_kv(
-                positions, self.prepare_context_hidden_for_kv(layer, ctx_hidden)
-            )
+            if latent_pe_all is not None:
+                k, v = attn.context_kv_from_latent_pe(
+                    positions,
+                    latent_pe_all[:, i * kv_a_width : (i + 1) * kv_a_width],
+                )
+            else:
+                k, v = attn.context_kv(
+                    positions, self.prepare_context_hidden_for_kv(layer, ctx_hidden)
+                )
             if cache_loc_2d is not None and commit_lens is not None:
                 pool.layer_router.layer(attn.attn.layer_id).store_prefix(
                     attn.attn,
