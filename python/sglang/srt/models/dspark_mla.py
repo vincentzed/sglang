@@ -22,6 +22,7 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 )
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
@@ -43,7 +44,7 @@ from sglang.srt.models.dflash import (
     _get_dflash_layer_attention_params,
 )
 from sglang.srt.models.dspark import DSparkDraftMixin, DSparkDraftModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 
 
 class MistralDSparkMLAAttention(nn.Module):
@@ -625,6 +626,29 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         rotary_emb = _plain_yarn_rope(config)
         for layer in self.layers:
             layer.self_attn.rotary_emb = rotary_emb
+        self._use_fused_allreduce_norm = (
+            get_exec().comm.enable_flashinfer_allreduce_fusion
+            and not parallel.attn_dp_enabled
+            and parallel.attn_cp_size == 1
+            and parallel.tp_size > 1
+            and parallel.attn_tp_size == parallel.tp_size
+            and isinstance(self.norm, RMSNorm)
+            and all(
+                layer.attention_conv is None
+                and layer.mlp_conv is None
+                and layer.post_self_attn_layernorm is None
+                and layer.post_feedforward_layernorm is None
+                and isinstance(layer.input_layernorm, RMSNorm)
+                and isinstance(layer.post_attention_layernorm, RMSNorm)
+                and not layer.self_attn.o_proj.use_decode_attn_tp
+                and not layer.mlp.down_proj.use_decode_attn_tp
+                for layer in self.layers
+            )
+        )
+        if self._use_fused_allreduce_norm:
+            for layer in self.layers:
+                layer.self_attn.o_proj.reduce_results = False
+                layer.mlp.down_proj.reduce_results = False
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         if self._fc_gatherer is None:
@@ -673,8 +697,44 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             input_embeds = self.embed_blocks(
                 input_ids, input_ids.numel() // forward_batch.batch_size
             )
-        return super().forward(
-            input_ids, positions, forward_batch, input_embeds=input_embeds, **kwargs
+        if not self._use_fused_allreduce_norm:
+            return super().forward(
+                input_ids, positions, forward_batch, input_embeds=input_embeds, **kwargs
+            )
+        hidden_states = input_embeds
+        if hidden_states is None:
+            hidden_states = self.forward_embed(input_ids)
+        if hidden_states.numel() == 0:
+            return LogitsProcessorOutput(
+                next_token_logits=None, hidden_states=hidden_states
+            )
+        residual: Optional[torch.Tensor] = None
+        for layer in self.layers:
+            if residual is None:
+                residual = hidden_states
+                hidden_states = layer.input_layernorm(hidden_states)
+            else:
+                hidden_states, residual = (
+                    layer.input_layernorm.forward_with_allreduce_fusion(
+                        hidden_states, residual, use_attn_tp_group=True
+                    )
+                )
+            attn_out = layer.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+            hidden_states, residual = (
+                layer.post_attention_layernorm.forward_with_allreduce_fusion(
+                    attn_out, residual, use_attn_tp_group=True
+                )
+            )
+            hidden_states = layer.mlp(hidden_states)
+        hidden_states, _ = self.norm.forward_with_allreduce_fusion(
+            hidden_states, residual, use_attn_tp_group=True
+        )
+        return LogitsProcessorOutput(
+            next_token_logits=None, hidden_states=hidden_states
         )
 
     def compute_base_logits(
