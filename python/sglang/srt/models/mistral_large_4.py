@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.ops.attention.ssmax import ssmax_scale_q
 from sglang.srt.configs.model_config import dsa_kv_source_layers
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
@@ -156,6 +157,8 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         q: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: Optional[ForwardBatch] = None,
+        *,
+        inplace: bool = False,
     ) -> torch.Tensor:
         if self.ssmax_scaling_s is None:
             return q
@@ -164,6 +167,18 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             if forward_batch is not None
             else torch.log1p(positions.to(torch.float32))
         )
+        if (
+            q.is_cuda
+            and q.stride(-1) == 1
+            and not torch.compiler.is_compiling()
+        ):
+            return ssmax_scale_q(
+                q,
+                log1p_pos,
+                self.ssmax_scaling_s,
+                self.ssmax_scaling_b,
+                inplace=inplace,
+            )
         factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return q * factor.unsqueeze(-1).to(q.dtype)
 
@@ -180,7 +195,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             -1, self.num_local_heads, self.qk_head_dim
         )
         # SSMax is a per-token, per-head scalar, so it commutes with RoPE.
-        q = self._apply_ssmax(q, positions, forward_batch)
+        q = self._apply_ssmax(q, positions, forward_batch, inplace=True)
         if self.save_kv_cache:
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
             k_nope = self.kv_a_layernorm(latent_cache[..., : self.kv_lora_rank])

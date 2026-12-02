@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _ssmax_scale_q_kernel(
+    q_ptr,
+    out_ptr,
+    log1p_ptr,
+    s_ptr,
+    b_ptr,
+    q_s0,
+    q_s1,
+    out_s0,
+    out_s1,
+    lp_s0,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+
+    lp = tl.load(log1p_ptr + t * lp_s0).to(tl.float32)
+    s_val = tl.load(s_ptr + h).to(tl.float32)
+    b_val = tl.load(b_ptr + h).to(tl.float32)
+
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < D
+    q_val = tl.load(q_ptr + t * q_s0 + h * q_s1 + offs, mask=mask)
+    factor_q = (lp * s_val + b_val).to(q_val.dtype)
+    scaled = (q_val.to(tl.float32) * factor_q.to(tl.float32)).to(q_val.dtype)
+    tl.store(out_ptr + t * out_s0 + h * out_s1 + offs, scaled, mask=mask)
+
+
+def ssmax_scale_q(
+    q: torch.Tensor,
+    log1p_pos: torch.Tensor,
+    s: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Scale q [T, H, D] by (log1p_pos[t] * s[h] + b[h]).to(q.dtype) in one launch."""
+    num_tokens, num_heads, head_dim = q.shape
+    if num_tokens == 0 or num_heads == 0 or head_dim == 0:
+        return q if inplace else q.clone()
+    out = q if inplace else torch.empty_like(q)
+    _ssmax_scale_q_kernel[(num_tokens, num_heads)](
+        q,
+        out,
+        log1p_pos,
+        s,
+        b,
+        q.stride(0),
+        q.stride(1),
+        out.stride(0),
+        out.stride(1),
+        log1p_pos.stride(0),
+        D=head_dim,
+        BLOCK_D=triton.next_power_of_2(head_dim),
+        num_warps=2 if head_dim <= 128 else 4,
+    )
+    return out
+
+
+@triton.jit
+def _ssmax_scale_head_gates_kernel(
+    w_ptr,
+    out_ptr,
+    log1p_ptr,
+    s_ptr,
+    b_ptr,
+    w_s0,
+    out_s0,
+    lp_s0,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    lp = tl.load(log1p_ptr + t * lp_s0).to(tl.float32)
+    h = tl.arange(0, BLOCK_H)
+    mask = h < H
+    s_val = tl.load(s_ptr + h, mask=mask, other=0.0).to(tl.float32)
+    b_val = tl.load(b_ptr + h, mask=mask, other=0.0).to(tl.float32)
+    w_val = tl.load(w_ptr + t * w_s0 + h, mask=mask, other=0.0)
+    scaled = (w_val.to(tl.float32) * (lp * s_val + b_val)).to(w_val.dtype)
+    tl.store(out_ptr + t * out_s0 + h, scaled, mask=mask)
+
+
+def ssmax_scale_head_gates(
+    weights: torch.Tensor,
+    log1p_pos: torch.Tensor,
+    s: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Scale indexer head gates [T, H] by (log1p_pos[t] * s[h] + b[h]) in one launch."""
+    num_tokens, num_heads = weights.shape
+    if num_tokens == 0 or num_heads == 0:
+        return weights if inplace else weights.clone()
+    out = weights if inplace else torch.empty_like(weights)
+    _ssmax_scale_head_gates_kernel[(num_tokens,)](
+        weights,
+        out,
+        log1p_pos,
+        s,
+        b,
+        weights.stride(0),
+        out.stride(0),
+        log1p_pos.stride(0),
+        H=num_heads,
+        BLOCK_H=triton.next_power_of_2(num_heads),
+        num_warps=1 if num_heads <= 64 else 2,
+    )
+    return out
