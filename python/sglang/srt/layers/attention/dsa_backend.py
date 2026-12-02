@@ -3028,6 +3028,15 @@ class DeepseekSparseAttnBackend(
                 )
                 page_table_1 = topk_indices
                 page_table_1_flattened = self.forward_metadata.page_table_1_flattened
+                can_cache_shared_kv = (
+                    not save_kv_cache
+                    and self.has_shared_kv_consumers
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    and not torch.compiler.is_compiling()
+                    and not (is_cuda() and torch.cuda.is_current_stream_capturing())
+                    and not self._is_in_breakable_cuda_graph()
+                    and not self._is_in_tc_piecewise_cuda_graph()
+                )
                 if (
                     not save_kv_cache
                     and self.has_shared_kv_consumers
@@ -3042,7 +3051,8 @@ class DeepseekSparseAttnBackend(
                             )
                         ]
                     )
-                    metadata.page_table_1_flattened = page_table_1_flattened
+                    if can_cache_shared_kv:
+                        metadata.page_table_1_flattened = page_table_1_flattened
 
                 # flashmla_sparse_q8: FP8 compute on SM90 over a bf16 or fp8_e4m3 KV
                 # cache. The helper fuses the q concat with the bf16->fp8 cast; prefix
@@ -3096,11 +3106,7 @@ class DeepseekSparseAttnBackend(
                 # as the slot table) and differ only in the kernel they call.
                 if _has_prefix:
                     assert page_table_1_flattened is not None
-                    if (
-                        not save_kv_cache
-                        and self.has_shared_kv_consumers
-                        and not torch.compiler.is_compiling()
-                    ):
+                    if can_cache_shared_kv:
                         dequant_cache = self.forward_metadata.shared_kv_dequant_cache
                         if dequant_cache is None:
                             dequant_cache = {}

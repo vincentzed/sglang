@@ -180,7 +180,7 @@ def concat_and_cast_q_fp8_heads_kernel(
     if ROPE > 0:
         ro = tl.arange(0, ROPE)
         if ZERO_ROPE:
-            r = tl.zeros((BLOCK_H, ROPE), dtype=out_ptr.dtype.element_ty)
+            r = tl.zeros((BLOCK_H, ROPE), dtype=tl.float32).to(out_ptr.dtype.element_ty)
         else:
             r = tl.load(
                 q_rope_ptr + t * rope_s0 + hr[:, None] * rope_s1 + ro[None, :], mask=hm

@@ -434,6 +434,8 @@ class MistralLarge4Model(DeepseekV2Model):
             provider = self.layers[source].self_attn
             # Graph capture indexes attention modules by layer_id, so a consumer
             # must hold the provider's modules rather than equal copies.
+            if attn.has_rope != provider.has_rope:
+                provider.attn_mqa.is_nope_layer = False
             attn.attn_mqa = provider.attn_mqa
             attn.attn_mha = provider.attn_mha
             # Under DCP every DSA attention call goes through this module.
