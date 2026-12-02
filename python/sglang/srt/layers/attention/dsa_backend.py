@@ -491,6 +491,8 @@ class DSAMetadata:
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
+    # Per-forward dequantized KV cache reused across shared-KV consumer layers.
+    shared_kv_dequant_cache: Optional[dict[tuple[int, int], torch.Tensor]] = None
 
 
 @torch.compile
@@ -3094,9 +3096,32 @@ class DeepseekSparseAttnBackend(
                 # as the slot table) and differ only in the kernel they call.
                 if _has_prefix:
                     assert page_table_1_flattened is not None
-                    kv_cache = dequantize_k_cache_paged_dsa(
-                        kv_cache, page_table_1_flattened
-                    )
+                    if (
+                        not save_kv_cache
+                        and self.has_shared_kv_consumers
+                        and not torch.compiler.is_compiling()
+                    ):
+                        dequant_cache = self.forward_metadata.shared_kv_dequant_cache
+                        if dequant_cache is None:
+                            dequant_cache = {}
+                            self.forward_metadata.shared_kv_dequant_cache = (
+                                dequant_cache
+                            )
+                        cache_key = (
+                            kv_cache.data_ptr(),
+                            page_table_1_flattened.data_ptr(),
+                        )
+                        dequant_kv = dequant_cache.get(cache_key)
+                        if dequant_kv is None:
+                            dequant_kv = dequantize_k_cache_paged_dsa(
+                                kv_cache, page_table_1_flattened
+                            )
+                            dequant_cache[cache_key] = dequant_kv
+                        kv_cache = dequant_kv
+                    else:
+                        kv_cache = dequantize_k_cache_paged_dsa(
+                            kv_cache, page_table_1_flattened
+                        )
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 
