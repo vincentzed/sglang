@@ -27,7 +27,7 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_context, get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import can_dflash_slice_qkv_weight
 from sglang.srt.speculative.dspark_components.dspark_config import (
     builds_confidence_head,
@@ -54,15 +54,18 @@ def _fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return x_fp8, scale
 
 
-def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+def _fp8_weight_matmul(
+    hidden: torch.Tensor, weight: torch.Tensor, owner: nn.Module
+) -> torch.Tensor:
     """logits = hidden @ weight.T computed in fp8 via torch._scaled_mm."""
-    weight = lm_head.weight  # [N(vocab_slice), K(hidden)]
-    w_fp8 = getattr(lm_head, "_fp8_weight_cache", None)
-    w_scale = getattr(lm_head, "_fp8_wscale_cache", None)
-    if w_fp8 is None or w_fp8.shape != weight.shape:
+    key = (weight.data_ptr(), weight.shape, weight._version)
+    cache = getattr(owner, "_fp8_weight_cache_v2", None)
+    if cache is None or cache[0] != key:
         w_fp8, w_scale = _fp8_quant_per_row(weight)  # [N,K], [N,1]
-        lm_head._fp8_weight_cache = w_fp8
-        lm_head._fp8_wscale_cache = w_scale
+        if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
+            owner._fp8_weight_cache_v2 = (key, w_fp8, w_scale)
+    else:
+        _, w_fp8, w_scale = cache
     h_fp8, h_scale = _fp8_quant_per_row(hidden)  # [M,K], [M,1]
     # a=[M,K] fp8, b=[K,N] fp8 (col-major via .t()); scale_a per-row [M,1],
     # scale_b per-col [1,N]. Output cast back to hidden dtype.
@@ -75,12 +78,18 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
     )
 
 
-def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+    return _fp8_weight_matmul(hidden, lm_head.weight, lm_head)
+
+
+def _mxfp8_weight_matmul(
+    hidden: torch.Tensor, weight: torch.Tensor, owner: nn.Module
+) -> torch.Tensor:
     from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
 
-    weight = lm_head.weight
-    cache = getattr(lm_head, "_mxfp8_weight_cache", None)
-    if cache is None or cache[0].shape != weight.shape:
+    key = (weight.data_ptr(), weight.shape, weight._version)
+    cache = getattr(owner, "_mxfp8_weight_cache_v2", None)
+    if cache is None or cache[0] != key:
         n, k = weight.shape
         w_q, w_sf = mxfp8_quantize(
             weight.to(torch.bfloat16), is_sf_swizzled_layout=False
@@ -88,11 +97,17 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
         w_sf = block_scale_interleave(
             w_sf.view(torch.uint8).reshape(n, k // 32).contiguous()
         ).contiguous()
-        cache = (w_q, w_sf)
-        lm_head._mxfp8_weight_cache = cache
+        if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
+            owner._mxfp8_weight_cache_v2 = (key, w_q, w_sf)
+    else:
+        _, w_q, w_sf = cache
     h_q, h_sf = mxfp8_quantize(hidden.to(torch.bfloat16), is_sf_swizzled_layout=True)
-    logits = mm_mxfp8(h_q, cache[0].t(), h_sf, cache[1], backend="cute-dsl")
+    logits = mm_mxfp8(h_q, w_q.t(), h_sf, w_sf, backend="cute-dsl")
     return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
+
+
+def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+    return _mxfp8_weight_matmul(hidden, lm_head.weight, lm_head)
 
 
 def _is_pow2(n: int) -> bool:
@@ -277,9 +292,30 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         return self.markov_w1(token_ids.long())
 
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
+        weight = (
+            self.markov_w2.weight
+            if self._w2_rows is None
+            else self.markov_w2.weight[self._w2_rows]
+        )
+        if (
+            get_context().is_config_namespace_published("spec")
+            and weight.is_floating_point()
+            and latent_states.ndim == 2
+            and latent_states.shape[0] > 0
+        ):
+            dtype = get_spec().speculative_dspark_lm_head_dtype
+            if dtype == "fp8" and weight.shape[-1] % 16 == 0:
+                return _fp8_weight_matmul(latent_states, weight, self.markov_w2)
+            if (
+                dtype == "mxfp8"
+                and latent_states.is_cuda
+                and weight.shape[-1] % 32 == 0
+                and weight.shape[0] % 128 == 0
+            ):
+                return _mxfp8_weight_matmul(latent_states, weight, self.markov_w2)
         if self._w2_rows is None:
             return self.markov_w2(latent_states)
-        return F.linear(latent_states, self.markov_w2.weight[self._w2_rows])
+        return F.linear(latent_states, weight)
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
         # The bias comes out in the embedding's dtype.
