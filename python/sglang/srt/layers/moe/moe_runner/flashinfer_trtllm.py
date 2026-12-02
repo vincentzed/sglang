@@ -4,7 +4,7 @@ import contextvars
 import functools
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generator, Optional, cast
+from typing import TYPE_CHECKING, Any, Generator, NamedTuple, Optional, cast
 
 import torch
 from packaging.version import Version
@@ -1916,9 +1916,19 @@ class FlashInferTrtllmFp4MoeQuantInfo(MoeQuantInfo):
     gemm1_clamp_limit: Optional[torch.Tensor] = None
 
 
+class Nvfp4RoutedInputPreQuant(NamedTuple):
+    """Pre-quantized NVFP4 routed-MoE activations produced on a side stream."""
+
+    x_q: torch.Tensor
+    x_sf: torch.Tensor
+    ready: torch.cuda.Event
+
+
 def quantize_hidden_states_fp4(
     hidden_states: torch.Tensor,
     input_scale_quant: torch.Tensor,
+    *,
+    enable_pdl: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Quantize hidden states to FP4 for TRTLLM MoE.
@@ -1937,7 +1947,11 @@ def quantize_hidden_states_fp4(
         16,  # sf_vec_size
         False,  # use_ue8m0
         False,  # is_sf_swizzled_layout
-        enable_pdl=trtllm_moe_enable_pdl(hidden_states.shape[0]),
+        enable_pdl=(
+            trtllm_moe_enable_pdl(hidden_states.shape[0])
+            if enable_pdl is None
+            else enable_pdl
+        ),
     )
 
     seq_len, hidden_size = hidden_states.shape
@@ -2007,6 +2021,8 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
 
     # Quantize hidden states to FP4
     hidden_states_scale = dispatch_output.hidden_states_scale
+    pre_quant = getattr(dispatch_output, "hidden_states_pre_quant", None)
+    input_ready: Optional[torch.cuda.Event] = None
     per_token_scale = None
     unpadded_hidden_size = hidden_states.shape[-1]
     hidden_pad = 0
@@ -2022,6 +2038,12 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
         # the dispatcher, so pass them through unchanged.
         hs_fp4 = hidden_states
         hs_scale_linear = hidden_states_scale
+    elif (
+        hidden_pad == 0
+        and not quant_info.use_per_token_activation
+        and isinstance(pre_quant, Nvfp4RoutedInputPreQuant)
+    ):
+        hs_fp4, hs_scale_linear, input_ready = pre_quant
     elif quant_info.use_per_token_activation:
         from flashinfer import SfLayout, nvfp4_quantize
 
@@ -2159,6 +2181,8 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
         )
         moe_kwargs["output"] = symm_output
+        if input_ready is not None:
+            torch.cuda.current_stream().wait_event(input_ready)
         result = trtllm_fp4_block_scale_routed_moe(**moe_kwargs)
         if defer_finalize:
             result = _make_deferred_finalize_output(
@@ -2216,7 +2240,8 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             enable_pdl=trtllm_moe_enable_pdl(hs_fp4.shape[0]),
         )
         moe_kwargs["output"] = symm_output
-
+        if input_ready is not None:
+            torch.cuda.current_stream().wait_event(input_ready)
         result = trtllm_fp4_block_scale_moe(**moe_kwargs)
         if defer_finalize:
             result = _make_deferred_finalize_output(result, top_k=topk_config.top_k)

@@ -1310,7 +1310,13 @@ class DeepseekV2MoE(nn.Module):
             and pre_quant_input is None
             and self._should_quant_routed_input_mxfp8(hidden_states)
         )
-        if should_quant_routed_input_mxfp8:
+        should_quant_routed_input_nvfp4 = (
+            not use_flashinfer_trtllm_bypass
+            and pre_quant_input is None
+            and not should_quant_routed_input_mxfp8
+            and self._should_quant_routed_input_nvfp4(hidden_states)
+        )
+        if should_quant_routed_input_mxfp8 or should_quant_routed_input_nvfp4:
             self.routed_quant_stream.wait_stream(current_stream)
         has_shared_output = (
             hidden_states.shape[0] > 0 and self.num_fused_shared_experts == 0
@@ -1358,6 +1364,20 @@ class DeepseekV2MoE(nn.Module):
                 )
                 ready = self.routed_quant_stream.record_event()
             routed_pre_quant_input = Mxfp8RoutedInputPreQuant(x_q, x_sf, ready)
+        elif should_quant_routed_input_nvfp4:
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                Nvfp4RoutedInputPreQuant,
+                quantize_hidden_states_fp4,
+            )
+
+            with torch.cuda.stream(self.routed_quant_stream):
+                x_q, x_sf = quantize_hidden_states_fp4(
+                    hidden_states,
+                    self.experts.w13_input_scale_quant,
+                    enable_pdl=False,
+                )
+                ready = self.routed_quant_stream.record_event()
+            routed_pre_quant_input = Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
         deferred_finalize = (
             has_shared_output
             and not self._shared_expert_tp1
@@ -2111,6 +2131,50 @@ class DeepseekV2MoE(nn.Module):
             and hidden_states.shape[0] > 0
             and hidden_states.dtype == torch.bfloat16
             and self._routed_mxfp8_prequant_static_enabled
+        )
+
+    @cached_property
+    def _routed_nvfp4_prequant_static_enabled(self) -> bool:
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptNvFp4FusedMoEMethod,
+        )
+
+        if not _is_cuda or self.routed_quant_stream is None:
+            return False
+        if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
+            return False
+        if not get_moe_runner_backend().is_flashinfer_trtllm():
+            return False
+        experts = self.experts
+        if not isinstance(experts, FusedMoE):
+            return False
+        quant_method = experts.quant_method
+        if not isinstance(quant_method, ModelOptNvFp4FusedMoEMethod):
+            return False
+        if not quant_method._moe_runner_backend.is_flashinfer_trtllm():
+            return False
+        if quant_method.quant_config.use_per_token_activation:
+            return False
+        if getattr(experts, "trtllm_padded_hidden_size", None) is not None:
+            return False
+        if getattr(experts, "_mega_moe_nvfp4", False):
+            return False
+        if getattr(experts, "w13_input_scale_quant", None) is None:
+            return False
+        if not isinstance(experts.dispatcher, StandardDispatcher):
+            return False
+        if should_use_flashinfer_cutlass_moe_fp4_allgather():
+            return False
+        return True
+
+    def _should_quant_routed_input_nvfp4(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            torch.cuda.is_current_stream_capturing()
+            and not is_in_tc_piecewise_cuda_graph()
+            and hidden_states.shape[0] > 0
+            and hidden_states.dtype == torch.bfloat16
+            and self._routed_nvfp4_prequant_static_enabled
         )
 
     def op_gate(self, state):
@@ -3293,6 +3357,19 @@ class DeepseekV2Model(nn.Module):
             ),
             stage_facts=lambda idx: self.decoder_layer_cls.stage_facts(config, idx),
         )
+
+        self.routed_quant_stream = (
+            torch.cuda.Stream()
+            if _is_cuda
+            and get_platform().is_blackwell
+            and get_moe_runner_backend().is_flashinfer_trtllm()
+            else None
+        )
+        if self.routed_quant_stream is not None:
+            for layer in self.layers[self.start_layer : self.end_layer]:
+                mlp = getattr(layer, "mlp", None)
+                if isinstance(mlp, DeepseekV2MoE) and mlp.routed_quant_stream is None:
+                    mlp.routed_quant_stream = self.routed_quant_stream
 
         local_layer_ids = list(range(self.start_layer, self.end_layer))
         self.next_full_attention_layer_id = dict(
