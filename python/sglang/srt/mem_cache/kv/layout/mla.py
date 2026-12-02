@@ -10,6 +10,7 @@ import torch
 
 from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
+    set_mla_kv_buffer_cast_triton,
     set_mla_kv_buffer_triton,
 )
 from sglang.srt.mem_cache.device_pool_info import MLABufferInfo
@@ -390,6 +391,21 @@ class MLAView(MLAKVView):
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
+        if (
+            current_platform.is_cuda()
+            and self.dtype == torch.float8_e4m3fn
+            and cache_k_nope.dtype == torch.bfloat16
+            and cache_k_rope is not None
+            and cache_k_rope.dtype == torch.bfloat16
+            and cache_k_rope.numel() > 0
+        ):
+            set_mla_kv_buffer_cast_triton(
+                self.kv_buffer[layer_id].view(self.dtype),
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+            )
+            return
         if cache_k_nope.dtype != self.dtype:
             cache_k_nope = cache_k_nope.to(self.dtype)
             if cache_k_rope is not None and cache_k_rope.numel() > 0:
