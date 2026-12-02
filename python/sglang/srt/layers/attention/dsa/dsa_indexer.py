@@ -209,6 +209,7 @@ if _is_cuda:
     from sglang.kernels.ops.attention.dsa.indexer_k import (
         fused_k_indexer_norm_rope,
         fused_k_indexer_norm_rope_store,
+        fused_k_indexer_norm_store,
     )
     from sglang.kernels.ops.attention.dsa.indexer_q import (
         fused_q_indexer_rope_first_quant,
@@ -1234,6 +1235,34 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
         if self.skip_rope:
+            pool = get_token_to_kv_pool()
+            page_size = pool.index_page_size
+            if hasattr(pool, "invalidate_index_buffer_for_layer"):
+                pool.invalidate_index_buffer_for_layer(layer_id)
+            if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
+                return
+            if (
+                not _is_fp8_fnuz
+                and out_cache_loc is not None
+                and not dsa_shards_index_k()
+                and can_use_dsa_fused_store(
+                    torch.bfloat16, out_cache_loc.dtype, page_size
+                )
+            ):
+                for buf, loc, rows in _index_k_write_targets(
+                    pool, layer_id, out_cache_loc
+                ):
+                    fused_k_indexer_norm_store(
+                        key_raw if rows is None else key_raw.index_select(0, rows),
+                        buf,
+                        loc,
+                        self.k_norm.weight,
+                        self.k_norm.bias,
+                        self.k_norm.variance_epsilon,
+                        page_size,
+                        hadamard=self.fused_indexer_hadamard,
+                    )
+                return
             self._store_index_k_cache(
                 forward_batch=forward_batch,
                 layer_id=layer_id,
