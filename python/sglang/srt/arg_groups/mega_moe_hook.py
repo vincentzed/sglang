@@ -73,10 +73,27 @@ def mega_moe_needs_token_budget(
     model_arch: str, hf_quant_config: dict, quantization: str | None
 ) -> bool:
     # NVFP4 experts are repacked into the mega layout at load: no fallback.
-    nvfp4_experts = quantization in (
-        "modelopt_fp4",
-        "minimax_m3_nvfp4",
-    ) or "FP4" in str(hf_quant_config.get("quant_algo", ""))
+    mixed_nvfp4 = False
+    if quantization == "modelopt_mixed" and isinstance(hf_quant_config, dict):
+        quantized_layers = hf_quant_config.get("quantized_layers")
+        if not isinstance(quantized_layers, dict):
+            nested = hf_quant_config.get("quantization")
+            quantized_layers = (
+                nested.get("quantized_layers") if isinstance(nested, dict) else None
+            )
+        if isinstance(quantized_layers, dict):
+            mixed_nvfp4 = any(
+                ".experts" in name
+                and "shared_expert" not in name
+                and isinstance(info, dict)
+                and "FP4" in str(info.get("quant_algo", "")).upper()
+                for name, info in quantized_layers.items()
+            )
+    nvfp4_experts = (
+        quantization in ("modelopt_fp4", "minimax_m3_nvfp4")
+        or mixed_nvfp4
+        or "FP4" in str(hf_quant_config.get("quant_algo", ""))
+    )
     return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
 
 

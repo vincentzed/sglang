@@ -177,6 +177,32 @@ def handle_moe_kernel_config(server_args: Any):
         )
 
 
+def _has_modelopt_mixed_nvfp4_experts(model_config: Any, quantization: Any) -> bool:
+    if quantization != "modelopt_mixed":
+        return False
+    hf_config = getattr(model_config, "hf_config", None)
+    quant_cfg = getattr(hf_config, "quantization_config", None)
+    if not isinstance(quant_cfg, dict):
+        text_cfg = getattr(hf_config, "text_config", None)
+        quant_cfg = getattr(text_cfg, "quantization_config", None)
+    if not isinstance(quant_cfg, dict):
+        return False
+    quantized_layers = quant_cfg.get("quantized_layers")
+    if not isinstance(quantized_layers, dict):
+        nested = quant_cfg.get("quantization")
+        quantized_layers = (
+            nested.get("quantized_layers") if isinstance(nested, dict) else None
+        )
+    if not isinstance(quantized_layers, dict):
+        return False
+    routed_algos = {
+        str(info.get("quant_algo", "")).upper()
+        for name, info in quantized_layers.items()
+        if ".experts" in name and "shared_expert" not in name and isinstance(info, dict)
+    }
+    return routed_algos == {"NVFP4"}
+
+
 def handle_flashinfer_a2a_dispatch_type(server_args: Any):
     cfg = resolving_view(server_args)
     cli_dispatch_type = cfg.flashinfer_a2a_dispatch_type
@@ -190,9 +216,11 @@ def handle_flashinfer_a2a_dispatch_type(server_args: Any):
 
     dispatch_type = cli_dispatch_type or "auto"
 
+    model_config = model_config_of(server_args)
     supports_nvfp4_dispatch = (
         cfg.quantization == "modelopt_fp4"
-        or model_config_of(server_args).nvfp4_moe_meta is not None
+        or model_config.nvfp4_moe_meta is not None
+        or _has_modelopt_mixed_nvfp4_experts(model_config, cfg.quantization)
     )
     if dispatch_type == "auto":
         if cfg.quantization == "mxfp8":
@@ -280,6 +308,8 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         "Qwen3MoeForCausalLM",
         "KimiK3ForConditionalGeneration",
         "KimiK3LinearForCausalLM",
+        "MistralLarge4ForCausalLM",
+        "PixtralForConditionalGeneration",
     )
     if not any(
         architecture in validated_architectures for architecture in architectures
@@ -291,6 +321,7 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
 
     quantization = resolved_view(server_args).quantization
+    mixed_nvfp4_experts = _has_modelopt_mixed_nvfp4_experts(model_config, quantization)
     supports_megamoe_quantization = (
         quantization in ("mxfp8", "modelopt_fp4")
         or (
@@ -299,6 +330,7 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
         or model_config.is_fp4_experts
         or model_config.nvfp4_moe_meta is not None
+        or mixed_nvfp4_experts
     )
     if not supports_megamoe_quantization:
         raise ValueError(
@@ -313,6 +345,7 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
     uses_modelopt_nvfp4_moe = (
         quantization in ("modelopt_fp4", "nvfp4_online")
         or model_config.nvfp4_moe_meta is not None
+        or mixed_nvfp4_experts
     )
     if (
         envs.SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK.get() > 0
@@ -593,6 +626,10 @@ def handle_a2a_moe(server_args: Any):
                 and (
                     resolved_view(server_args).quantization == "modelopt_fp4"
                     or model_config_of(server_args).nvfp4_moe_meta is not None
+                    or _has_modelopt_mixed_nvfp4_experts(
+                        model_config_of(server_args),
+                        resolved_view(server_args).quantization,
+                    )
                 )
             ):
                 envs.SGLANG_MOE_NVFP4_DISPATCH.set(True)
