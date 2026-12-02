@@ -344,6 +344,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         index_rope_dim = getattr(config, "index_rope_dim", None)
         if index_rope_dim is not None:
             rope_head_dim = index_rope_dim
+        indexer_nope_flags = getattr(config, "indexer_nope_layer_flags", None)
+        if indexer_nope_flags is not None and indexer_nope_flags[layer_id]:
+            rope_head_dim = 0
         self.skip_rope = rope_head_dim == 0
         self.apply_hadamard = getattr(config, "index_apply_hadamard", True)
         self.bf16_head_gate = getattr(config, "index_bf16_head_gate", False)
@@ -643,11 +646,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             _FUSED_FP8_WRITER_LOGGED = True
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
+        allow_per_layer_nope = (
+            not is_neox_style
+            and getattr(config, "indexer_nope_layer_flags", None) is not None
+        )
         return (
             _is_cuda
             and not envs.SGLANG_DISABLE_DSA_INDEXER_FUSION.get()
             and (not is_neox_style or getattr(config, "index_fused_neox_rope", False))
-            and not self.skip_rope
+            and (not self.skip_rope or allow_per_layer_nope)
         )
 
     @contextlib.contextmanager
@@ -1369,7 +1376,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.skip_rope:
             return indexer_q_quant_head_gate(
-                q.contiguous(), weights_raw, self.softmax_scale, self.scale_fmt
+                q.contiguous(),
+                weights_raw,
+                self.softmax_scale,
+                self.scale_fmt,
+                bf16_head_gate=self.bf16_head_gate,
             )
         return fused_q_indexer_rope_first_quant(
             q.contiguous(),

@@ -17,6 +17,7 @@ def _indexer_q_quant_head_gate_kernel(
     SOFTMAX_SCALE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    BF16_GATE_ROUND: tl.constexpr = True,
 ):
     # Keep act_quant's arithmetic and the BF16 gate rounding point unchanged.
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -33,7 +34,10 @@ def _indexer_q_quant_head_gate_kernel(
     gate = tl.load(
         G + rows // HEADS * GATE_STRIDE + rows % HEADS, rows < ROWS, other=0
     ).to(tl.float32)
-    gate = (gate * GATE_SCALE).to(tl.bfloat16).to(tl.float32)
+    if BF16_GATE_ROUND:
+        gate = (gate * GATE_SCALE).to(tl.bfloat16).to(tl.float32)
+    else:
+        gate = gate * GATE_SCALE
     tl.store(W + rows, gate * scale * SOFTMAX_SCALE, rows < ROWS)
 
 
@@ -42,6 +46,8 @@ def indexer_q_quant_head_gate(
     gate: torch.Tensor,
     softmax_scale: float,
     scale_fmt: str | None = None,
+    *,
+    bf16_head_gate: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Kimi's no-RoPE indexer Q quantization and BF16 head-gate scaling.
 
@@ -69,6 +75,7 @@ def indexer_q_quant_head_gate(
             softmax_scale,
             scale_fmt is not None,
             32,
+            BF16_GATE_ROUND=bf16_head_gate,
             num_stages=0 if scale_fmt is not None else 2,
         )
     return q8, weights
