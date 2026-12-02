@@ -32,11 +32,21 @@ from transformers.models.pixtral.modeling_pixtral import (
 )
 
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.attention.vision import VisionAttention
+from sglang.srt.layers.attention.vision import (
+    VisionAttention,
+    VisionAttentionMetadata,
+    prepare_flashinfer_cudnn_vision_attention_metadata,
+    prepare_vision_attention_metadata,
+)
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    RowParallelLinear,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
@@ -185,6 +195,12 @@ class PixtralForConditionalGeneration(nn.Module):
         )
         vision_lang_adapter_dict = dict(self.vision_language_adapter.named_parameters())
 
+        vision_stacked_params_mapping = (
+            (".attention.qkv_proj", ".attention.wq", "q"),
+            (".attention.qkv_proj", ".attention.wk", "k"),
+            (".attention.qkv_proj", ".attention.wv", "v"),
+        )
+
         def llm_weights_generator():
             # Single pass over weights
             for name, w in weights:
@@ -196,9 +212,29 @@ class PixtralForConditionalGeneration(nn.Module):
                     # TODO: Remove this if condition once the model is fixed
                     if "fake_quantizer.qscale_act" in trimmed_name:
                         continue
-                    param = vision_encoder_dict[trimmed_name]
-                    with torch.no_grad():
-                        default_weight_loader(param, w)
+                    for param_name, weight_name, shard_id in vision_stacked_params_mapping:
+                        if weight_name in trimmed_name:
+                            transformed_name = trimmed_name.replace(
+                                weight_name, param_name
+                            )
+                            param = vision_encoder_dict[transformed_name]
+                            weight_loader = getattr(
+                                param, "weight_loader", default_weight_loader
+                            )
+                            with torch.no_grad():
+                                weight_loader(param, w, shard_id)
+                            break
+                    else:
+                        if ".attention.wo." in trimmed_name:
+                            trimmed_name = trimmed_name.replace(
+                                ".attention.wo.", ".attention.proj."
+                            )
+                        param = vision_encoder_dict[trimmed_name]
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        with torch.no_grad():
+                            weight_loader(param, w)
                 elif is_patch_merger((name, w)):
                     # Load vision patch merger weights directly
                     trimmed_name = ".".join(name.split(".")[1:])
@@ -470,42 +506,76 @@ class VisionTransformer(nn.Module):
         """
         patch_embeds_list = [self.patch_conv(img.to(self.dtype)) for img in images]
 
-        patch_embeds = [p.flatten(2).permute(0, 2, 1) for p in patch_embeds_list]
-
-        patch_embeds = torch.cat(patch_embeds, dim=1)
-        patch_embeds_shape = patch_embeds.shape
-        patch_embeds = patch_embeds.view(-1, patch_embeds_shape[-1])
-        patch_embeds = self.ln_pre(patch_embeds)
-        patch_embeds = patch_embeds.view(patch_embeds_shape)
+        seqlens = [
+            p.shape[-2] * p.shape[-1]
+            for p in patch_embeds_list
+            for _ in range(p.shape[0])
+        ]
+        patch_embeds = torch.cat(
+            [
+                p.flatten(2).permute(0, 2, 1).reshape(-1, p.shape[1])
+                for p in patch_embeds_list
+            ],
+            dim=0,
+        )
+        patch_embeds = self.ln_pre(patch_embeds).unsqueeze(0)
 
         # positional embeddings
-        positions = position_meshgrid(patch_embeds_list).to(self.device)
+        positions = position_meshgrid(patch_embeds_list, expand_batch=True).to(
+            patch_embeds.device
+        )
         freqs_cis = self.freqs_cis[positions[:, 0], positions[:, 1]]
 
-        # pass through Transformer with a block diagonal mask delimiting images
-        mask = _get_pixtral_attention_mask(
-            [p.shape[-2] * p.shape[-1] for p in patch_embeds_list], patch_embeds
+        cu = [0]
+        for sl in seqlens:
+            cu.append(cu[-1] + sl)
+        cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=patch_embeds.device)
+        max_seqlen = max(seqlens) if seqlens else 0
+        first_attn = (
+            self.transformer.layers[0].attention if self.transformer.layers else None
         )
-        return self.transformer(patch_embeds, mask=mask, freqs_cis=freqs_cis)
+        if first_attn is not None and first_attn.qkv_backend_name == "flashinfer_cudnn":
+            forward_metadata = prepare_flashinfer_cudnn_vision_attention_metadata(
+                cu_seqlens,
+                device=patch_embeds.device,
+                elem_per_token=first_attn.q_size,
+            )
+        else:
+            forward_metadata = prepare_vision_attention_metadata(
+                cu_seqlens,
+                device=patch_embeds.device,
+                max_seqlen=max_seqlen,
+            )
+        out = self.transformer(
+            patch_embeds,
+            cu_seqlens=cu_seqlens,
+            freqs_cis=freqs_cis,
+            forward_metadata=forward_metadata,
+        )
+        if len(patch_embeds_list) == 1 and patch_embeds_list[0].shape[0] > 1:
+            bsz = patch_embeds_list[0].shape[0]
+            out = out.view(bsz, -1, out.shape[-1])
+        return out
 
 
 def position_meshgrid(
     patch_embeds_list: list[torch.Tensor],
+    expand_batch: bool = False,
 ) -> torch.Tensor:
-    positions = torch.cat(
-        [
-            torch.stack(
-                torch.meshgrid(
-                    torch.arange(p.shape[-2]),
-                    torch.arange(p.shape[-1]),
-                    indexing="ij",
-                ),
-                dim=-1,
-            ).reshape(-1, 2)
-            for p in patch_embeds_list
-        ]
-    )
-    return positions
+    grids = []
+    for p in patch_embeds_list:
+        grid = torch.stack(
+            torch.meshgrid(
+                torch.arange(p.shape[-2]),
+                torch.arange(p.shape[-1]),
+                indexing="ij",
+            ),
+            dim=-1,
+        ).reshape(-1, 2)
+        if expand_batch and p.ndim == 4 and p.shape[0] > 1:
+            grid = grid.repeat(p.shape[0], 1)
+        grids.append(grid)
+    return torch.cat(grids)
 
 
 class PixtralHFMLP(nn.Module):
@@ -714,48 +784,38 @@ class FeedForward(nn.Module):
         return self.w2(F.silu(self.w1(x)) * self.w3(x))
 
 
-class Attention(nn.Module):
-    def __init__(self, args: VisionEncoderArgs):
-        super().__init__()
-        self.args = args
-        assert not args.hidden_size % args.num_attention_heads
-        self.n_heads = args.num_attention_heads
-        self.head_dim = args.hidden_size // args.num_attention_heads
-
-        self.wq = nn.Linear(args.hidden_size, args.hidden_size, bias=False)
-        self.wk = nn.Linear(args.hidden_size, args.hidden_size, bias=False)
-        self.wv = nn.Linear(args.hidden_size, args.hidden_size, bias=False)
-        self.wo = nn.Linear(args.hidden_size, args.hidden_size, bias=False)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        mask: torch.Tensor,
-        freqs_cis: torch.Tensor,
-    ) -> torch.Tensor:
-        batch, patches, _ = x.shape
-
-        q, k, v = self.wq(x), self.wk(x), self.wv(x)
-        q = q.reshape(batch, patches, self.n_heads, self.head_dim)
-        k = k.reshape(batch, patches, self.n_heads, self.head_dim)
-        v = v.reshape(batch, patches, self.n_heads, self.head_dim)
-
-        q, k = apply_rotary_emb_vit(q, k, freqs_cis=freqs_cis)
-
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
-        out = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        out = out.transpose(1, 2)
-
-        out = out.reshape(batch, patches, self.n_heads * self.head_dim)
-        return self.wo(out)
+def _apply_pixtral_rotary_emb(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    position_embeddings: torch.Tensor,
+    x_shape: Tuple[int, ...],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    del x_shape
+    q_rot, k_rot = apply_rotary_emb_vit(
+        q.unsqueeze(0), k.unsqueeze(0), freqs_cis=position_embeddings
+    )
+    return q_rot.squeeze(0), k_rot.squeeze(0)
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, args: VisionEncoderArgs):
+    def __init__(self, args: VisionEncoderArgs, layer_id: int = 0):
         super().__init__()
-        self.attention = Attention(args)
+        attn_tp_size = get_parallel().attn_tp_size
+        use_data_parallel = (args.num_attention_heads % attn_tp_size) != 0
+        self.attention = VisionAttention(
+            embed_dim=args.hidden_size,
+            num_heads=args.num_attention_heads,
+            projection_size=args.hidden_size,
+            use_qkv_parallel=True,
+            dropout=0.0,
+            flatten_batch=True,
+            qkv_bias=False,
+            proj_bias=False,
+            use_data_parallel=use_data_parallel,
+            use_dp_attention_reduce=not use_data_parallel,
+            customized_position_embedding_applier=_apply_pixtral_rotary_emb,
+            prefix=f"transformer.layers.{layer_id}.attention",
+        )
         self.feed_forward = FeedForward(args)
         self.attention_norm = RMSNorm(args.hidden_size, eps=1e-5)
         self.ffn_norm = RMSNorm(args.hidden_size, eps=1e-5)
@@ -763,12 +823,18 @@ class TransformerBlock(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        mask: torch.Tensor,
+        cu_seqlens: torch.Tensor,
         freqs_cis: torch.Tensor,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> torch.Tensor:
         attention_norm_x = self.attention_norm(x.view(-1, x.shape[-1]))
         attention_norm_x = attention_norm_x.view(x.shape)
-        r = self.attention.forward(attention_norm_x, mask=mask, freqs_cis=freqs_cis)
+        r = self.attention(
+            attention_norm_x,
+            cu_seqlens=cu_seqlens,
+            position_embeddings=freqs_cis,
+            forward_metadata=forward_metadata,
+        )
         h = x + r
         ffn_norm_h = self.ffn_norm(h.view(-1, h.shape[-1]))
         ffn_norm_h = ffn_norm_h.view(h.shape)
@@ -781,17 +847,23 @@ class Transformer(nn.Module):
     def __init__(self, args: VisionEncoderArgs):
         super().__init__()
         self.layers = torch.nn.ModuleList()
-        for _ in range(args.num_hidden_layers):
-            self.layers.append(TransformerBlock(args))
+        for layer_id in range(args.num_hidden_layers):
+            self.layers.append(TransformerBlock(args, layer_id=layer_id))
 
     def forward(
         self,
         x: torch.Tensor,
-        mask: torch.Tensor,
+        cu_seqlens: torch.Tensor,
         freqs_cis: torch.Tensor | None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> torch.Tensor:
         for layer in self.layers:
-            x = layer(x, mask=mask, freqs_cis=freqs_cis)
+            x = layer(
+                x,
+                cu_seqlens=cu_seqlens,
+                freqs_cis=freqs_cis,
+                forward_metadata=forward_metadata,
+            )
         return x
 
 
