@@ -407,6 +407,8 @@ class MistralLarge4DSparkModel(MLADSparkModel):
     soft cap before the Markov bias is added.
     """
 
+    supports_vocab_parallel_draft_logits = True
+
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         hidden_size = int(config.hidden_size)

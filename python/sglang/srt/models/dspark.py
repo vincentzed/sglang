@@ -276,7 +276,9 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         return self.markov_w1(token_ids.long())
 
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
-        return self.markov_w2(latent_states)
+        if self._w2_rows is None:
+            return self.markov_w2(latent_states)
+        return F.linear(latent_states, self.markov_w2.weight[self._w2_rows])
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
         # The bias comes out in the embedding's dtype.
@@ -291,9 +293,7 @@ class VanillaMarkov(BaseDSparkMarkovHead):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         del hidden_states
         latent = self.get_prev_embeddings(prev_tokens)
-        if self._w2_rows is None:
-            return self.project_bias(latent), state
-        return F.linear(latent, self.markov_w2.weight[self._w2_rows]), state
+        return self.project_bias(latent), state
 
     def greedy_w2_weight(self) -> Optional[torch.Tensor]:
         # The fused kernel picks a token from its own columns, no cross-rank exchange.
@@ -638,7 +638,7 @@ class DSparkDraftMixin:
         ):
             return
         if (
-            type(self.markov_head) is VanillaMarkov
+            type(self.markov_head) in (VanillaMarkov, GatedMarkovHead, RNNHead)
             and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
         ):
             self.markov_head.configure_tp_shard(
