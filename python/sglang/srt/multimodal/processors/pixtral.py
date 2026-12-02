@@ -1,3 +1,4 @@
+import bisect
 import copy
 import math
 from typing import Any, List, Optional, Tuple, Union
@@ -69,6 +70,7 @@ class PixtralProcessor(BaseMultimodalProcessor):
             self._img_break_id,
             self._img_end_id,
         } - {None, tokenizer.unk_token_id}
+        self._non_img_grid_token_ids = tuple(self._grid_token_ids - {self.IM_TOKEN_ID})
         self._mistral_common_image_encoder = mistral_common_image_encoder(tokenizer)
         tokenizer.add_special_tokens(
             {
@@ -110,10 +112,7 @@ class PixtralProcessor(BaseMultimodalProcessor):
             and bool(image_data)
             and not self._all_mm_data_is_preprocessed(image_data)
             and input_text.count(self.IM_TOKEN_ID) == len(image_data)
-            and not any(
-                token_id in self._grid_token_ids and token_id != self.IM_TOKEN_ID
-                for token_id in input_text
-            )
+            and not any(tid in input_text for tid in self._non_img_grid_token_ids)
         )
 
     async def _process_placeholder_prompt(
@@ -154,19 +153,60 @@ class PixtralProcessor(BaseMultimodalProcessor):
         grid_ids: List[int],
         mm_items: List[MultimodalDataItem],
     ) -> List[int]:
-        image_runs = []
-        run = []
+        grid_token_ids = self._grid_token_ids
+        img_end_id = self._img_end_id
+        im_token_id = self.IM_TOKEN_ID
+
+        contiguous_runs: List[Tuple[int, int]] = []
+        image_runs: List[List[int]] = []
+        all_contiguous = True
+        run_start: Optional[int] = None
+        run_len = 0
+        run: List[int] = []
         for pos, token_id in enumerate(grid_ids):
-            if token_id in self._grid_token_ids:
+            if token_id in grid_token_ids:
+                if run_start is None:
+                    run_start = pos
+                elif pos != run_start + run_len:
+                    all_contiguous = False
+                run_len += 1
                 run.append(pos)
-                if token_id == self._img_end_id:
+                if token_id == img_end_id:
+                    contiguous_runs.append((run_start, pos + 1))
                     image_runs.append(run)
+                    run_start = None
+                    run_len = 0
                     run = []
+
+        if all_contiguous:
+            input_ids: List[int] = []
+            run_starts: List[int] = []
+            run_deltas: List[int] = []
+            cursor = 0
+            for start, end in contiguous_runs:
+                idx = prompt_ids.index(im_token_id, cursor)
+                if idx > cursor:
+                    input_ids.extend(prompt_ids[cursor:idx])
+                run_starts.append(start)
+                run_deltas.append(len(input_ids) - start)
+                input_ids.extend(grid_ids[start:end])
+                cursor = idx + 1
+            if cursor < len(prompt_ids):
+                input_ids.extend(prompt_ids[cursor:])
+            for item in mm_items:
+                new_offsets = []
+                for s, e in item.offsets:
+                    r_idx = bisect.bisect_right(run_starts, s) - 1
+                    delta = run_deltas[r_idx]
+                    new_offsets.append((s + delta, e + delta))
+                item.offsets = new_offsets
+            return input_ids
+
         input_ids = []
         grid_to_prompt_offset = {}
         runs = iter(image_runs)
         for token_id in prompt_ids:
-            if token_id != self.IM_TOKEN_ID:
+            if token_id != im_token_id:
                 input_ids.append(token_id)
                 continue
             for pos in next(runs):
