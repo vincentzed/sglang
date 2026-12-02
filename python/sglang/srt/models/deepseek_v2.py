@@ -346,6 +346,52 @@ class DeepseekV2MLP(nn.Module):
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
+        self._can_fuse_silu_fp8_down: Optional[bool] = None
+
+    def _resolve_can_fuse_silu_fp8_down(self) -> bool:
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+        from sglang.srt.layers.quantization.fp8_utils import (
+            deepgemm_w8a8_block_fp8_linear_with_fallback,
+        )
+
+        if (
+            not _is_cuda
+            or self.swiglu_limit is not None
+            or get_lora().enable_lora
+            or get_lora().lora_paths
+            or get_exec().deterministic.enable_deterministic_inference
+        ):
+            return False
+        qm = getattr(self.down_proj, "quant_method", None)
+        if not isinstance(qm, Fp8LinearMethod):
+            return False
+        if (
+            not qm.block_quant
+            or qm.use_mxfp8
+            or qm.use_marlin
+            or qm.block_fp8_as_mxfp8
+            or qm.weight_block_size != [128, 128]
+            or getattr(qm.w8a8_block_fp8_linear, "func", qm.w8a8_block_fp8_linear)
+            is not deepgemm_w8a8_block_fp8_linear_with_fallback
+        ):
+            return False
+        weight = getattr(self.down_proj, "weight", None)
+        if (
+            weight is None
+            or weight.ndim != 2
+            or weight.dtype != torch.float8_e4m3fn
+            or not weight.is_cuda
+            or not weight.is_contiguous()
+            or not hasattr(self.down_proj, "weight_scale_inv")
+            or getattr(self.down_proj, "bias", None) is not None
+        ):
+            return False
+        n, k = weight.shape
+        if n % 64 != 0 or k % 256 != 0 or k > 8192:
+            return False
+        if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 and k % 512 != 0:
+            return False
+        return True
 
     def forward(
         self,
@@ -440,6 +486,43 @@ class DeepseekV2MLP(nn.Module):
                 down_output,
             )
             return down_output
+
+        if self._can_fuse_silu_fp8_down is None:
+            self._can_fuse_silu_fp8_down = self._resolve_can_fuse_silu_fp8_down()
+        if (
+            self._can_fuse_silu_fp8_down
+            and not torch.compiler.is_compiling()
+            and not get_forward().sp_active
+            and gate_up.ndim == 2
+            and gate_up.shape[0] > 0
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+        ):
+            M, N = gate_up.shape
+            k = N // 2
+            use_ue8m0 = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            down_input_fp8 = gate_up.new_empty((M, k), dtype=torch.float8_e4m3fn)
+            down_input_scale = create_per_token_group_quant_fp8_output_scale(
+                x_shape=(M, k),
+                device=gate_up.device,
+                group_size=128,
+                column_major_scales=use_ue8m0,
+                scale_tma_aligned=use_ue8m0,
+                scale_ue8m0=use_ue8m0,
+            )
+            silu_and_mul_contig_post_quant(
+                input=gate_up,
+                output=down_input_fp8,
+                output_scale=down_input_scale,
+                quant_group_size=128,
+                scale_ue8m0=use_ue8m0,
+                transposed=use_ue8m0,
+                swiglu_limit=None,
+            )
+            x, _ = self.down_proj(
+                (down_input_fp8, down_input_scale), forward_batch=forward_batch
+            )
+            return x
 
         if self.use_fused_clamp_act_mul and not self._fused_clamp_fp8_checked:
             _hip_act.resolve_fused_clamp_route(self, gate_up.shape[-1] // 2)
