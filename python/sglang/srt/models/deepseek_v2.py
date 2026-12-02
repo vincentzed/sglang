@@ -1582,6 +1582,25 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        overlap_deferred_shared = (
+            defer_shared
+            and self.alt_stream is not None
+            and self.num_fused_shared_experts == 0
+            and not self._fuse_shared_experts_inside_sbo
+            and not skip_shared_experts
+            and 0 < hidden_states.shape[0] <= 512
+            and not is_in_breakable_cuda_graph()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not torch.compiler.is_compiling()
+        )
+        if overlap_deferred_shared:
+            current_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(current_stream)
+            hidden_states.record_stream(self.alt_stream)
+            if pre_quant_input is not None:
+                for t in pre_quant_input:
+                    t.record_stream(self.alt_stream)
+
         if pre_quant_input is not None:
             final_hidden_states = self.experts(
                 hidden_states,
@@ -1602,7 +1621,15 @@ class DeepseekV2MoE(nn.Module):
         ):
             final_hidden_states *= self.routed_scaling_factor
 
-        if (
+        if overlap_deferred_shared:
+            with torch.cuda.stream(self.alt_stream):
+                shared_output = self._forward_shared_experts(
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    pre_quant_input=pre_quant_input,
+                )
+            current_stream.wait_stream(self.alt_stream)
+        elif (
             defer_shared
             and hidden_states.shape[0] > 0
             and not self._fuse_shared_experts_inside_sbo
