@@ -40,6 +40,9 @@ from sglang.srt.layers.attention.vision import (
 )
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    flashinfer_ar_fusion_applies,
+)
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -946,7 +949,8 @@ class TransformerBlock(nn.Module):
         self, args: VisionEncoderArgs, layer_id: int = 0, fuse_final_ar: bool = False
     ):
         super().__init__()
-        attn_tp_size = get_parallel().attn_tp_size
+        parallel = get_parallel()
+        attn_tp_size = parallel.attn_tp_size
         use_data_parallel = (args.num_attention_heads % attn_tp_size) != 0
         self.attention = VisionAttention(
             embed_dim=args.hidden_size,
@@ -967,16 +971,19 @@ class TransformerBlock(nn.Module):
         )
         self.attention_norm = RMSNorm(args.hidden_size, eps=1e-5)
         self.ffn_norm = RMSNorm(args.hidden_size, eps=1e-5)
-        self._fuse_attn_ar = (
+        ar_fusion_eligible = (
             get_exec().comm.enable_flashinfer_allreduce_fusion
+            and not parallel.attn_dp_enabled
             and attn_tp_size > 1
+        )
+        self._fuse_attn_ar = (
+            ar_fusion_eligible
             and not use_data_parallel
             and not self.attention.proj.use_decode_attn_tp
         )
         self._fuse_prev_mlp_ar = (
             layer_id > 0
-            and get_exec().comm.enable_flashinfer_allreduce_fusion
-            and attn_tp_size > 1
+            and ar_fusion_eligible
             and args.intermediate_size % attn_tp_size == 0
             and not self.feed_forward.down_proj.use_decode_attn_tp
         )
@@ -984,8 +991,7 @@ class TransformerBlock(nn.Module):
             self.attention.proj.reduce_results = False
         self._fuse_mlp_ar_out = (
             (layer_id < args.num_hidden_layers - 1 or fuse_final_ar)
-            and get_exec().comm.enable_flashinfer_allreduce_fusion
-            and attn_tp_size > 1
+            and ar_fusion_eligible
             and args.intermediate_size % attn_tp_size == 0
             and not self.feed_forward.down_proj.use_decode_attn_tp
         )
@@ -999,14 +1005,21 @@ class TransformerBlock(nn.Module):
         freqs_cis: torch.Tensor,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         residual: Optional[torch.Tensor] = None,
+        use_ar_fusion: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if use_ar_fusion is None and (self._fuse_prev_mlp_ar or self._fuse_attn_ar):
+            use_ar_fusion = flashinfer_ar_fusion_applies(x.shape[0])
         if residual is None:
             residual = x
             x = self.attention_norm(x)
         elif self._fuse_prev_mlp_ar:
-            x, residual = self.attention_norm.forward_with_allreduce_fusion(
-                x, residual, use_attn_tp_group=True
-            )
+            if use_ar_fusion:
+                x, residual = self.attention_norm.forward_with_allreduce_fusion(
+                    x, residual, use_attn_tp_group=True
+                )
+            else:
+                x = get_parallel().attn_tp_group.all_reduce(x)
+                x, residual = self.attention_norm(x, residual)
         else:
             x, residual = self.attention_norm(x, residual)
         r = self.attention(
@@ -1016,9 +1029,13 @@ class TransformerBlock(nn.Module):
             forward_metadata=forward_metadata,
         ).squeeze(0)
         if self._fuse_attn_ar:
-            x, residual = self.ffn_norm.forward_with_allreduce_fusion(
-                r, residual, use_attn_tp_group=True
-            )
+            if use_ar_fusion:
+                x, residual = self.ffn_norm.forward_with_allreduce_fusion(
+                    r, residual, use_attn_tp_group=True
+                )
+            else:
+                r = get_parallel().attn_tp_group.all_reduce(r)
+                x, residual = self.ffn_norm(r, residual)
         else:
             x, residual = self.ffn_norm(r, residual)
         x = self.feed_forward(x)
@@ -1051,6 +1068,7 @@ class Transformer(nn.Module):
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         post_norm: Optional[RMSNorm] = None,
     ) -> torch.Tensor:
+        use_ar_fusion = flashinfer_ar_fusion_applies(x.shape[0])
         residual: Optional[torch.Tensor] = None
         for layer in self.layers:
             x, residual = layer(
@@ -1059,13 +1077,18 @@ class Transformer(nn.Module):
                 freqs_cis=freqs_cis,
                 forward_metadata=forward_metadata,
                 residual=residual,
+                use_ar_fusion=use_ar_fusion,
             )
         if residual is not None:
             if post_norm is not None:
                 if self._fuse_final_mlp_ar:
-                    x, _ = post_norm.forward_with_allreduce_fusion(
-                        x, residual, use_attn_tp_group=True
-                    )
+                    if use_ar_fusion:
+                        x, _ = post_norm.forward_with_allreduce_fusion(
+                            x, residual, use_attn_tp_group=True
+                        )
+                    else:
+                        x = get_parallel().attn_tp_group.all_reduce(x)
+                        x, _ = post_norm(x, residual)
                 else:
                     x, _ = post_norm(x, residual)
             else:

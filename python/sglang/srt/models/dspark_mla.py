@@ -22,6 +22,9 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 )
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    flashinfer_ar_fusion_applies,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -712,31 +715,46 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             return LogitsProcessorOutput(
                 next_token_logits=None, hidden_states=hidden_states
             )
+        use_ar_fusion = flashinfer_ar_fusion_applies(hidden_states.shape[0])
+        attn_tp_group = None if use_ar_fusion else get_parallel().attn_tp_group
         residual: Optional[torch.Tensor] = None
         for layer in self.layers:
             if residual is None:
                 residual = hidden_states
                 hidden_states = layer.input_layernorm(hidden_states)
-            else:
+            elif use_ar_fusion:
                 hidden_states, residual = (
                     layer.input_layernorm.forward_with_allreduce_fusion(
                         hidden_states, residual, use_attn_tp_group=True
                     )
                 )
+            else:
+                hidden_states = attn_tp_group.all_reduce(hidden_states)
+                hidden_states, residual = layer.input_layernorm(hidden_states, residual)
             attn_out = layer.self_attn(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
-            hidden_states, residual = (
-                layer.post_attention_layernorm.forward_with_allreduce_fusion(
-                    attn_out, residual, use_attn_tp_group=True
+            if use_ar_fusion:
+                hidden_states, residual = (
+                    layer.post_attention_layernorm.forward_with_allreduce_fusion(
+                        attn_out, residual, use_attn_tp_group=True
+                    )
                 )
-            )
+            else:
+                attn_out = attn_tp_group.all_reduce(attn_out)
+                hidden_states, residual = layer.post_attention_layernorm(
+                    attn_out, residual
+                )
             hidden_states = layer.mlp(hidden_states)
-        hidden_states, _ = self.norm.forward_with_allreduce_fusion(
-            hidden_states, residual, use_attn_tp_group=True
-        )
+        if use_ar_fusion:
+            hidden_states, _ = self.norm.forward_with_allreduce_fusion(
+                hidden_states, residual, use_attn_tp_group=True
+            )
+        else:
+            hidden_states = attn_tp_group.all_reduce(hidden_states)
+            hidden_states, _ = self.norm(hidden_states, residual)
         return LogitsProcessorOutput(
             next_token_logits=None, hidden_states=hidden_states
         )
