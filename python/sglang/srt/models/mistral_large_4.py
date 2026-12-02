@@ -182,20 +182,9 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return q * factor.unsqueeze(-1).to(q.dtype)
 
-    def prepare_q_latent_without_q_lora(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        forward_batch: ForwardBatch,
-        *,
-        q_replicate_active: bool,
-        prev_topk_indices: Optional[torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        q = self.q_proj(hidden_states)[0].view(
-            -1, self.num_local_heads, self.qk_head_dim
-        )
-        # SSMax is a per-token, per-head scalar, so it commutes with RoPE.
-        q = self._apply_ssmax(q, positions, forward_batch, inplace=True)
+    def _project_kv_latent(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.save_kv_cache:
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
             k_nope = self.kv_a_layernorm(latent_cache[..., : self.kv_lora_rank])
@@ -206,6 +195,42 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             )
             latent_cache = hidden_states.new_zeros(hidden_states.shape[0], latent_dim)
             k_nope = latent_cache[..., : self.kv_lora_rank]
+        return latent_cache, k_nope
+
+    def prepare_q_latent_without_q_lora(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        q_replicate_active: bool,
+        prev_topk_indices: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        run_indexer = self.use_dsa and self.should_run_indexer(prev_topk_indices)
+        if (
+            not run_indexer
+            and self.save_kv_cache
+            and self.alt_stream is not None
+            and get_is_capture_mode()
+        ):
+            current_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(current_stream)
+            q = self.q_proj(hidden_states)[0].view(
+                -1, self.num_local_heads, self.qk_head_dim
+            )
+            q = self._apply_ssmax(q, positions, forward_batch, inplace=True)
+            with torch.cuda.stream(self.alt_stream):
+                latent_cache, k_nope = self._project_kv_latent(hidden_states)
+            current_stream.wait_stream(self.alt_stream)
+        else:
+            q = self.q_proj(hidden_states)[0].view(
+                -1, self.num_local_heads, self.qk_head_dim
+            )
+            # SSMax is a per-token, per-head scalar, so it commutes with RoPE.
+            q = self._apply_ssmax(q, positions, forward_batch, inplace=True)
+            latent_cache, k_nope = self._project_kv_latent(hidden_states)
         topk_indices = self._select_topk(
             positions, hidden_states, forward_batch, prev_topk_indices
         )
