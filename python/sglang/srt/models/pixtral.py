@@ -165,7 +165,7 @@ class PixtralForConditionalGeneration(nn.Module):
             )
 
         self.vision_language_adapter = VisionLanguageAdapter(
-            self.vision_args, dim=self.config.text_config.hidden_size
+            self.vision_args, dim=self.config.text_config.hidden_size, use_tp=True
         )
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
@@ -260,8 +260,11 @@ class PixtralForConditionalGeneration(nn.Module):
                     # Load vision-language adapter weights directly
                     trimmed_name = ".".join(name.split(".")[1:])
                     param = vision_lang_adapter_dict[trimmed_name]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
                     with torch.no_grad():
-                        default_weight_loader(param, w)
+                        weight_loader(param, w)
                 else:
                     # LLM weights: yield them to be loaded
                     # by language_model.load_weights
@@ -674,18 +677,44 @@ class PixtralHFMLP(nn.Module):
 
 
 class VisionLanguageAdapter(nn.Module):
-    def __init__(self, args: VisionEncoderArgs, dim: int):
+    def __init__(self, args: VisionEncoderArgs, dim: int, use_tp: bool = False):
         super().__init__()
         assert isinstance(args, VisionEncoderArgs)
-        self.w_in = nn.Linear(
-            args.hidden_size,
-            dim,
-            bias=args.adapter_bias,
-        )
-        self.gelu = nn.GELU()
-        self.w_out = nn.Linear(dim, dim, bias=args.adapter_bias)
+        attn_tp_size = get_parallel().attn_tp_size if use_tp else 1
+        self._use_tp = use_tp and attn_tp_size > 1 and (dim % attn_tp_size == 0)
+        if self._use_tp:
+            self.w_in = ColumnParallelLinear(
+                args.hidden_size,
+                dim,
+                bias=args.adapter_bias,
+                gather_output=False,
+                parallel_group="attn_tp",
+                prefix="vision_language_adapter.w_in",
+            )
+            self.gelu = nn.GELU()
+            self.w_out = RowParallelLinear(
+                dim,
+                dim,
+                bias=args.adapter_bias,
+                parallel_group="attn_tp",
+                use_dp_attention_reduce=True,
+                prefix="vision_language_adapter.w_out",
+            )
+        else:
+            self.w_in = nn.Linear(
+                args.hidden_size,
+                dim,
+                bias=args.adapter_bias,
+            )
+            self.gelu = nn.GELU()
+            self.w_out = nn.Linear(dim, dim, bias=args.adapter_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._use_tp:
+            x, _ = self.w_in(x)
+            x = self.gelu(x)
+            x, _ = self.w_out(x)
+            return x
         return self.w_out(self.gelu(self.w_in(x)))
 
 
