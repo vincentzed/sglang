@@ -968,7 +968,6 @@ class DeepseekSparseAttnBackend(
         self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
         self._trtllm_fused_q = (
             _is_cuda
-            and kimi_k31
             and (
                 uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
                 or uses_raw_fp8_dsa_kv_layout(self.dsa_decode_impl)
@@ -4802,6 +4801,8 @@ class DeepseekSparseAttnBackend(
             and self.kv_cache_dtype == torch.float8_e4m3fn
             and cos_sin_cache is None
             and q_rope is not None
+            and q.dtype == torch.bfloat16
+            and q_rope.dtype == torch.bfloat16
         )
         if q_prebuilt:
             # The pool casts k on write, the same values as casting it here.
