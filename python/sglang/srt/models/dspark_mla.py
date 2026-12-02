@@ -12,6 +12,10 @@ from torch import nn
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
 from sglang.srt.configs.model_config import compute_mla_mscale_scaling
+from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+    MultimemAllGatherer,
+    recommended_max_tokens,
+)
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -409,10 +413,30 @@ class MistralLarge4DSparkModel(MLADSparkModel):
     """
 
     supports_vocab_parallel_draft_logits = True
+    supports_pre_gather_target_hidden_projection = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         hidden_size = int(config.hidden_size)
+        parallel = get_parallel()
+        self._fc_gatherer: Optional[MultimemAllGatherer] = None
+        if (
+            not parallel.attn_dp_enabled
+            and parallel.attn_cp_size <= 1
+            and parallel.tp_size > 1
+            and hidden_size % parallel.tp_size == 0
+        ):
+            self.fc = ColumnParallelLinear(
+                self.num_context_features * hidden_size,
+                hidden_size,
+                bias=False,
+                gather_output=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.fc" if prefix else "fc",
+            )
+            self._fc_gatherer = MultimemAllGatherer(
+                max_tokens=recommended_max_tokens(include_prefill=True, floor=512)
+            )
         mask_shape = (hidden_size,)
         if config.dspark_draft_input == "position_specific":
             mask_shape = (int(config.dspark_block_size) - 1, hidden_size)
@@ -421,6 +445,20 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         rotary_emb = _plain_yarn_rope(config)
         for layer in self.layers:
             layer.self_attn.rotary_emb = rotary_emb
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        if self._fc_gatherer is None:
+            return super().project_target_hidden(target_hidden)
+        if (
+            target_hidden.ndim != 2
+            or int(target_hidden.shape[-1]) != self.fc.input_size
+        ):
+            raise ValueError(
+                "DFLASH target_hidden feature dim mismatch. "
+                f"Expected shape [N, {self.fc.input_size}], "
+                f"but got shape={tuple(target_hidden.shape)}."
+            )
+        return self.hidden_norm(self._fc_gatherer(self.fc(target_hidden)[0]))
 
     def embed_blocks(self, input_ids: torch.Tensor, block_size: int) -> torch.Tensor:
         if self.mask_embedding.ndim == 2 and block_size != len(self.mask_embedding) + 1:
