@@ -897,6 +897,7 @@ class DeepseekV2MoE(nn.Module):
                 config.n_group == 1
                 and config.topk_group == 1
                 and self.gate.e_score_correction_bias is None
+                and self.num_fused_shared_experts == 0
             )
             topk_kwargs = dict(
                 top_k=config.num_experts_per_tok,
