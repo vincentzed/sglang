@@ -119,6 +119,29 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.indexer.q_input_norm = LayerNorm(
                 self.hidden_size, eps=config.indexer_norm_eps
             )
+        # Shared contiguous zero buffer wired by MistralLarge4Model for NoPE/consumer placeholders.
+        self._nope_zero_pool: list[Optional[torch.Tensor]] = [None]
+
+    def _get_shared_zeros(
+        self, ref: torch.Tensor, shape: tuple[int, ...]
+    ) -> torch.Tensor:
+        if torch.compiler.is_compiling():
+            return ref.new_zeros(shape)
+        numel = math.prod(shape)
+        if numel == 0:
+            return ref.new_zeros(shape)
+        buf = self._nope_zero_pool[0]
+        if (
+            buf is None
+            or buf.device != ref.device
+            or buf.dtype != ref.dtype
+            or buf.numel() < numel
+        ):
+            if ref.is_cuda and torch.cuda.is_current_stream_capturing():
+                return ref.new_zeros(shape)
+            buf = ref.new_zeros(numel)
+            self._nope_zero_pool[0] = buf
+        return buf[:numel].view(shape)
 
     def _build_nope_projections(
         self, *, quant_config: Optional[QuantizationConfig], prefix: str
@@ -199,7 +222,9 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             latent_dim = self.kv_lora_rank + (
                 self.qk_rope_head_dim if self.has_rope else 0
             )
-            latent_cache = hidden_states.new_zeros(hidden_states.shape[0], latent_dim)
+            latent_cache = self._get_shared_zeros(
+                hidden_states, (hidden_states.shape[0], latent_dim)
+            )
             k_nope = latent_cache[..., : self.kv_lora_rank]
         return latent_cache, k_nope
 
@@ -386,8 +411,10 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.has_rope:
             return super()._split_q_nope_pe(q, latent_cache)
-        q_pe = q.new_zeros(*q.shape[:-1], self.qk_rope_head_dim)
-        k_pe = latent_cache.new_zeros(latent_cache.shape[0], 1, self.qk_rope_head_dim)
+        q_pe = self._get_shared_zeros(q, (*q.shape[:-1], self.qk_rope_head_dim))
+        k_pe = self._get_shared_zeros(
+            latent_cache, (latent_cache.shape[0], 1, self.qk_rope_head_dim)
+        )
         return q, q_pe, k_pe
 
 
@@ -413,6 +440,9 @@ class MistralLarge4Model(DeepseekV2Model):
             )
         self._share_provider_attention()
         self._skip_rope_on_nope_indexers()
+        self._nope_zero_pool: list[Optional[torch.Tensor]] = [None]
+        for attn in self.local_attention_layers():
+            attn._nope_zero_pool = self._nope_zero_pool
 
     def forward(
         self,
