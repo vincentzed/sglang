@@ -43,6 +43,8 @@ from sglang.srt.runtime_context import get_parallel
 
 
 class MistralDSparkMLAAttention(nn.Module):
+    build_rotary_emb: bool = True
+
     def __init__(
         self, config, layer_id: int, quant_config=None, prefix: str = ""
     ) -> None:
@@ -109,14 +111,17 @@ class MistralDSparkMLAAttention(nn.Module):
         )
 
         rope_theta, rope_scaling = get_rope_config(config)
-        self.rotary_emb = get_rope(
-            self.qk_rope_head_dim,
-            rotary_dim=self.qk_rope_head_dim,
-            max_position=int(getattr(config, "max_position_embeddings", 32768)),
-            base=rope_theta,
-            rope_scaling=rope_scaling,
-            is_neox_style=not getattr(config, "rope_interleave", True),
-        )
+        if self.build_rotary_emb:
+            self.rotary_emb = get_rope(
+                self.qk_rope_head_dim,
+                rotary_dim=self.qk_rope_head_dim,
+                max_position=int(getattr(config, "max_position_embeddings", 32768)),
+                base=rope_theta,
+                rope_scaling=rope_scaling,
+                is_neox_style=not getattr(config, "rope_interleave", True),
+            )
+        else:
+            self.rotary_emb = None
         self.scaling = self.head_dim**-0.5
         if rope_scaling and rope_scaling.get("apply_yarn_scaling", True):
             self.scaling = compute_mla_mscale_scaling(rope_scaling, self.scaling)
@@ -404,6 +409,14 @@ def _plain_yarn_rope(config) -> DeepseekScalingRotaryEmbedding:
     )
 
 
+class _MistralLarge4DSparkMLAAttention(MistralDSparkMLAAttention):
+    build_rotary_emb = False
+
+
+class _MistralLarge4DSparkMLADecoderLayer(MistralDSparkMLADecoderLayer):
+    attention_cls = _MistralLarge4DSparkMLAAttention
+
+
 class MistralLarge4DSparkModel(MLADSparkModel):
     """The DSpark draft bundled in a Mistral Large 4 checkpoint (``mtp_dspark.*``).
 
@@ -412,6 +425,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
     soft cap before the Markov bias is added.
     """
 
+    decoder_layer_cls = _MistralLarge4DSparkMLADecoderLayer
     supports_vocab_parallel_draft_logits = True
     supports_pre_gather_target_hidden_projection = False
     owns_block_embedding = True
