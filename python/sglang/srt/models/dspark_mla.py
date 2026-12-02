@@ -59,6 +59,7 @@ class MistralDSparkMLAAttention(nn.Module):
                 f"MLA DSpark draft needs num_attention_heads={self.total_num_heads} "
                 f"divisible by the attention TP size {attn_tp_size}."
             )
+        self.hidden_size = hidden_size
         self.num_heads = self.total_num_heads // attn_tp_size
         self.num_kv_heads = self.num_heads
         self.kv_lora_rank = int(config.kv_lora_rank)
@@ -66,6 +67,8 @@ class MistralDSparkMLAAttention(nn.Module):
         self.qk_rope_head_dim = int(config.qk_rope_head_dim)
         self.v_head_dim = int(config.v_head_dim)
         self.head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.q_size = self.num_heads * self.head_dim
+        self._q_kv_a_weight: Optional[torch.Tensor] = None
         if self.v_head_dim > self.head_dim:
             raise ValueError(
                 f"MLA DSpark draft caches V in the K head dim {self.head_dim}; "
@@ -140,22 +143,52 @@ class MistralDSparkMLAAttention(nn.Module):
             quant_config=quant_config,
         )
 
+    def build_merged_q_kv_a_weight(self) -> None:
+        """Pack [q_proj; kv_a_proj_with_mqa] into one contiguous weight for a single GEMM."""
+        qw = getattr(self.q_proj, "weight", None)
+        kw = getattr(self.kv_a_proj_with_mqa, "weight", None)
+        if (
+            isinstance(qw, torch.Tensor)
+            and isinstance(kw, torch.Tensor)
+            and self.q_proj.bias is None
+            and self.kv_a_proj_with_mqa.bias is None
+            and qw.dtype == kw.dtype
+            and qw.dtype in (torch.bfloat16, torch.float16)
+            and qw.shape == (self.q_size, self.hidden_size)
+            and kw.shape
+            == (self.kv_lora_rank + self.qk_rope_head_dim, self.hidden_size)
+        ):
+            merged = torch.cat([qw.data, kw.data], dim=0).contiguous()
+            self.q_proj.weight.data = merged[: self.q_size]
+            self.kv_a_proj_with_mqa.weight.data = merged[self.q_size :]
+            self._q_kv_a_weight = merged
+        else:
+            self._q_kv_a_weight = None
+
     def project_q(self, hidden_states: torch.Tensor) -> torch.Tensor:
         q, _ = self.q_proj(hidden_states)
         return q.view(-1, self.num_heads, self.head_dim)
+
+    def _project_kv_from_latent_pe(
+        self, latent_pe: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        latent, k_pe = latent_pe.split([self.kv_lora_rank, self.qk_rope_head_dim], -1)
+        kv, _ = self.kv_b_proj(self.kv_a_layernorm(latent.contiguous()))
+        k_nope, v = kv.view(
+            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
+        ).split([self.qk_nope_head_dim, self.v_head_dim], -1)
+        if self.v_head_dim < self.head_dim:
+            v = F.pad(v, (0, self.head_dim - self.v_head_dim))
+        else:
+            v = v.contiguous()
+        return k_nope, k_pe.unsqueeze(1).contiguous(), v
 
     def project_kv(
         self, hidden_states: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Per-head K without RoPE, the shared un-rotated k_pe, and padded V."""
         latent_pe, _ = self.kv_a_proj_with_mqa(hidden_states)
-        latent, k_pe = latent_pe.split([self.kv_lora_rank, self.qk_rope_head_dim], -1)
-        kv, _ = self.kv_b_proj(self.kv_a_layernorm(latent.contiguous()))
-        k_nope, v = kv.view(
-            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
-        ).split([self.qk_nope_head_dim, self.v_head_dim], -1)
-        v = F.pad(v, (0, self.head_dim - self.v_head_dim))
-        return k_nope, k_pe.unsqueeze(1).contiguous(), v
+        return self._project_kv_from_latent_pe(latent_pe)
 
     def assemble_k(self, k_nope: torch.Tensor, k_pe: torch.Tensor) -> torch.Tensor:
         return torch.cat([k_nope, k_pe.expand(-1, self.num_heads, -1)], dim=-1)
@@ -174,16 +207,25 @@ class MistralDSparkMLAAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        q = self.project_q(hidden_states)
+        if self._q_kv_a_weight is not None:
+            q_kv_a = F.linear(hidden_states, self._q_kv_a_weight)
+            q_flat, latent_pe = q_kv_a.split(
+                [self.q_size, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
+            )
+            q = q_flat.view(-1, self.num_heads, self.head_dim)
+            k_nope, k_pe, v = self._project_kv_from_latent_pe(latent_pe)
+        else:
+            q = self.project_q(hidden_states)
+            k_nope, k_pe, v = self.project_kv(hidden_states)
         q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], -1)
-        k_nope, k_pe, v = self.project_kv(hidden_states)
         q_pe, k_pe = self.rotary_emb(positions, q_pe.contiguous(), k_pe)
         q = torch.cat([q_nope, q_pe], dim=-1)
         k = self.assemble_k(k_nope, k_pe)
         attn_output = self.attn(q, k, v, forward_batch)
-        attn_output = attn_output.view(-1, self.num_heads, self.head_dim)[
-            ..., : self.v_head_dim
-        ]
+        if self.v_head_dim < self.head_dim:
+            attn_output = attn_output.view(-1, self.num_heads, self.head_dim)[
+                ..., : self.v_head_dim
+            ]
         output, _ = self.o_proj(
             attn_output.reshape(-1, self.num_heads * self.v_head_dim)
         )
@@ -258,6 +300,8 @@ class MistralDSparkMLADraftModel(DFlashDraftModel):
             raise ValueError(
                 f"MLA DSpark draft checkpoint is missing weights: {missing}."
             )
+        for layer in self.layers:
+            layer.self_attn.build_merged_q_kv_a_weight()
 
 
 def _checkpoint_shape(
