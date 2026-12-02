@@ -289,8 +289,8 @@ class PixtralForConditionalGeneration(nn.Module):
             else None
         )
         image_features = self.vision_encoder(images, post_norm=post_norm)
-        if post_norm is not None:
-            image_features = image_features.view(-1, image_features.shape[-1])
+        if post_norm is not None or self.vision_args.mm_projector_id == PATCH_MERGE:
+            image_features = image_features.reshape(-1, image_features.shape[-1])
         if self.vision_args.mm_projector_id == PATCH_MERGE:
             patch_size = self.vision_args.patch_size
             img_patch_dims = [
@@ -405,8 +405,10 @@ class PatchMerger(nn.Module):
     def forward(
         self, x: torch.Tensor, image_sizes: list[tuple[int, int]]
     ) -> torch.Tensor:
+        if x.ndim > 2:
+            x = x.reshape(-1, x.shape[-1])
         # image_sizes specified in tokens
-        assert sum([h * w for h, w in image_sizes]) == x.shape[-2]
+        assert sum([h * w for h, w in image_sizes]) == x.shape[0]
 
         # x is (N, vision_encoder_dim)
         x = self.permute(x, image_sizes)
@@ -442,7 +444,7 @@ class PatchMerger(nn.Module):
             h, w = image_sizes[0]
             h_blocks, w_blocks = h // m, w // m
             h_use, w_use = h_blocks * m, w_blocks * m
-            grid = x.view(len(image_sizes), h, w, d)
+            grid = x.reshape(len(image_sizes), h, w, d)
             if h_use != h or w_use != w:
                 grid = grid[:, :h_use, :w_use]
             return (
@@ -455,7 +457,7 @@ class PatchMerger(nn.Module):
         for (h, w), image_tokens in zip(image_sizes, x.split(tokens_per_image)):
             h_blocks, w_blocks = h // m, w // m
             h_use, w_use = h_blocks * m, w_blocks * m
-            grid = image_tokens.view(h, w, d)
+            grid = image_tokens.reshape(h, w, d)
             if h_use != h or w_use != w:
                 grid = grid[:h_use, :w_use]
             permuted_tensor.append(
@@ -464,35 +466,6 @@ class PatchMerger(nn.Module):
                 .reshape(h_blocks * w_blocks, d * m * m)
             )
         return torch.cat(permuted_tensor, dim=0)
-
-
-def get_sub_grids(
-    x: torch.Tensor,
-    image_sizes: list[tuple[int, int]],
-    spatial_merge_size: int,
-) -> list[torch.Tensor]:
-    # image_sizes specified in tokens
-    tokens_per_image = [h * w for h, w in image_sizes]
-    d = x.shape[-1]
-    all_img_sub_grids: list[torch.Tensor] = []
-    sub_grid_size = spatial_merge_size
-
-    for image_index, image_tokens in enumerate(x.split(tokens_per_image)):
-        # Reshape image_tokens into a 2D grid
-        h, w = image_sizes[image_index]
-        image_grid = image_tokens.view(h, w, d).permute(2, 0, 1)[
-            None, :, :, :
-        ]  # 1 x d x h x w
-        sub_grids = torch.nn.functional.unfold(
-            image_grid, kernel_size=sub_grid_size, stride=sub_grid_size
-        )
-        sub_grids = sub_grids.view(
-            1, d, sub_grid_size, sub_grid_size, -1
-        )  # 1 x d x sub_grid_size x sub_grid_size x n_patches
-
-        all_img_sub_grids.append(sub_grids[0])
-
-    return all_img_sub_grids
 
 
 class VisionTransformer(nn.Module):
