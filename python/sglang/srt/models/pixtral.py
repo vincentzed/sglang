@@ -202,6 +202,8 @@ class PixtralForConditionalGeneration(nn.Module):
             (".attention.qkv_proj", ".attention.wq", "q"),
             (".attention.qkv_proj", ".attention.wk", "k"),
             (".attention.qkv_proj", ".attention.wv", "v"),
+            (".feed_forward.gate_up_proj", ".feed_forward.w1", 0),
+            (".feed_forward.gate_up_proj", ".feed_forward.w3", 1),
         )
 
         def llm_weights_generator():
@@ -231,6 +233,10 @@ class PixtralForConditionalGeneration(nn.Module):
                         if ".attention.wo." in trimmed_name:
                             trimmed_name = trimmed_name.replace(
                                 ".attention.wo.", ".attention.proj."
+                            )
+                        elif ".feed_forward.w2." in trimmed_name:
+                            trimmed_name = trimmed_name.replace(
+                                ".feed_forward.w2.", ".feed_forward.down_proj."
                             )
                         param = vision_encoder_dict[trimmed_name]
                         weight_loader = getattr(
@@ -809,15 +815,34 @@ def apply_rotary_emb_vit(
 
 
 class FeedForward(nn.Module):
-    def __init__(self, args: VisionEncoderArgs):
+    def __init__(self, args: VisionEncoderArgs, prefix: str = ""):
         super().__init__()
         assert args.intermediate_size is not None
-        self.w1 = nn.Linear(args.hidden_size, args.intermediate_size, bias=False)
-        self.w2 = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
-        self.w3 = nn.Linear(args.hidden_size, args.intermediate_size, bias=False)
+        attn_tp_size = get_parallel().attn_tp_size
+        use_tp = args.intermediate_size % attn_tp_size == 0
+        parallel_group = "attn_tp" if use_tp else "replicated"
+        self.gate_up_proj = MergedColumnParallelLinear(
+            input_size=args.hidden_size,
+            output_sizes=[args.intermediate_size, args.intermediate_size],
+            bias=False,
+            parallel_group=parallel_group,
+            prefix=f"{prefix}.gate_up_proj" if prefix else "",
+        )
+        self.down_proj = RowParallelLinear(
+            input_size=args.intermediate_size,
+            output_size=args.hidden_size,
+            bias=False,
+            parallel_group=parallel_group,
+            use_dp_attention_reduce=use_tp,
+            prefix=f"{prefix}.down_proj" if prefix else "",
+        )
+        self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+        gate_up, _ = self.gate_up_proj(x)
+        x = self.act_fn(gate_up)
+        out, _ = self.down_proj(x)
+        return out
 
 
 def _apply_pixtral_rotary_emb(
@@ -859,7 +884,9 @@ class TransformerBlock(nn.Module):
             customized_position_embedding_applier=_apply_pixtral_rotary_emb,
             prefix=f"transformer.layers.{layer_id}.attention",
         )
-        self.feed_forward = FeedForward(args)
+        self.feed_forward = FeedForward(
+            args, prefix=f"transformer.layers.{layer_id}.feed_forward"
+        )
         self.attention_norm = RMSNorm(args.hidden_size, eps=1e-5)
         self.ffn_norm = RMSNorm(args.hidden_size, eps=1e-5)
 
