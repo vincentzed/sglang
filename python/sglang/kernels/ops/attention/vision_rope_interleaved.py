@@ -35,12 +35,12 @@ def _interleaved_rope_qk_inplace_kernel(
 
     even_offs = offs * 2
     odd_offs = even_offs + 1
+    # A dtype cannot leave a runtime branch, so q and k share one dtype (checked by the wrapper).
+    out_dtype = q_ptr.dtype.element_ty
     if head_idx < H_Q:
         base = q_ptr + t * q_s0 + head_idx * q_s1
-        out_dtype = q_ptr.dtype.element_ty
     else:
         base = k_ptr + t * k_s0 + (head_idx - H_Q) * k_s1
-        out_dtype = k_ptr.dtype.element_ty
 
     x0 = tl.load(base + even_offs, mask=mask, other=0.0).to(tl.float32)
     x1 = tl.load(base + odd_offs, mask=mask, other=0.0).to(tl.float32)
@@ -62,7 +62,7 @@ def apply_interleaved_rope_qk_inplace(
     half = head_dim // 2
     assert head_dim % 2 == 0 and cos.shape == (num_tokens, half)
     assert sin.shape == (num_tokens, half)
-    assert q.stride(-1) == 1 and k.stride(-1) == 1
+    assert q.stride(-1) == 1 and k.stride(-1) == 1 and q.dtype == k.dtype
     assert cos.stride(-1) == 1 and sin.stride(-1) == 1
     if num_tokens == 0:
         return q, k
