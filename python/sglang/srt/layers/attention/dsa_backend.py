@@ -3040,6 +3040,7 @@ class DeepseekSparseAttnBackend(
                             )
                         ]
                     )
+                    metadata.page_table_1_flattened = page_table_1_flattened
 
                 # flashmla_sparse_q8: FP8 compute on SM90 over a bf16 or fp8_e4m3 KV
                 # cache. The helper fuses the q concat with the bf16->fp8 cast; prefix
