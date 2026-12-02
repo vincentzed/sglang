@@ -412,19 +412,36 @@ class PatchMerger(nn.Module):
                 (spatial_merge_size, spatial_merge_size) is contiguous.
                 now (N / spatial_merge_size ** 2, D * spatial_merge_size ** 2)
         """
-
-        sub_grids = get_sub_grids(
-            x=x, image_sizes=image_sizes, spatial_merge_size=self.spatial_merge_size
-        )  # list of [d x sub_grid_size x sub_grid_size x n_patches]
+        m = self.spatial_merge_size
+        d = x.shape[-1]
+        if not image_sizes:
+            return x.new_empty((0, d * m * m))
+        if all(sz == image_sizes[0] for sz in image_sizes):
+            h, w = image_sizes[0]
+            h_blocks, w_blocks = h // m, w // m
+            h_use, w_use = h_blocks * m, w_blocks * m
+            grid = x.view(len(image_sizes), h, w, d)
+            if h_use != h or w_use != w:
+                grid = grid[:, :h_use, :w_use]
+            return (
+                grid.reshape(len(image_sizes), h_blocks, m, w_blocks, m, d)
+                .permute(0, 1, 3, 5, 2, 4)
+                .reshape(len(image_sizes) * h_blocks * w_blocks, d * m * m)
+            )
+        tokens_per_image = [h * w for h, w in image_sizes]
         permuted_tensor: list[torch.Tensor] = []
-        for grid in sub_grids:
-            n_patches = grid.shape[-1]
+        for (h, w), image_tokens in zip(image_sizes, x.split(tokens_per_image)):
+            h_blocks, w_blocks = h // m, w // m
+            h_use, w_use = h_blocks * m, w_blocks * m
+            grid = image_tokens.view(h, w, d)
+            if h_use != h or w_use != w:
+                grid = grid[:h_use, :w_use]
             permuted_tensor.append(
-                grid.view(-1, n_patches).t()
-            )  # n_patches x d * sub_grid_size * sub_grid_size
-        return torch.cat(
-            permuted_tensor, dim=0
-        )  # (N / spatial_merge_size ** 2, d * spatial_merge_size ** 2)
+                grid.reshape(h_blocks, m, w_blocks, m, d)
+                .permute(0, 2, 4, 1, 3)
+                .reshape(h_blocks * w_blocks, d * m * m)
+            )
+        return torch.cat(permuted_tensor, dim=0)
 
 
 def get_sub_grids(
