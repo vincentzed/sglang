@@ -83,6 +83,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         self.kv_source_layer_id = kv_source_layer_ids(config)[layer_id]
         if not has_rope:
             self._build_nope_projections(quant_config=quant_config, prefix=prefix)
+            self.attn_mqa.is_nope_layer = True
         if self.kv_source_layer_id != layer_id:
             self.kv_a_proj_with_mqa = None
             self.kv_a_layernorm = None

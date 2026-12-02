@@ -4833,7 +4833,11 @@ class DeepseekSparseAttnBackend(
         if q_prebuilt:
             # The pool casts k on write, the same values as casting it here.
             q_all = self._trtllm_q_fp8(
-                q, q_rope, layer.tp_q_head_num, pad_heads=not use_prims_ts
+                q,
+                q_rope,
+                layer.tp_q_head_num,
+                pad_heads=not use_prims_ts,
+                zero_q_rope=getattr(layer, "is_nope_layer", False),
             )
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
@@ -5158,9 +5162,10 @@ class DeepseekSparseAttnBackend(
         q_rope: torch.Tensor,
         num_heads: int,
         pad_heads: bool = True,
+        zero_q_rope: bool = False,
     ) -> torch.Tensor:
         q_nope = q_nope.view(-1, num_heads, self.kv_lora_rank)
-        q_rope = q_rope.view(-1, num_heads, self.qk_rope_head_dim)
+        q_rope = None if zero_q_rope else q_rope.view(-1, num_heads, self.qk_rope_head_dim)
         rows = q_nope.shape[0]
         # Prims-TS runs any head count natively; trtllm-gen needs the padding.
         target = trtllm_padded_heads(num_heads) if pad_heads else num_heads
