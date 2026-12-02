@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
 from sglang.srt.configs.model_config import compute_mla_mscale_scaling
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.layernorm import RMSNorm
@@ -451,7 +452,10 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         base_logits, confidence_features = super().compute_base_logits(hidden)
         cap = self.final_logit_softcapping
         if cap:
-            base_logits = torch.tanh(base_logits / cap) * cap
+            if base_logits.is_cuda:
+                softcap_inplace_logits(base_logits, cap)
+            else:
+                base_logits = torch.tanh(base_logits / cap) * cap
         return base_logits, confidence_features
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
