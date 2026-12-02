@@ -492,6 +492,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.softmax_scale = self.head_dim**-0.5
         self.ssmax_scaling_s: Optional[nn.Parameter] = None
         self.ssmax_scaling_b: Optional[nn.Parameter] = None
+        self.q_input_norm: Optional[nn.Module] = None
         if config is not None and getattr(config, "indexer_ssmax_scaling", False):
             if not self.use_dsa_indexer_fusion:
                 raise NotImplementedError(
@@ -804,6 +805,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
 
+    def _project_q(self, q_lora: torch.Tensor) -> torch.Tensor:
+        if self.q_input_norm is not None:
+            q_lora = self.q_input_norm(q_lora)
+        return self.wq_b(q_lora)[0]
+
     def _fused_k_weights(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         # [key | head gate] output of a merged wk / weights_proj GEMM
         if self.use_dsa_indexer_fusion:
@@ -851,14 +857,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         *,
         num_tokens: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        query, _ = self.wq_b(q_lora)
+        query = self._project_q(q_lora if num_tokens is None else q_lora[:num_tokens])
         query = query.view(-1, self.n_heads, self.head_dim)
         key, _ = self.wk(x)
         weights_raw = self._project_head_gates(x)
 
         out_cache_loc = forward_batch.out_cache_loc
         if num_tokens is not None:
-            query = query[:num_tokens]
             key = key[:num_tokens]
             weights_raw = weights_raw[:num_tokens]
             positions = positions[:num_tokens]
@@ -1123,7 +1128,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             with deep_gemm_wrapper.configure_deep_gemm_num_sms(
                 self.half_device_sm_count
             ):
-                query, _ = self.wq_b(q_lora)
+                query = self._project_q(q_lora)
                 query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
                 q_rope, _ = torch.split(
                     query,
@@ -1145,7 +1150,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             current_stream.wait_stream(self.alt_stream)
         else:
-            query, _ = self.wq_b(q_lora)
+            query = self._project_q(q_lora)
             query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
             q_rope, _ = torch.split(
                 query, [self.rope_head_dim, self.head_dim - self.rope_head_dim], dim=-1
@@ -1379,9 +1384,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 act_quant,
                 out_cache_loc=out_cache_loc,
             )
-            q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
-            if num_tokens is not None:
-                q = q[:num_tokens]
+            q = self._project_q(
+                q_lora if num_tokens is None else q_lora[:num_tokens]
+            ).view(-1, self.n_heads, self.head_dim)
             return self._fused_q_quant(q, weights_raw, positions, forward_batch)
 
         # Two overlap stages: wq_b GEMM (alt) || wk_weights_proj GEMM (current),
@@ -1398,9 +1403,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):
-            q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
-            if num_tokens is not None:
-                q = q[:num_tokens]
+            q = self._project_q(
+                q_lora if num_tokens is None else q_lora[:num_tokens]
+            ).view(-1, self.n_heads, self.head_dim)
 
         if not fuse_ssmax_in_q:
             weights_raw = self._apply_ssmax_to_head_gates(
@@ -2684,9 +2689,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # nothing -- whenever any part of its gate is false, so the standard path
         # below is reached completely unchanged.
         if self.use_gfx950_fused_indexer:
+            q_lora_normed = (
+                self.q_input_norm(q_lora) if self.q_input_norm is not None else q_lora
+            )
             fused_topk = self._gfx950_fused_decode(
                 x,
-                q_lora,
+                q_lora_normed,
                 positions,
                 forward_batch,
                 layer_id,
@@ -2736,8 +2744,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         elif self.rocm_nope_prologue is not None and self.rocm_nope_prologue.applies(
             x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora
         ):
+            q_lora_normed = (
+                self.q_input_norm(q_lora) if self.q_input_norm is not None else q_lora
+            )
             q_fp8, weights = self.rocm_nope_prologue.forward(
-                self, x, q_lora, forward_batch, layer_id, act_quant
+                self, x, q_lora_normed, forward_batch, layer_id, act_quant
             )
         elif is_graph_dsa_split_op_surface(forward_batch):
             # Prefill under PCG/BCG (including CP) runs the whole indexer as one eager,

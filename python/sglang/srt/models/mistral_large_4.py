@@ -379,7 +379,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             return maybe_capture_indexer_topk(self.layer_id, prev_topk_indices)
         return self.run_mla_indexer(
             hidden_states,
-            self.indexer.q_input_norm(hidden_states),
+            hidden_states,
             positions,
             forward_batch,
         )
