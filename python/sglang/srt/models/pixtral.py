@@ -149,7 +149,10 @@ class PixtralForConditionalGeneration(nn.Module):
                 quant_config=kwargs.get("quant_config"),
             )
 
-        self.vision_encoder = VisionTransformer(self.vision_args)
+        self.vision_encoder = VisionTransformer(
+            self.vision_args,
+            fuse_final_ar=self.vision_args.add_pre_mm_projector_layer_norm,
+        )
 
         if self.vision_args.add_pre_mm_projector_layer_norm:
             self.pre_mm_projector_norm = RMSNorm(self.vision_args.hidden_size, eps=1e-5)
@@ -273,10 +276,14 @@ class PixtralForConditionalGeneration(nn.Module):
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         images = [item.feature for item in items]
         # Process images through vision encoder
-        image_features = self.vision_encoder(images)
-        if self.vision_args.add_pre_mm_projector_layer_norm:
+        post_norm = (
+            self.pre_mm_projector_norm
+            if self.vision_args.add_pre_mm_projector_layer_norm
+            else None
+        )
+        image_features = self.vision_encoder(images, post_norm=post_norm)
+        if post_norm is not None:
             image_features = image_features.view(-1, image_features.shape[-1])
-            image_features = self.pre_mm_projector_norm(image_features)
         if self.vision_args.mm_projector_id == PATCH_MERGE:
             patch_size = self.vision_args.patch_size
             img_patch_dims = [
@@ -474,7 +481,7 @@ def get_sub_grids(
 
 
 class VisionTransformer(nn.Module):
-    def __init__(self, args: VisionEncoderArgs):
+    def __init__(self, args: VisionEncoderArgs, fuse_final_ar: bool = False):
         super().__init__()
         self.args = args
         self.patch_conv = Conv2dLayer(
@@ -485,7 +492,7 @@ class VisionTransformer(nn.Module):
             bias=False,
         )
         self.ln_pre = RMSNorm(args.hidden_size, eps=1e-5)
-        self.transformer = Transformer(args)
+        self.transformer = Transformer(args, fuse_final_ar=fuse_final_ar)
 
         head_dim = self.args.hidden_size // self.args.num_attention_heads
         assert head_dim % 2 == 0, "ROPE requires even head_dim"
@@ -541,6 +548,7 @@ class VisionTransformer(nn.Module):
     def forward(
         self,
         images: list[torch.Tensor],
+        post_norm: Optional[RMSNorm] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -550,20 +558,32 @@ class VisionTransformer(nn.Module):
             image_features: tensor of token features for
                 all tokens of all images of shape (N_toks, D)
         """
-        patch_embeds_list = [self.patch_conv(img.to(self.dtype)) for img in images]
+        dtype = self.dtype
+        if len(images) == 1:
+            p = self.patch_conv(images[0].to(dtype))
+            patch_embeds_list = [p]
+            patch_embeds = p.flatten(2).permute(0, 2, 1).reshape(-1, p.shape[1])
+        elif len(images) > 1 and all(
+            img.shape[1:] == images[0].shape[1:] for img in images[1:]
+        ):
+            p = self.patch_conv(torch.cat(images, dim=0).to(dtype))
+            patch_embeds_list = [p]
+            patch_embeds = p.flatten(2).permute(0, 2, 1).reshape(-1, p.shape[1])
+        else:
+            patch_embeds_list = [self.patch_conv(img.to(dtype)) for img in images]
+            patch_embeds = torch.cat(
+                [
+                    p.flatten(2).permute(0, 2, 1).reshape(-1, p.shape[1])
+                    for p in patch_embeds_list
+                ],
+                dim=0,
+            )
 
         seqlens = [
             p.shape[-2] * p.shape[-1]
             for p in patch_embeds_list
             for _ in range(p.shape[0])
         ]
-        patch_embeds = torch.cat(
-            [
-                p.flatten(2).permute(0, 2, 1).reshape(-1, p.shape[1])
-                for p in patch_embeds_list
-            ],
-            dim=0,
-        )
         patch_embeds = self.ln_pre(patch_embeds)
 
         # positional embeddings
@@ -601,9 +621,10 @@ class VisionTransformer(nn.Module):
             cu_seqlens=cu_seqlens,
             freqs_cis=position_embeddings,
             forward_metadata=forward_metadata,
+            post_norm=post_norm,
         )
-        if len(patch_embeds_list) == 1 and patch_embeds_list[0].shape[0] > 1:
-            bsz = patch_embeds_list[0].shape[0]
+        if len(images) == 1 and images[0].shape[0] > 1:
+            bsz = images[0].shape[0]
             return out.view(bsz, -1, out.shape[-1])
         return out.unsqueeze(0)
 
@@ -908,7 +929,9 @@ def _apply_pixtral_rotary_emb(
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, args: VisionEncoderArgs, layer_id: int = 0):
+    def __init__(
+        self, args: VisionEncoderArgs, layer_id: int = 0, fuse_final_ar: bool = False
+    ):
         super().__init__()
         attn_tp_size = get_parallel().attn_tp_size
         use_data_parallel = (args.num_attention_heads % attn_tp_size) != 0
@@ -946,13 +969,14 @@ class TransformerBlock(nn.Module):
         )
         if self._fuse_attn_ar:
             self.attention.proj.reduce_results = False
-        if (
-            layer_id < args.num_hidden_layers - 1
+        self._fuse_mlp_ar_out = (
+            (layer_id < args.num_hidden_layers - 1 or fuse_final_ar)
             and get_exec().comm.enable_flashinfer_allreduce_fusion
             and attn_tp_size > 1
             and args.intermediate_size % attn_tp_size == 0
             and not self.feed_forward.down_proj.use_decode_attn_tp
-        ):
+        )
+        if self._fuse_mlp_ar_out:
             self.feed_forward.down_proj.reduce_results = False
 
     def forward(
@@ -989,11 +1013,22 @@ class TransformerBlock(nn.Module):
 
 
 class Transformer(nn.Module):
-    def __init__(self, args: VisionEncoderArgs):
+    def __init__(self, args: VisionEncoderArgs, fuse_final_ar: bool = False):
         super().__init__()
         self.layers = torch.nn.ModuleList()
         for layer_id in range(args.num_hidden_layers):
-            self.layers.append(TransformerBlock(args, layer_id=layer_id))
+            self.layers.append(
+                TransformerBlock(
+                    args,
+                    layer_id=layer_id,
+                    fuse_final_ar=(
+                        fuse_final_ar and layer_id == args.num_hidden_layers - 1
+                    ),
+                )
+            )
+        self._fuse_final_mlp_ar = (
+            bool(self.layers) and self.layers[-1]._fuse_mlp_ar_out
+        )
 
     def forward(
         self,
@@ -1001,6 +1036,7 @@ class Transformer(nn.Module):
         cu_seqlens: torch.Tensor,
         freqs_cis: torch.Tensor | None,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
+        post_norm: Optional[RMSNorm] = None,
     ) -> torch.Tensor:
         residual: Optional[torch.Tensor] = None
         for layer in self.layers:
@@ -1012,7 +1048,19 @@ class Transformer(nn.Module):
                 residual=residual,
             )
         if residual is not None:
-            x = x + residual
+            if post_norm is not None:
+                if self._fuse_final_mlp_ar:
+                    x, _ = post_norm.forward_with_allreduce_fusion(
+                        x, residual, use_attn_tp_group=True
+                    )
+                else:
+                    x, _ = post_norm(x, residual)
+            else:
+                if self._fuse_final_mlp_ar:
+                    x = get_parallel().attn_tp_group.all_reduce(x)
+                x = x + residual
+        elif post_norm is not None:
+            x = post_norm(x)
         return x
 
 
