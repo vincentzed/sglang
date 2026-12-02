@@ -852,6 +852,24 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     def get_min_capability(cls) -> int:
         return ModelOptFp4Config.get_min_capability()
 
+    def can_fuse_shared_expert(self) -> bool:
+        if any(
+            "shared_expert" in name and "shared_expert_gate" not in name
+            for name in self.exclude_modules
+        ):
+            return False
+        shared_algos = {
+            info["quant_algo"].upper()
+            for name, info in self.quantized_layers.items()
+            if "shared_expert" in name and "shared_expert_gate" not in name
+        }
+        routed_algos = {
+            info["quant_algo"].upper()
+            for name, info in self.quantized_layers.items()
+            if ".experts" in name and "shared_expert" not in name
+        }
+        return not (shared_algos and routed_algos and shared_algos != routed_algos)
+
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> ModelOptMixedPrecisionConfig:
         kv_cache_quant_algo = None
