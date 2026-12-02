@@ -1152,8 +1152,11 @@ class PixtralHFTransformer(nn.Module):
         """
         # For HF model compatibility, always start with the input
         hidden_states = x
-        all_hidden_states = [hidden_states] if return_all_hidden_states else None
+        all_hidden_states = (
+            [hidden_states.clone()] if return_all_hidden_states else None
+        )
 
+        last_layer = len(self.layers) - 1
         for i, layer in enumerate(self.layers):
             hidden_states = layer(
                 hidden_states,
@@ -1163,7 +1166,9 @@ class PixtralHFTransformer(nn.Module):
                 forward_metadata=forward_metadata,
             )
             if return_all_hidden_states:
-                all_hidden_states.append(hidden_states)
+                all_hidden_states.append(
+                    hidden_states.clone() if i < last_layer else hidden_states
+                )
 
         if return_all_hidden_states:
             return all_hidden_states
