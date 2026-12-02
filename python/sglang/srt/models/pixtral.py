@@ -49,7 +49,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
@@ -889,6 +889,29 @@ class TransformerBlock(nn.Module):
         )
         self.attention_norm = RMSNorm(args.hidden_size, eps=1e-5)
         self.ffn_norm = RMSNorm(args.hidden_size, eps=1e-5)
+        self._fuse_attn_ar = (
+            get_exec().comm.enable_flashinfer_allreduce_fusion
+            and attn_tp_size > 1
+            and not use_data_parallel
+            and not self.attention.proj.use_decode_attn_tp
+        )
+        self._fuse_prev_mlp_ar = (
+            layer_id > 0
+            and get_exec().comm.enable_flashinfer_allreduce_fusion
+            and attn_tp_size > 1
+            and args.intermediate_size % attn_tp_size == 0
+            and not self.feed_forward.down_proj.use_decode_attn_tp
+        )
+        if self._fuse_attn_ar:
+            self.attention.proj.reduce_results = False
+        if (
+            layer_id < args.num_hidden_layers - 1
+            and get_exec().comm.enable_flashinfer_allreduce_fusion
+            and attn_tp_size > 1
+            and args.intermediate_size % attn_tp_size == 0
+            and not self.feed_forward.down_proj.use_decode_attn_tp
+        ):
+            self.feed_forward.down_proj.reduce_results = False
 
     def forward(
         self,
@@ -901,6 +924,10 @@ class TransformerBlock(nn.Module):
         if residual is None:
             residual = x
             x = self.attention_norm(x)
+        elif self._fuse_prev_mlp_ar:
+            x, residual = self.attention_norm.forward_with_allreduce_fusion(
+                x, residual, use_attn_tp_group=True
+            )
         else:
             x, residual = self.attention_norm(x, residual)
         r = self.attention(
@@ -909,7 +936,12 @@ class TransformerBlock(nn.Module):
             position_embeddings=freqs_cis,
             forward_metadata=forward_metadata,
         ).squeeze(0)
-        x, residual = self.ffn_norm(r, residual)
+        if self._fuse_attn_ar:
+            x, residual = self.ffn_norm.forward_with_allreduce_fusion(
+                r, residual, use_attn_tp_group=True
+            )
+        else:
+            x, residual = self.ffn_norm(r, residual)
         x = self.feed_forward(x)
         return x, residual
 
