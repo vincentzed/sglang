@@ -4,13 +4,17 @@ import triton.language as tl
 
 
 # ROWS is not specialized: one compile serves every decode / verify batch size
-@triton.jit(do_not_specialize=["ROWS"])
+@triton.jit(do_not_specialize=["ROWS", "LOG1P_STRIDE"])
 def _indexer_q_quant_head_gate_kernel(
     Q,
     G,
     Q8,
     W,
+    LOG1P,
+    SSMAX_S,
+    SSMAX_B,
     ROWS,
+    LOG1P_STRIDE,
     HEADS: tl.constexpr,
     GATE_STRIDE: tl.constexpr,
     GATE_SCALE: tl.constexpr,
@@ -18,6 +22,7 @@ def _indexer_q_quant_head_gate_kernel(
     ROUND_SCALE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BF16_GATE_ROUND: tl.constexpr = True,
+    USE_SSMAX: tl.constexpr = False,
 ):
     # Keep act_quant's arithmetic and the BF16 gate rounding point unchanged.
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -31,9 +36,16 @@ def _indexer_q_quant_head_gate_kernel(
         scale = tl.exp2(tl.ceil(tl.log2(scale)))
     quant = tl.minimum(tl.maximum(q / scale[:, None], -448.0), 448.0)
     tl.store(Q8 + rows[:, None] * 128 + cols[None, :], quant, rows[:, None] < ROWS)
+    tok = rows // HEADS
+    head = rows % HEADS
     gate = tl.load(
-        G + rows // HEADS * GATE_STRIDE + rows % HEADS, rows < ROWS, other=0
+        G + tok * GATE_STRIDE + head, rows < ROWS, other=0
     ).to(tl.float32)
+    if USE_SSMAX:
+        lp = tl.load(LOG1P + tok * LOG1P_STRIDE, rows < ROWS, other=0).to(tl.float32)
+        s = tl.load(SSMAX_S + head, rows < ROWS, other=0).to(tl.float32)
+        b = tl.load(SSMAX_B + head, rows < ROWS, other=0).to(tl.float32)
+        gate = (gate * (lp * s + b)).to(tl.bfloat16).to(tl.float32)
     if BF16_GATE_ROUND:
         gate = (gate * GATE_SCALE).to(tl.bfloat16).to(tl.float32)
     else:
@@ -48,6 +60,9 @@ def indexer_q_quant_head_gate(
     scale_fmt: str | None = None,
     *,
     bf16_head_gate: bool = True,
+    ssmax_log1p_pos: torch.Tensor | None = None,
+    ssmax_s: torch.Tensor | None = None,
+    ssmax_b: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Kimi's no-RoPE indexer Q quantization and BF16 head-gate scaling.
 
@@ -60,6 +75,12 @@ def indexer_q_quant_head_gate(
     tokens, heads, _ = query.shape
     assert gate.shape == (tokens, heads) and gate.stride(-1) == 1
     assert gate.device == query.device and gate.dtype == torch.bfloat16
+    use_ssmax = ssmax_log1p_pos is not None
+    if use_ssmax:
+        assert ssmax_s is not None and ssmax_b is not None
+        assert ssmax_log1p_pos.shape == (tokens,)
+        assert ssmax_s.shape == (heads,) and ssmax_s.is_contiguous()
+        assert ssmax_b.shape == (heads,) and ssmax_b.is_contiguous()
     q8 = torch.empty_like(query, dtype=torch.float8_e4m3fn)
     weights = torch.empty((tokens, heads, 1), device=query.device, dtype=torch.float32)
     if tokens:
@@ -68,7 +89,11 @@ def indexer_q_quant_head_gate(
             gate,
             q8,
             weights,
+            ssmax_log1p_pos if use_ssmax else gate,
+            ssmax_s if use_ssmax else gate,
+            ssmax_b if use_ssmax else gate,
             tokens * heads,
+            ssmax_log1p_pos.stride(0) if use_ssmax else 0,
             heads,
             gate.stride(0),
             heads**-0.5,
@@ -76,6 +101,7 @@ def indexer_q_quant_head_gate(
             scale_fmt is not None,
             32,
             BF16_GATE_ROUND=bf16_head_gate,
+            USE_SSMAX=use_ssmax,
             num_stages=0 if scale_fmt is not None else 2,
         )
     return q8, weights

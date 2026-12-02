@@ -1357,14 +1357,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             positions = positions[:num_tokens]
             out_cache_loc = out_cache_loc[:num_tokens]
 
+        fuse_ssmax_in_q = (
+            self.skip_rope
+            and self.ssmax_scaling_s is not None
+            and not self.fp4_index_k
+        )
         if self.alt_stream is None or not enable_dual_stream:
             key, weights_raw = self._fused_k_weights(x)
             if num_tokens is not None:
                 key = key[:num_tokens]
                 weights_raw = weights_raw[:num_tokens]
-            weights_raw = self._apply_ssmax_to_head_gates(
-                weights_raw, positions, forward_batch, inplace=True
-            )
+            if not fuse_ssmax_in_q:
+                weights_raw = self._apply_ssmax_to_head_gates(
+                    weights_raw, positions, forward_batch, inplace=True
+                )
             self._fused_k_prepare_and_store(
                 key,
                 positions,
@@ -1376,7 +1382,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
             if num_tokens is not None:
                 q = q[:num_tokens]
-            return self._fused_q_quant(q, weights_raw, positions)
+            return self._fused_q_quant(q, weights_raw, positions, forward_batch)
 
         # Two overlap stages: wq_b GEMM (alt) || wk_weights_proj GEMM (current),
         # then fused Q kernel (current) || fused K kernel + cache store (alt).
@@ -1396,13 +1402,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if num_tokens is not None:
                 q = q[:num_tokens]
 
-        weights_raw = self._apply_ssmax_to_head_gates(
-            weights_raw, positions, forward_batch, inplace=True
-        )
+        if not fuse_ssmax_in_q:
+            weights_raw = self._apply_ssmax_to_head_gates(
+                weights_raw, positions, forward_batch, inplace=True
+            )
 
         current_stream.wait_stream(self.alt_stream)
         self.alt_stream.wait_stream(current_stream)
-        q_fp8, weights = self._fused_q_quant(q, weights_raw, positions)
+        q_fp8, weights = self._fused_q_quant(q, weights_raw, positions, forward_batch)
         with torch.cuda.stream(self.alt_stream):
             self._fused_k_prepare_and_store(
                 key,
@@ -1417,15 +1424,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return q_fp8, weights
 
     def _fused_q_quant(
-        self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
+        self,
+        q: torch.Tensor,
+        weights_raw: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.skip_rope:
+            ssmax_log1p_pos = None
+            if self.ssmax_scaling_s is not None:
+                ssmax_log1p_pos = (
+                    forward_batch.get_ssmax_log1p_positions(positions)
+                    if forward_batch is not None
+                    else torch.log1p(positions.to(torch.float32))
+                )
             return indexer_q_quant_head_gate(
                 q.contiguous(),
                 weights_raw,
                 self.softmax_scale,
                 self.scale_fmt,
                 bf16_head_gate=self.bf16_head_gate,
+                ssmax_log1p_pos=ssmax_log1p_pos,
+                ssmax_s=self.ssmax_scaling_s,
+                ssmax_b=self.ssmax_scaling_b,
             )
         return fused_q_indexer_rope_first_quant(
             q.contiguous(),
