@@ -107,12 +107,161 @@ def split_tensor_along_last_dim(
     return tensor_list
 
 
+def _kv_sharing_atomic_spans(
+    num_hidden_layers: int, kv_source_layers: Sequence[int]
+) -> list[Tuple[int, int]]:
+    """Merge KV-sharing provider/consumer intervals into indivisible spans."""
+    if len(kv_source_layers) != num_hidden_layers:
+        raise ValueError(
+            f"kv_source_layers length ({len(kv_source_layers)}) does not match "
+            f"num_hidden_layers ({num_hidden_layers})."
+        )
+    intervals = []
+    for layer_id, source in enumerate(kv_source_layers):
+        if not (0 <= source < num_hidden_layers):
+            raise ValueError(
+                f"kv_source_layers[{layer_id}]={source} out of range "
+                f"[0, {num_hidden_layers})."
+            )
+        intervals.append((min(layer_id, source), max(layer_id, source) + 1))
+    intervals.sort()
+    spans: list[Tuple[int, int]] = []
+    for start, end in intervals:
+        if spans and start < spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], end))
+        else:
+            spans.append((start, end))
+    return spans
+
+
+def _compute_kv_sharing_pp_partitions(
+    num_hidden_layers: int,
+    pp_size: int,
+    kv_source_layers: Sequence[int],
+) -> list[int]:
+    """Partition layers into ``pp_size`` balanced stages without splitting any
+    KV-sharing provider from its consumers."""
+    spans = _kv_sharing_atomic_spans(num_hidden_layers, kv_source_layers)
+    m = len(spans)
+    if pp_size > m:
+        groups: Dict[int, list[int]] = {}
+        for layer_id, source in enumerate(kv_source_layers):
+            if source != layer_id:
+                groups.setdefault(source, []).append(layer_id)
+        group_desc = ", ".join(
+            f"provider layer {src} -> consumers {consumers}"
+            for src, consumers in sorted(groups.items())
+        )
+        raise ValueError(
+            f"Cannot partition {num_hidden_layers} layers into pp_size={pp_size} "
+            f"pipeline stages without splitting KV-sharing groups (at most {m} "
+            f"stages are possible: {group_desc})."
+        )
+    pref = [0]
+    for start, end in spans:
+        assert start == pref[-1]
+        pref.append(end)
+    inf = (num_hidden_layers + 1, (num_hidden_layers + 1) ** 2)
+    dp: list[list[Tuple[int, int]]] = [[inf] * (m + 1) for _ in range(pp_size + 1)]
+    prev: list[list[int]] = [[-1] * (m + 1) for _ in range(pp_size + 1)]
+    for j in range(1, m + 1):
+        size = pref[j]
+        dp[1][j] = (size, size * size)
+        prev[1][j] = 0
+    for k in range(2, pp_size + 1):
+        for j in range(k, m + 1):
+            best = inf
+            best_i = -1
+            for i in range(k - 1, j):
+                prev_max, prev_sq = dp[k - 1][i]
+                seg = pref[j] - pref[i]
+                cand = (max(prev_max, seg), prev_sq + seg * seg)
+                if cand < best:
+                    best = cand
+                    best_i = i
+            dp[k][j] = best
+            prev[k][j] = best_i
+    partitions: list[int] = []
+    cur = m
+    for k in range(pp_size, 0, -1):
+        i = prev[k][cur]
+        partitions.append(pref[cur] - pref[i])
+        cur = i
+    partitions.reverse()
+    return partitions
+
+
+def _validate_pp_kv_sharing_partition(
+    partitions: Sequence[int],
+    kv_source_layers: Sequence[int],
+    partition_list_str: str,
+) -> None:
+    """Reject a pipeline partition that places any KV consumer on a different
+    stage than its KV provider, naming the offending layers and stages."""
+    num_hidden_layers = len(kv_source_layers)
+    stages: list[Tuple[int, int]] = []
+    layer_to_stage: list[int] = [-1] * num_hidden_layers
+    cursor = 0
+    for stage_idx, count in enumerate(partitions):
+        start, end = cursor, cursor + count
+        stages.append((start, end))
+        for layer_id in range(start, end):
+            layer_to_stage[layer_id] = stage_idx
+        cursor = end
+
+    violations: Dict[Tuple[int, int, int], list[int]] = {}
+    for layer_id, source in enumerate(kv_source_layers):
+        if source == layer_id:
+            continue
+        consumer_stage = layer_to_stage[layer_id]
+        provider_stage = layer_to_stage[source]
+        if consumer_stage != provider_stage:
+            violations.setdefault((source, provider_stage, consumer_stage), []).append(
+                layer_id
+            )
+    if not violations:
+        return
+
+    details = []
+    for (source, provider_stage, consumer_stage), consumers in sorted(
+        violations.items()
+    ):
+        p_start, p_end = stages[provider_stage]
+        c_start, c_end = stages[consumer_stage]
+        details.append(
+            f"stage {consumer_stage} (layers [{c_start}, {c_end})) contains "
+            f"KV-sharing consumer layer(s) {consumers} whose provider layer "
+            f"{source} is on stage {provider_stage} (layers [{p_start}, {p_end}))"
+        )
+    suggestion = ""
+    try:
+        suggested = _compute_kv_sharing_pp_partitions(
+            num_hidden_layers, len(partitions), kv_source_layers
+        )
+        suggestion = (
+            f" (valid default for pp_size={len(partitions)}: "
+            f"'{','.join(str(x) for x in suggested)}')"
+        )
+    except ValueError:
+        pass
+    raise ValueError(
+        f"Invalid SGLANG_PP_LAYER_PARTITION={partition_list_str!r} for "
+        f"KV-sharing model: {'; '.join(details)}. Keep each KV provider and "
+        f"all of its consumers on the same pipeline stage{suggestion}."
+    )
+
+
 def get_pp_indices(
-    num_hidden_layers: int, pp_rank: int, pp_size: int
+    num_hidden_layers: int,
+    pp_rank: int,
+    pp_size: int,
+    kv_source_layers: Optional[Sequence[int]] = None,
 ) -> Tuple[int, int]:
     """Try to evenly distribute layers across partitions.
     If the number of layers is not divisible by the number of partitions,
     the last N partitions will have one extra layer, where N = remainder.
+    When ``kv_source_layers`` has cross-layer KV sharing, keep every provider
+    and its consumers on the same stage (and validate ``SGLANG_PP_LAYER_PARTITION``).
     """
     # partition_list_str can be set to None in sglang
     partition_list_str = os.getenv("SGLANG_PP_LAYER_PARTITION", None)
@@ -120,6 +269,11 @@ def get_pp_indices(
         # A singleton draft PP group owns every layer and must ignore the target's
         # process-global pipeline partition list.
         partition_list_str = None
+    has_kv_sharing = (
+        pp_size > 1
+        and kv_source_layers is not None
+        and any(src != idx for idx, src in enumerate(kv_source_layers))
+    )
     if partition_list_str is not None:
         try:
             partitions = [int(layer) for layer in partition_list_str.split(",")]
@@ -129,8 +283,23 @@ def get_pp_indices(
             ) from err
         if len(partitions) != pp_size:
             raise ValueError(f"{len(partitions)=} does not match {pp_size=}.")
+        if any(p < 0 for p in partitions):
+            raise ValueError(
+                f"Invalid SGLANG_PP_LAYER_PARTITION={partition_list_str!r}: "
+                "layer counts must be non-negative."
+            )
         if sum(partitions) != num_hidden_layers:
             raise ValueError(f"{sum(partitions)=} does not match {num_hidden_layers=}.")
+        if has_kv_sharing:
+            _validate_pp_kv_sharing_partition(
+                partitions, kv_source_layers, partition_list_str
+            )
+        start_layer = sum(partitions[:pp_rank])
+        end_layer = start_layer + partitions[pp_rank]
+    elif has_kv_sharing:
+        partitions = _compute_kv_sharing_pp_partitions(
+            num_hidden_layers, pp_size, kv_source_layers
+        )
         start_layer = sum(partitions[:pp_rank])
         end_layer = start_layer + partitions[pp_rank]
     else:

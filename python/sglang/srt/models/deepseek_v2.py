@@ -54,6 +54,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
 )
 from sglang.srt.configs.model_config import (
     compute_mla_mscale_scaling,
+    dsa_kv_source_layers,
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
@@ -3366,6 +3367,7 @@ class DeepseekV2Model(nn.Module):
                 ),
             ),
             stage_facts=lambda idx: self.decoder_layer_cls.stage_facts(config, idx),
+            kv_source_layers=dsa_kv_source_layers(config) if self.use_dsa else None,
         )
 
         self.routed_quant_stream = (
