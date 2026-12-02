@@ -149,6 +149,11 @@ class PixtralForConditionalGeneration(nn.Module):
                 quant_config=kwargs.get("quant_config"),
             )
 
+        if hasattr(self.language_model, "prepare_context_parallel_metadata_for_dcp"):
+            self.prepare_context_parallel_metadata_for_dcp = (
+                self.language_model.prepare_context_parallel_metadata_for_dcp
+            )
+
         self.vision_encoder = VisionTransformer(
             self.vision_args,
             fuse_final_ar=self.vision_args.add_pre_mm_projector_layer_norm,
@@ -345,6 +350,14 @@ class PixtralForConditionalGeneration(nn.Module):
     @property
     def logits_processor(self) -> nn.Module:
         return self.language_model.logits_processor
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        return (
+            self.language_model.routed_experts_weights_of_layer
+            if hasattr(self.language_model, "routed_experts_weights_of_layer")
+            else {}
+        )
 
     def get_cp_language_model(self) -> nn.Module:
         return self.language_model.model

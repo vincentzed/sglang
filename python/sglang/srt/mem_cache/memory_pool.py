@@ -5190,7 +5190,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         kv_data_ptrs = [self.kv_buffer[i].data_ptr() for i in range(self.layer_num)]
         kv_data_lens = [self.kv_buffer[i].nbytes for i in range(self.layer_num)]
         kv_item_lens = [
-            self.kv_buffer[i][0].nbytes * self.page_size for i in range(self.layer_num)
+            self.kv_buffer[i][0].nbytes * self.page_size
+            if self.kv_buffer[i].shape[0] > 0
+            else 0
+            for i in range(self.layer_num)
         ]
         return kv_data_ptrs, kv_data_lens, kv_item_lens
 
