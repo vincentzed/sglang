@@ -72,6 +72,7 @@ class IdentityRotaryEmbedding(nn.Module):
 
 class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     dsa_decode_absorb_under_indexer = True
+    dcp_v_preproject = True
 
     def __init__(
         self,
@@ -621,6 +622,9 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
                 )
             self._refresh_lerope()
         self._check_indexer_ssmax_positive()
+        for attn in self.model.local_attention_layers():
+            if attn._dcp_v_weights is not None:
+                attn._prepare_dcp_v_weights(get_parallel().dcp_group)
 
     def _remap_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], loaded_names: set[str]
