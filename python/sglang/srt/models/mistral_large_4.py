@@ -20,7 +20,7 @@ from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.srt.models.deepseek_v2 import (
     DeepseekV2AttentionMLA,
@@ -151,14 +151,20 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         set_weight_attrs(param, {"weight_loader": sharded_weight_loader(0)})
         return param
 
-    def _apply_ssmax(self, q: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def _apply_ssmax(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: Optional[ForwardBatch] = None,
+    ) -> torch.Tensor:
         if self.ssmax_scaling_s is None:
             return q
-        factor = (
-            torch.log1p(positions.to(torch.float32)).unsqueeze(-1)
-            * self.ssmax_scaling_s
-            + self.ssmax_scaling_b
+        log1p_pos = (
+            forward_batch.get_ssmax_log1p_positions(positions)
+            if forward_batch is not None
+            else torch.log1p(positions.to(torch.float32))
         )
+        factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return q * factor.unsqueeze(-1).to(q.dtype)
 
     def prepare_q_latent_without_q_lora(
@@ -174,7 +180,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             -1, self.num_local_heads, self.qk_head_dim
         )
         # SSMax is a per-token, per-head scalar, so it commutes with RoPE.
-        q = self._apply_ssmax(q, positions)
+        q = self._apply_ssmax(q, positions, forward_batch)
         if self.save_kv_cache:
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
             k_nope = self.kv_a_layernorm(latent_cache[..., : self.kv_lora_rank])
@@ -240,6 +246,29 @@ class MistralLarge4Model(DeepseekV2Model):
             )
         self._share_provider_attention()
         self._skip_rope_on_nope_indexers()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ):
+        prev_ssmax_cache = forward_batch.ssmax_log1p_positions
+        if self.config.ssmax_scaling or getattr(
+            self.config, "indexer_ssmax_scaling", False
+        ):
+            forward_batch.ssmax_log1p_positions = (
+                positions,
+                torch.log1p(positions.to(torch.float32)),
+            )
+        try:
+            return super().forward(
+                input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+            )
+        finally:
+            forward_batch.ssmax_log1p_positions = prev_ssmax_cache
 
     def local_attention_layers(self) -> list[MistralLarge4AttentionMLA]:
         return [
