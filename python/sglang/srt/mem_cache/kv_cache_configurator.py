@@ -162,12 +162,17 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # MLA host backup and PD transfer copy every latent layer, so both keep the
-    # consumers' latent buffers even where index keys are elided.
+    # MLA host backup still copies every latent layer, and MoRI / Ascend do not
+    # register or skip 0-row KV entries; Mooncake / NIXL / fake PD do.
+    disagg = get_disagg()
+    pd_supported = (
+        disagg.disaggregation_mode == "null"
+        or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
+    )
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
         and not get_memory().enable_hierarchical_cache
-        and get_disagg().disaggregation_mode == "null"
+        and pd_supported
     )
 
 
