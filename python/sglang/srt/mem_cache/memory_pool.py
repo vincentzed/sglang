@@ -5833,6 +5833,45 @@ class DSATokenToKVPool(MLATokenToKVPool):
     def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
         return not self.skip_topk_layers[local_layer_idx]
 
+    def _mla_buffer_info(self):
+        info = super()._mla_buffer_info()
+        skip_kv_layers = getattr(self, "skip_kv_layers", None)
+        if (
+            not skip_kv_layers
+            or not any(skip_kv_layers)
+            or not isinstance(info.buffers, tuple)
+        ):
+            return info
+        active_positions = [
+            pos
+            for pos, layer in enumerate(info.layer_indices)
+            if not skip_kv_layers[layer]
+        ]
+        if len(active_positions) == len(info.layer_indices):
+            return info
+        import msgspec
+
+        data_ptrs = (
+            None
+            if info.data_ptrs is None
+            else info.data_ptrs[
+                torch.tensor(
+                    active_positions, dtype=torch.long, device=info.data_ptrs.device
+                )
+            ]
+        )
+        return msgspec.structs.replace(
+            info,
+            buffers=tuple(info.buffers[pos] for pos in active_positions),
+            data_ptrs=data_ptrs,
+            layer_indices=tuple(info.layer_indices[pos] for pos in active_positions),
+            scales=(
+                None
+                if info.scales is None
+                else tuple(info.scales[pos] for pos in active_positions)
+            ),
+        )
+
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         from sglang.srt.mem_cache.device_pool_info import (
             DevicePoolInfo,

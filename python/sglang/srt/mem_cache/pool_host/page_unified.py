@@ -167,23 +167,31 @@ def resolve_kv_host_geometry(
     use_mla: bool,
     draft_layer_num: int = 0,
     override_kv_cache_dim: int | None = None,
+    buffer_info: Any = None,
 ) -> KVHostGeometry:
     """Resolve physical host/staging dimensions, independent of capacity and keys.
 
     ``page_size`` is physical, including under DCP. Uneven MLA layer shards
     reserve the largest shard's layer count; packed drafts follow that reserve.
     """
-    target_layer_num = kv_pool.layer_num
+    info = buffer_info
     if use_mla and kv_pool.layer_shard_enabled:
         target_layer_num = (
-            target_layer_num + kv_pool.layer_shard_size - 1
+            kv_pool.layer_num + kv_pool.layer_shard_size - 1
         ) // kv_pool.layer_shard_size
+    elif use_mla:
+        if info is None:
+            info = kv_pool.get_device_pool_infos()[0].buffer_info
+        target_layer_num = len(info.layer_indices)
+    else:
+        target_layer_num = kv_pool.layer_num
     if layout != "page_unified":
         return KVHostGeometry(target_layer_num, None)
 
     from sglang.srt.mem_cache.hicache_key_scheme import resolve_head_group_num
 
-    info = kv_pool.get_device_pool_infos()[0].buffer_info
+    if info is None:
+        info = kv_pool.get_device_pool_infos()[0].buffer_info
     return KVHostGeometry(
         target_layer_num,
         PageUnifiedLayout(

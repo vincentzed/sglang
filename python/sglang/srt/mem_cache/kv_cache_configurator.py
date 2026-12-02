@@ -162,18 +162,14 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # MLA host backup still copies every latent layer, and MoRI / Ascend do not
-    # register or skip 0-row KV entries; Mooncake / NIXL / fake PD do.
+    # MoRI / Ascend do not register or skip 0-row KV entries; Mooncake / NIXL /
+    # fake PD and non-NPU HiCache do (NPU + HiCache is gated in _should_elide_dsa_index_k).
     disagg = get_disagg()
     pd_supported = (
         disagg.disaggregation_mode == "null"
         or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
     )
-    return (
-        _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
-        and not get_memory().enable_hierarchical_cache
-        and pd_supported
-    )
+    return _should_elide_dsa_index_k(is_draft_worker=is_draft_worker) and pd_supported
 
 
 def selects_dsa_kv_pool(kvc: KVCacheConfigurator) -> bool:

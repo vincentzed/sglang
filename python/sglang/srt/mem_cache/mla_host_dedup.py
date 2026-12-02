@@ -73,9 +73,13 @@ class MLAHostDedupBroadcaster:
                 "SGLANG_MLA_DEDUP_CHUNK_TOKENS must be positive, "
                 f"got {self.chunk_tokens}."
             )
+        kv_sample = next(
+            (b for b in device_pool.kv_buffer if b.shape[0] > 0),
+            device_pool.kv_buffer[0],
+        )
         self.kv_staging = torch.empty(
             self.layer_num * self.chunk_tokens * device_pool.kv_cache_dim,
-            dtype=device_pool.kv_buffer[0].dtype,
+            dtype=kv_sample.dtype,
             device=self.device,
         )
         self.idx_bufs = None
@@ -83,10 +87,14 @@ class MLAHostDedupBroadcaster:
         self.idx_staging = None
         if isinstance(device_pool, DSATokenToKVPool):
             self.idx_bufs = device_pool.index_k_with_scale_buffer
-            self.idx_elem = math.prod(self.idx_bufs[0].shape[1:]) or 1
+            idx_sample = next(
+                (b for b in self.idx_bufs if b.shape[0] > 0),
+                self.idx_bufs[0],
+            )
+            self.idx_elem = math.prod(idx_sample.shape[1:]) or 1
             self.idx_staging = torch.empty(
                 self.layer_num * self.chunk_tokens * self.idx_elem,
-                dtype=self.idx_bufs[0].dtype,
+                dtype=idx_sample.dtype,
                 device=self.device,
             )
         logger.info(
@@ -186,10 +194,12 @@ class MLAHostDedupBroadcaster:
         layer_id: int,
     ) -> None:
         """Broadcast one layer in chunks using the shared staging buffer."""
+        layer_buf = buf_list[layer_id]
+        if layer_buf.shape[0] == 0:
+            return
         n = target.shape[0]
         rows_per_chunk = staging.numel() // elem
         assert rows_per_chunk > 0
-        layer_buf = buf_list[layer_id]
         row_shape = layer_buf.shape[1:]
 
         for start in range(0, n, rows_per_chunk):
