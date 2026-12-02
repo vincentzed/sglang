@@ -971,7 +971,7 @@ class TransformerBlock(nn.Module):
         self.attention_norm = RMSNorm(args.hidden_size, eps=1e-5)
         self.ffn_norm = RMSNorm(args.hidden_size, eps=1e-5)
         ar_fusion_eligible = (
-            get_exec().comm.enable_flashinfer_allreduce_fusion
+            get_exec().comm.flashinfer_allreduce_fusion_backend is not None
             and not parallel.attn_dp_enabled
             and attn_tp_size > 1
         )

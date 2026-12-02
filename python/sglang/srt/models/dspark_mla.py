@@ -634,7 +634,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         for layer in self.layers:
             layer.self_attn.rotary_emb = rotary_emb
         self._use_fused_allreduce_norm = (
-            get_exec().comm.enable_flashinfer_allreduce_fusion
+            get_exec().comm.flashinfer_allreduce_fusion_backend is not None
             and not parallel.attn_dp_enabled
             and parallel.attn_cp_size == 1
             and parallel.tp_size > 1
