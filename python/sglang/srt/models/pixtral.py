@@ -599,7 +599,8 @@ class VisionTransformer(nn.Module):
             for p in patch_embeds_list
             for _ in range(p.shape[0])
         ]
-        patch_embeds = self.ln_pre(patch_embeds)
+        # The single-tensor paths reshape a permuted view; the JIT RMSNorm needs contiguous rows.
+        patch_embeds = self.ln_pre(patch_embeds.contiguous())
 
         # positional embeddings
         positions = position_meshgrid(
