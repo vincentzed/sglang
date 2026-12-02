@@ -414,6 +414,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
 
     supports_vocab_parallel_draft_logits = True
     supports_pre_gather_target_hidden_projection = False
+    owns_block_embedding = True
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
@@ -460,6 +461,18 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             )
         return self.hidden_norm(self._fc_gatherer(self.fc(target_hidden)[0]))
 
+    def attach_shared_modules(
+        self, *, embed_tokens: nn.Module, lm_head: nn.Module
+    ) -> None:
+        super().attach_shared_modules(embed_tokens=embed_tokens, lm_head=lm_head)
+        target_dtype = getattr(getattr(embed_tokens, "weight", None), "dtype", None)
+        if target_dtype is not None and self.mask_embedding.dtype != target_dtype:
+            self.mask_embedding.data = self.mask_embedding.data.to(dtype=target_dtype)
+
+    def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        block_size = self.gamma if self.sample_from_anchor else self.gamma + 1
+        return self.embed_blocks(input_ids, block_size)
+
     def embed_blocks(self, input_ids: torch.Tensor, block_size: int) -> torch.Tensor:
         if self.mask_embedding.ndim == 2 and block_size != len(self.mask_embedding) + 1:
             raise ValueError(
@@ -469,9 +482,10 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             )
         blocks = input_ids.view(-1, block_size)
         anchors = self.embed_tokens(blocks[:, 0].contiguous())
-        masks = self.mask_embedding.to(anchors.dtype).expand(
-            anchors.shape[0], block_size - 1, -1
-        )
+        mask = self.mask_embedding
+        if mask.dtype != anchors.dtype:
+            mask = mask.to(anchors.dtype)
+        masks = mask.expand(anchors.shape[0], block_size - 1, -1)
         return torch.cat((anchors.unsqueeze(1), masks), dim=1).flatten(0, 1)
 
     def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):

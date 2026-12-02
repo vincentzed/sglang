@@ -688,8 +688,11 @@ class DraftBlockProposer:
         draft_positions = positions_2d[:, :query_token_num].reshape(-1)
         draft_cache_loc = verify_cache_loc_2d[:, :query_token_num].reshape(-1)
 
-        draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(
-            self.draft_model, "forward_embed"
+        draft_owns_embed = getattr(
+            self.draft_model, "owns_block_embedding", False
+        ) or (
+            envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get()
+            and hasattr(self.draft_model, "forward_embed")
         )
         draft_input_embeds: Optional[torch.Tensor] = None
         if not draft_owns_embed:
