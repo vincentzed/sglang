@@ -31,6 +31,9 @@ from transformers.models.pixtral.modeling_pixtral import (
     generate_block_attention_mask as _get_pixtral_attention_mask,
 )
 
+from sglang.kernels.ops.attention.vision_rope_interleaved import (
+    apply_interleaved_rope_qk_inplace,
+)
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -464,6 +467,7 @@ class VisionTransformer(nn.Module):
         head_dim = self.args.hidden_size // self.args.num_attention_heads
         assert head_dim % 2 == 0, "ROPE requires even head_dim"
         self._freqs_cis: torch.Tensor | None = None
+        self._cos_sin_2d: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
     @property
     def max_patches_per_side(self) -> int:
@@ -491,6 +495,25 @@ class VisionTransformer(nn.Module):
             self._freqs_cis = self._freqs_cis.to(device=self.device)
 
         return self._freqs_cis
+
+    def _get_cos_sin_2d(
+        self, device: torch.device
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self._cos_sin_2d is None:
+            cos_2d, sin_2d = precompute_cos_sin_2d(
+                dim=self.args.hidden_size // self.args.num_attention_heads,
+                height=self.max_patches_per_side,
+                width=self.max_patches_per_side,
+                theta=self.args.rope_theta,
+                device=device,
+            )
+            self._cos_sin_2d = (cos_2d, sin_2d)
+        elif self._cos_sin_2d[0].device != device:
+            self._cos_sin_2d = (
+                self._cos_sin_2d[0].to(device=device),
+                self._cos_sin_2d[1].to(device=device),
+            )
+        return self._cos_sin_2d
 
     def forward(
         self,
@@ -521,10 +544,14 @@ class VisionTransformer(nn.Module):
         patch_embeds = self.ln_pre(patch_embeds).unsqueeze(0)
 
         # positional embeddings
-        positions = position_meshgrid(patch_embeds_list, expand_batch=True).to(
-            patch_embeds.device
+        positions = position_meshgrid(
+            patch_embeds_list, expand_batch=True, device=patch_embeds.device
         )
-        freqs_cis = self.freqs_cis[positions[:, 0], positions[:, 1]]
+        cos_2d, sin_2d = self._get_cos_sin_2d(patch_embeds.device)
+        position_embeddings = (
+            cos_2d[positions[:, 0], positions[:, 1]],
+            sin_2d[positions[:, 0], positions[:, 1]],
+        )
 
         cu = [0]
         for sl in seqlens:
@@ -549,7 +576,7 @@ class VisionTransformer(nn.Module):
         out = self.transformer(
             patch_embeds,
             cu_seqlens=cu_seqlens,
-            freqs_cis=freqs_cis,
+            freqs_cis=position_embeddings,
             forward_metadata=forward_metadata,
         )
         if len(patch_embeds_list) == 1 and patch_embeds_list[0].shape[0] > 1:
@@ -561,13 +588,14 @@ class VisionTransformer(nn.Module):
 def position_meshgrid(
     patch_embeds_list: list[torch.Tensor],
     expand_batch: bool = False,
+    device: Optional[torch.device] = None,
 ) -> torch.Tensor:
     grids = []
     for p in patch_embeds_list:
         grid = torch.stack(
             torch.meshgrid(
-                torch.arange(p.shape[-2]),
-                torch.arange(p.shape[-1]),
+                torch.arange(p.shape[-2], device=device),
+                torch.arange(p.shape[-1], device=device),
                 indexing="ij",
             ),
             dim=-1,
@@ -730,6 +758,28 @@ def _reshape_for_broadcast(freqs_cis: torch.Tensor, x: torch.Tensor) -> torch.Te
     return freqs_cis.view(*shape)
 
 
+def precompute_cos_sin_2d(
+    dim: int,
+    height: int,
+    width: int,
+    theta: float,
+    device: Optional[torch.device] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2, device=device).float() / dim))
+    h = torch.arange(height, device=device)
+    w = torch.arange(width, device=device)
+    freqs_h = torch.outer(h, freqs[::2]).float()
+    freqs_w = torch.outer(w, freqs[1::2]).float()
+    freqs_2d = torch.cat(
+        [
+            freqs_h[:, None, :].repeat(1, width, 1),
+            freqs_w[None, :, :].repeat(height, 1, 1),
+        ],
+        dim=-1,
+    )
+    return freqs_2d.cos(), freqs_2d.sin()
+
+
 def precompute_freqs_cis_2d(
     dim: int,
     height: int,
@@ -740,22 +790,8 @@ def precompute_freqs_cis_2d(
     freqs_cis: 2D complex tensor of shape (height, width, dim // 2)
         to be indexed by (height, width) position tuples
     """
-    # (dim / 2) frequency bases
-    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2).float() / dim))
-
-    h = torch.arange(height, device=freqs.device)
-    w = torch.arange(width, device=freqs.device)
-
-    freqs_h = torch.outer(h, freqs[::2]).float()
-    freqs_w = torch.outer(w, freqs[1::2]).float()
-    freqs_2d = torch.cat(
-        [
-            freqs_h[:, None, :].repeat(1, width, 1),
-            freqs_w[None, :, :].repeat(height, 1, 1),
-        ],
-        dim=-1,
-    )
-    return torch.polar(torch.ones_like(freqs_2d), freqs_2d)
+    cos_2d, sin_2d = precompute_cos_sin_2d(dim, height, width, theta)
+    return torch.complex(cos_2d, sin_2d)
 
 
 def apply_rotary_emb_vit(
@@ -787,12 +823,19 @@ class FeedForward(nn.Module):
 def _apply_pixtral_rotary_emb(
     q: torch.Tensor,
     k: torch.Tensor,
-    position_embeddings: torch.Tensor,
+    position_embeddings: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     x_shape: Tuple[int, ...],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     del x_shape
+    if isinstance(position_embeddings, tuple):
+        cos, sin = position_embeddings
+        if q.is_cuda and not torch.compiler.is_compiling():
+            return apply_interleaved_rope_qk_inplace(q, k, cos, sin)
+        freqs_cis = torch.complex(cos.float(), sin.float())
+    else:
+        freqs_cis = position_embeddings
     q_rot, k_rot = apply_rotary_emb_vit(
-        q.unsqueeze(0), k.unsqueeze(0), freqs_cis=position_embeddings
+        q.unsqueeze(0), k.unsqueeze(0), freqs_cis=freqs_cis
     )
     return q_rot.squeeze(0), k_rot.squeeze(0)
 
