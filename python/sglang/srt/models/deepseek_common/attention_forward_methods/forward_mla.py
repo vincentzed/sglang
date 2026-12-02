@@ -413,6 +413,24 @@ class DeepseekMLAForwardMixin:
         k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
         return q, latent_cache, k_nope, None
 
+    def prepare_q_latent_and_absorb_without_q_lora(
+        self: DeepseekV2AttentionMLA,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        q_replicate_active: bool,
+        prev_topk_indices: Optional[torch.Tensor],
+    ):
+        q, latent_cache, k_nope, topk_indices = self.prepare_q_latent_without_q_lora(
+            positions,
+            hidden_states,
+            forward_batch,
+            q_replicate_active=q_replicate_active,
+            prev_topk_indices=prev_topk_indices,
+        )
+        return q, latent_cache, k_nope, topk_indices, None, None, None, None
+
     def run_mla_indexer(
         self: DeepseekV2AttentionMLA,
         hidden_states: torch.Tensor,
@@ -683,14 +701,21 @@ class DeepseekMLAForwardMixin:
                             self.layer_id, prev_topk_indices
                         )
         else:
-            q, latent_cache, k_nope, topk_indices = (
-                self.prepare_q_latent_without_q_lora(
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    q_replicate_active=q_replicate_active,
-                    prev_topk_indices=prev_topk_indices,
-                )
+            (
+                q,
+                latent_cache,
+                k_nope,
+                topk_indices,
+                q_nope,
+                q_pe,
+                k_pe,
+                q_nope_out_alt,
+            ) = self.prepare_q_latent_and_absorb_without_q_lora(
+                positions,
+                hidden_states,
+                forward_batch,
+                q_replicate_active=q_replicate_active,
+                prev_topk_indices=prev_topk_indices,
             )
 
         if q_nope is None:
