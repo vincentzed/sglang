@@ -371,6 +371,11 @@ class DeepseekV2MLP(nn.Module):
             or qm.use_marlin
             or qm.block_fp8_as_mxfp8
             or qm.weight_block_size != [128, 128]
+            or not self.down_proj.input_is_parallel
+            or (
+                not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+                and getattr(qm.quant_config, "scale_fmt", None) == "ue8m0"
+            )
             or getattr(qm.w8a8_block_fp8_linear, "func", qm.w8a8_block_fp8_linear)
             is not deepgemm_w8a8_block_fp8_linear_with_fallback
         ):
@@ -382,6 +387,7 @@ class DeepseekV2MLP(nn.Module):
             or weight.dtype != torch.float8_e4m3fn
             or not weight.is_cuda
             or not weight.is_contiguous()
+            or weight.data_ptr() % 16 != 0
             or not hasattr(self.down_proj, "weight_scale_inv")
             or getattr(self.down_proj, "bias", None) is not None
         ):

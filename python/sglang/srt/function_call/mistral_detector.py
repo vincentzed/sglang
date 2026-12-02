@@ -265,7 +265,9 @@ class MistralDetector(BaseFormatDetector):
             return StreamingParseResult(normal_text="", calls=calls)
 
         # Canonical format delegates to the BaseFormatDetector JSON streaming logic.
-        if self._compact_json_start == -1 and self.bot_token in current_text:
+        if (
+            self._compact_json_start == -1 or self._compact_failed
+        ) and self.bot_token in current_text:
             tool_id_before = self.current_tool_id
             result = super().parse_streaming_increment(new_text="", tools=tools)
             self._reset_compact_scan()

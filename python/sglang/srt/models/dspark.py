@@ -304,7 +304,12 @@ class VanillaMarkov(BaseDSparkMarkovHead):
             and latent_states.shape[0] > 0
         ):
             dtype = get_spec().speculative_dspark_lm_head_dtype
-            if dtype == "fp8" and weight.shape[-1] % 16 == 0:
+            if (
+                dtype == "fp8"
+                and latent_states.is_cuda
+                and weight.shape[-1] % 16 == 0
+                and weight.shape[0] % 16 == 0
+            ):
                 return _fp8_weight_matmul(latent_states, weight, self.markov_w2)
             if (
                 dtype == "mxfp8"
