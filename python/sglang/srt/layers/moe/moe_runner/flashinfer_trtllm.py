@@ -1947,11 +1947,7 @@ def quantize_hidden_states_fp4(
         16,  # sf_vec_size
         False,  # use_ue8m0
         False,  # is_sf_swizzled_layout
-        enable_pdl=(
-            trtllm_moe_enable_pdl(hidden_states.shape[0])
-            if enable_pdl is None
-            else enable_pdl
-        ),
+        enable_pdl=enable_pdl,
     )
 
     seq_len, hidden_size = hidden_states.shape
