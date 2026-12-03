@@ -1235,23 +1235,12 @@ def patch_mistral_common_tokenizer(tokenizer):
         }
 
         def _text_to_ids_with_pixtral_markers(text, add_special_tokens):
-            if not isinstance(text, str) or "[IMG" not in text:
-                return _orig_text_to_ids(text, add_special_tokens)
-
-            match_iter = _PIXTRAL_MARKER_RE.finditer(text)
-            first_match = next(match_iter, None)
-            if first_match is None:
+            if not isinstance(text, str) or _PIXTRAL_MARKER_RE.search(text) is None:
                 return _orig_text_to_ids(text, add_special_tokens)
 
             ids = []
             pos = 0
-            start, end = first_match.span()
-            if start > 0:
-                ids.extend(_orig_text_to_ids(text[:start], False))
-            ids.append(marker_to_id[first_match.group(0)])
-            pos = end
-
-            for match in match_iter:
+            for match in _PIXTRAL_MARKER_RE.finditer(text):
                 start, end = match.span()
                 if start > pos:
                     ids.extend(_orig_text_to_ids(text[pos:start], False))
@@ -1291,27 +1280,19 @@ def patch_mistral_common_tokenizer(tokenizer):
 
         try:
             placeholder = "<|xg_special_token_{}|>"
-            id_to_piece = tekken.id_to_piece
-            id_to_byte_piece = tekken.id_to_byte_piece
             n_words = tekken.n_words
             n_special = min(tekken.num_special_tokens, n_words)
+            pieces = [
+                *map(tekken.id_to_piece, range(n_special)),
+                *map(tekken.id_to_byte_piece, range(n_special, n_words)),
+            ]
             # XGrammar reserves b"\x00"-prefixed tokens as special markers.
             encoded_vocab = [
                 placeholder.format(f"nul{tid}")
-                if isinstance(piece := id_to_piece(tid), bytes)
-                and piece.startswith(b"\x00")
+                if isinstance(piece, bytes) and piece.startswith(b"\x00")
                 else piece
-                for tid in range(n_special)
+                for tid, piece in enumerate(pieces)
             ]
-            encoded_vocab.extend(
-                [
-                    placeholder.format(f"nul{tid}")
-                    if isinstance(piece := id_to_byte_piece(tid), bytes)
-                    and piece.startswith(b"\x00")
-                    else piece
-                    for tid in range(n_special, n_words)
-                ]
-            )
 
             eos_token_id = getattr(tokenizer, "eos_token_id", None)
             override_stop_tokens = [eos_token_id] if eos_token_id is not None else None
