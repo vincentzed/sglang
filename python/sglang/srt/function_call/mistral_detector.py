@@ -416,19 +416,6 @@ class MistralDetector(BaseFormatDetector):
             return None, json_start
         return text[json_start:end_idx], end_idx
 
-    def _extract_json_array(self, text: str) -> Optional[str]:
-        """
-        Extract the JSON array part using bracket counting to handle nested brackets.
-
-        :param text: The complete text containing [TOOL_CALLS] [...]
-        :return: The JSON array string or None if not found
-        """
-        start_idx = text.find(self.bot_token)
-        if start_idx == -1:
-            return None
-        json_array_str, _ = self._extract_json_array_span(text, start_idx)
-        return json_array_str
-
     def structure_info(self) -> _GetInfoFunc:
         if self._compact_format:
             # `[TOOL_CALLS]name[ARGS]{...}` has no closing marker; repeated calls

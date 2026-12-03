@@ -145,29 +145,27 @@ class TestMistralDetector(CustomTestCase):
 
     # ==================== Internal Methods Tests ====================
 
-    def test_extract_json_array(self):
+    def test_extract_json_array_span(self):
         text = (
             '[TOOL_CALLS] [{"name": "get_weather", "arguments": {"city": "Beijing"}}]'
         )
-        result = self.detector._extract_json_array(text)
-        self.assertIsNotNone(result)
+        result, end = self.detector._extract_json_array_span(
+            text, text.find(self.detector.bot_token)
+        )
+        self.assertEqual(end, len(text))
         parsed = json.loads(result)
         self.assertEqual(len(parsed), 1)
         self.assertEqual(parsed[0]["name"], "get_weather")
 
-    def test_extract_json_array_nested_brackets(self):
+    def test_extract_json_array_span_nested_brackets(self):
         text = (
             '[TOOL_CALLS] [{"name": "get_weather", "arguments": {"tags": ["a", "b"]}}]'
         )
-        result = self.detector._extract_json_array(text)
-        self.assertIsNotNone(result)
+        result, _ = self.detector._extract_json_array_span(
+            text, text.find(self.detector.bot_token)
+        )
         parsed = json.loads(result)
         self.assertEqual(parsed[0]["arguments"]["tags"], ["a", "b"])
-
-    def test_extract_json_array_no_marker(self):
-        text = "no tool calls here"
-        result = self.detector._extract_json_array(text)
-        self.assertIsNone(result)
 
     # ==================== structure_info Tests ====================
 
