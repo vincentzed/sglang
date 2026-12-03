@@ -300,6 +300,26 @@ def _compile_exclusion_pattern(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern.replace(".", r"\.").replace("*", r".*"))
 
 
+def _excludes_shared_expert_body(exclude_modules: List[str]) -> bool:
+    # A BF16 shared-expert body cannot share the packed FusedMoE buffers; the
+    # shared_expert_gate (kept BF16 by e.g. Qwen3-Next NVFP4) is a separate linear.
+    return any(
+        "shared_expert" in name and "shared_expert_gate" not in name
+        for name in exclude_modules
+    )
+
+
+def _routed_expert_quant_algos(quantized_layers: Dict[str, Any]) -> set[str]:
+    return {
+        str(info["quant_algo"]).upper()
+        for name, info in quantized_layers.items()
+        if ".experts" in name
+        and "shared_expert" not in name
+        and isinstance(info, dict)
+        and info.get("quant_algo")
+    }
+
+
 class ModelOptQuantConfig(QuantizationConfig):
     def __init__(
         self,
@@ -853,8 +873,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
         return ModelOptFp4Config.get_min_capability()
 
     @classmethod
-    def routed_expert_quant_algos(cls, config_or_quant_cfg: Any) -> set[str]:
-        """Uppercase quant_algo names for routed MoE experts in a modelopt_mixed config."""
+    def has_nvfp4_routed_experts(
+        cls, config_or_quant_cfg: Any, quantization: Optional[str]
+    ) -> bool:
+        if quantization != "modelopt_mixed":
+            return False
         quant_cfg = config_or_quant_cfg
         if not isinstance(quant_cfg, dict):
             quant_cfg = getattr(config_or_quant_cfg, "quantization_config", None)
@@ -862,7 +885,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 text_cfg = getattr(config_or_quant_cfg, "text_config", None)
                 quant_cfg = getattr(text_cfg, "quantization_config", None)
         if not isinstance(quant_cfg, dict):
-            return set()
+            return False
         quantized_layers = quant_cfg.get("quantized_layers")
         if not isinstance(quantized_layers, dict):
             nested = quant_cfg.get("quantization")
@@ -870,38 +893,19 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 nested.get("quantized_layers") if isinstance(nested, dict) else None
             )
         if not isinstance(quantized_layers, dict):
-            return set()
-        return {
-            str(info["quant_algo"]).upper()
-            for name, info in quantized_layers.items()
-            if ".experts" in name
-            and "shared_expert" not in name
-            and isinstance(info, dict)
-            and info.get("quant_algo")
-        }
-
-    @classmethod
-    def has_nvfp4_routed_experts(
-        cls, config_or_quant_cfg: Any, quantization: Optional[str]
-    ) -> bool:
-        return quantization == "modelopt_mixed" and cls.routed_expert_quant_algos(
-            config_or_quant_cfg
-        ) == {"NVFP4"}
+            return False
+        return _routed_expert_quant_algos(quantized_layers) == {"NVFP4"}
 
     def can_fuse_shared_expert(self) -> bool:
-        if any(
-            "shared_expert" in name and "shared_expert_gate" not in name
-            for name in self.exclude_modules
-        ):
+        if _excludes_shared_expert_body(self.exclude_modules):
             return False
         shared_algos = {
             info["quant_algo"].upper()
             for name, info in self.quantized_layers.items()
             if "shared_expert" in name and "shared_expert_gate" not in name
         }
-        routed_algos = self.routed_expert_quant_algos(
-            {"quantized_layers": self.quantized_layers}
-        )
+        routed_algos = _routed_expert_quant_algos(self.quantized_layers)
+        # Fused shared experts load into the routed experts' quantized buffers.
         return not (shared_algos and routed_algos and shared_algos != routed_algos)
 
     @classmethod
@@ -1631,13 +1635,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         return 80
 
     def can_fuse_shared_expert(self) -> bool:
-        # A shared-expert body kept BF16 via exclude_modules cannot share the packed
-        # FP4 FusedMoE buffers. The shared_expert_gate is a separate linear (kept
-        # BF16 by e.g. Qwen3-Next NVFP4 checkpoints) and must not veto fusion.
-        return not any(
-            "shared_expert" in name and "shared_expert_gate" not in name
-            for name in self.exclude_modules
-        )
+        return not _excludes_shared_expert_body(self.exclude_modules)
 
     @staticmethod
     def common_group_size(cfg: dict) -> int:

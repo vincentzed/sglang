@@ -8,6 +8,7 @@ from sglang.srt.layers.parameter import PerTensorScaleParameter
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
+    ModelOptMixedPrecisionConfig,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -110,6 +111,27 @@ class TestModelOptNvfp4(CustomTestCase):
         self.assertFalse(bf16_shared.can_fuse_shared_expert())
         # Only the gate is BF16 (Qwen3-Next NVFP4): the FP4 body still fuses.
         self.assertTrue(gate_only_bf16.can_fuse_shared_expert())
+
+    def test_mixed_shared_expert_fusion_requires_routed_precision(self):
+        def mixed(shared_algo, exclude_modules=()):
+            config = object.__new__(ModelOptMixedPrecisionConfig)
+            config.exclude_modules = list(exclude_modules)
+            config.quantized_layers = {
+                "model.layers.1.mlp.experts": {"quant_algo": "NVFP4"},
+                "model.layers.1.mlp.shared_experts.down_proj": {
+                    "quant_algo": shared_algo
+                },
+            }
+            return config
+
+        self.assertTrue(mixed("nvfp4").can_fuse_shared_expert())
+        # FP8 shared experts cannot load into the NVFP4 routed experts' buffers.
+        self.assertFalse(mixed("FP8").can_fuse_shared_expert())
+        self.assertFalse(
+            mixed(
+                "NVFP4", exclude_modules=["model.layers.*.mlp.shared_experts*"]
+            ).can_fuse_shared_expert()
+        )
 
 
 if __name__ == "__main__":
