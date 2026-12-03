@@ -23,6 +23,7 @@ from sglang.srt.configs.qwen4_exp import (
     Qwen4ExpConfig,
     Qwen4ExpTextConfig,
 )
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -111,6 +112,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_memory,
     get_model,
@@ -125,6 +127,7 @@ from sglang.srt.utils import (
     is_npu,
     logger,
 )
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -171,7 +174,19 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         # Separate buffers cost up to buckets * max_tokens * block_topk * 4B * QSA
         # layers. For 8 buckets / 16K tokens / topk512 / 12 layers: 3 GiB -> 384 MiB
         # shared. Graphs captured on a smaller bridge keep writing and reading it.
-        output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
+        alloc_ctx = (
+            TorchMemorySaverAdapter.create(enable=True).region(
+                tag=GPU_MEMORY_TYPE_CUDA_GRAPH, enable_cpu_backup=False
+            )
+            if (
+                _is_cuda
+                and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+                and get_exec().features.enable_memory_saver
+            )
+            else nullcontext()
+        )
+        with alloc_ctx:
+            output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
         layer._qsa_prefill_topk_bridges.insert(0, output)
     output.fill_(0)
     output[: topk.shape[0]].copy_(topk)
