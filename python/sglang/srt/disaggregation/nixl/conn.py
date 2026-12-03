@@ -409,7 +409,7 @@ class _KVXferPreparedSegment(msgspec.Struct, frozen=True):
     src_layout: str
     dst_layout: str
     dst_num_slots: int
-    num_entries: Optional[int] = None
+    num_entries: int
 
 
 @dataclasses.dataclass
@@ -2507,15 +2507,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 create_msg="KVSender failed to create prepped transfer",
                 post_msg="KVSender failed to post prepped transfer",
             )
-        info = self.decode_kv_args_table.get(peer_name)
+        info = self.decode_kv_args_table[peer_name]
         return self._send_kvcache_generic(
             peer_name=peer_name,
             item_lens=self.kv_args.kv_item_lens,
             prefill_data_indices=prefill_kv_indices,
             dst_data_indices=dst_kv_indices,
             src_layer_ids=self.kv_args.kv_layer_ids,
-            dst_layer_ids=info.dst_kv_layer_ids if info is not None else None,
-            dst_item_lens=info.dst_kv_item_lens if info is not None else None,
+            dst_layer_ids=info.dst_kv_layer_ids,
+            dst_item_lens=info.dst_kv_item_lens,
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[peer_name].keys.kv,
         )
@@ -2638,16 +2638,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         remote = self._peers[peer_name].remote
         handles = []
         for seg in segments:
-            num_layers = (
-                seg.num_entries if seg.num_entries is not None else seg.end - seg.start
-            )
-            if num_layers == 0:
-                continue
             src_indices = repeat_indices_over_layers(
-                prefill_kv_indices, num_layers, self._num_slots_src
+                prefill_kv_indices, seg.num_entries, self._num_slots_src
             )
             dst_indices = repeat_indices_over_layers(
-                dst_kv_indices, num_layers, seg.dst_num_slots
+                dst_kv_indices, seg.num_entries, seg.dst_num_slots
             )
             handles.extend(
                 _require_posted(
