@@ -483,19 +483,8 @@ class DeepseekMLAForwardMixin:
             q_replicate_active=q_replicate_active,
             prev_topk_indices=prev_topk_indices,
         )
-        if not fuse_bmm_attention:
-            return MlaQLatent(q, latent_cache, k_nope, topk_indices)
-        q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
-        return MlaQLatent(
-            q,
-            latent_cache,
-            k_nope,
-            topk_indices,
-            q_nope=q_nope,
-            q_pe=q_pe,
-            k_pe=k_pe,
-            fusion_plan=self._make_mla_bmm_fusion_plan(q, q_nope),
-        )
+        # Only subclasses that set fuse_bmm_without_q_lora fuse here, in their override.
+        return MlaQLatent(q, latent_cache, k_nope, topk_indices)
 
     def run_mla_indexer(
         self: DeepseekV2AttentionMLA,
