@@ -777,7 +777,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self,
         weights_raw: torch.Tensor,
         positions: torch.Tensor,
-        forward_batch: Optional[ForwardBatch] = None,
+        forward_batch: ForwardBatch,
         *,
         inplace: bool = False,
     ) -> torch.Tensor:
@@ -785,11 +785,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # positive (checked at load): relu(c * q.k) = c * relu(q.k) moves it onto the gate.
         if self.ssmax_scaling_s is None:
             return weights_raw
-        log1p_pos = (
-            forward_batch.get_ssmax_log1p_positions(positions)
-            if forward_batch is not None
-            else torch.log1p(positions.to(torch.float32))
-        )
+        log1p_pos = forward_batch.get_ssmax_log1p_positions(positions)
         if (
             weights_raw.is_cuda
             and weights_raw.stride(-1) == 1
@@ -1426,16 +1422,14 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         q: torch.Tensor,
         weights_raw: torch.Tensor,
         positions: torch.Tensor,
-        forward_batch: Optional[ForwardBatch] = None,
+        forward_batch: ForwardBatch,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.skip_rope:
-            ssmax_log1p_pos = None
-            if self.ssmax_scaling_s is not None:
-                ssmax_log1p_pos = (
-                    forward_batch.get_ssmax_log1p_positions(positions)
-                    if forward_batch is not None
-                    else torch.log1p(positions.to(torch.float32))
-                )
+            ssmax_log1p_pos = (
+                None
+                if self.ssmax_scaling_s is None
+                else forward_batch.get_ssmax_log1p_positions(positions)
+            )
             return indexer_q_quant_head_gate(
                 q.contiguous(),
                 weights_raw,
