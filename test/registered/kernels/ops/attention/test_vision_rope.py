@@ -66,8 +66,9 @@ class TestVisionRoPE(CustomTestCase):
 
         side, head_dim = 110, 128
         cos_2d, sin_2d = precompute_cos_sin_2d(
-            dim=head_dim, height=side, width=side, theta=10000.0, device="cuda"
+            dim=head_dim, height=side, width=side, theta=10000.0
         )
+        cos_2d, sin_2d = cos_2d.cuda(), sin_2d.cuda()
         cache = torch.cat([cos_2d, sin_2d], dim=-1).view(side * side, -1)
         # Two images: 32x64 and a full 110x110 grid of patches.
         positions = torch.cat(

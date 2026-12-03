@@ -513,9 +513,10 @@ class VisionTransformer(nn.Module):
                 height=side,
                 width=side,
                 theta=self.args.rope_theta,
-                device=device,
             )
-            self._rope_cache = torch.cat([cos_2d, sin_2d], dim=-1).view(side * side, -1)
+            self._rope_cache = (
+                torch.cat([cos_2d, sin_2d], dim=-1).view(side * side, -1).to(device)
+            )
         return self._rope_cache
 
     def forward(
@@ -812,11 +813,10 @@ def precompute_cos_sin_2d(
     height: int,
     width: int,
     theta: float,
-    device: Optional[torch.device] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2, device=device).float() / dim))
-    h = torch.arange(height, device=device)
-    w = torch.arange(width, device=device)
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2).float() / dim))
+    h = torch.arange(height)
+    w = torch.arange(width)
     freqs_h = torch.outer(h, freqs[::2]).float()
     freqs_w = torch.outer(w, freqs[1::2]).float()
     freqs_2d = torch.cat(
