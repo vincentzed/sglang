@@ -55,10 +55,6 @@ def try_pack_dcp_src(
     if n == 0:
         empty = np.empty((0,), dtype=np.int64)
         return [], empty
-    if any(int(item_len) < 0 for item_len in token_item_lens):
-        raise ValueError(
-            f"PD DCP pack requires non-negative token_item_lens, got {list(token_item_lens)}"
-        )
     active = [i for i, item_len in enumerate(token_item_lens) if int(item_len) > 0]
     if not active:
         base = pack_buffer.get_ptr() + pack_offset_bytes
