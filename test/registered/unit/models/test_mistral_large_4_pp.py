@@ -1,13 +1,11 @@
 """Unit tests for KV-sharing-aware pipeline parallelism on Mistral Large 4."""
 
 import unittest
-from types import SimpleNamespace
 
 from sglang.srt.distributed.utils import (
     _validate_pp_kv_sharing_partition,
     get_pp_indices,
 )
-from sglang.srt.models.mistral_large_4 import MistralLarge4Model
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -90,29 +88,6 @@ class TestMistralLarge4PipelineParallel(CustomTestCase):
             ValueError, r"at most 36 stages.*provider layer 35"
         ):
             get_pp_indices(_ML4_NUM_LAYERS, 0, 37, kv_source_layers=_ML4_KV_SOURCES)
-
-    def test_share_provider_attention_reports_split_stage_clearly(self):
-        # Stage [36, 72) misses provider layer 35 for consumers 39..71.
-        layers = [SimpleNamespace() for _ in range(_ML4_NUM_LAYERS)]
-        for i in range(36, _ML4_NUM_LAYERS):
-            layers[i] = SimpleNamespace(
-                self_attn=SimpleNamespace(
-                    layer_id=i, kv_source_layer_id=_ML4_KV_SOURCES[i]
-                )
-            )
-        model = SimpleNamespace(
-            layers=layers,
-            start_layer=36,
-            end_layer=_ML4_NUM_LAYERS,
-        )
-        model.local_attention_layers = lambda: (
-            MistralLarge4Model.local_attention_layers(model)
-        )
-        with self.assertRaisesRegex(
-            ValueError,
-            r"Pipeline stage \[36, 72\).*39.*provider layer 35.*SGLANG_PP_LAYER_PARTITION",
-        ):
-            MistralLarge4Model._share_provider_attention(model)
 
 
 if __name__ == "__main__":

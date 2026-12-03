@@ -412,24 +412,6 @@ class MistralLarge4Model(DeepseekV2Model):
         ]
 
     def _share_provider_attention(self) -> None:
-        missing: dict[int, list[int]] = {}
-        for attn in self.local_attention_layers():
-            source = attn.kv_source_layer_id
-            if source == attn.layer_id:
-                continue
-            if not (self.start_layer <= source < self.end_layer):
-                missing.setdefault(source, []).append(attn.layer_id)
-        if missing:
-            details = "; ".join(
-                f"consumer layer(s) {consumers} read provider layer {source}"
-                for source, consumers in sorted(missing.items())
-            )
-            raise ValueError(
-                f"Pipeline stage [{self.start_layer}, {self.end_layer}) splits "
-                f"KV-sharing layers: {details} (outside this stage). Choose a "
-                "--pp-size or SGLANG_PP_LAYER_PARTITION that keeps every KV "
-                "provider on the same pipeline stage as its consumers."
-            )
         for attn in self.local_attention_layers():
             source = attn.kv_source_layer_id
             if source == attn.layer_id:
