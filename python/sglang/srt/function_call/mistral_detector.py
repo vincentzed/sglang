@@ -4,8 +4,6 @@ import logging
 import re
 from typing import Any, List, Optional, Tuple
 
-import orjson
-
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
@@ -142,7 +140,7 @@ class MistralDetector(BaseFormatDetector):
 
             calls: list = []
             try:
-                function_call_arr = orjson.loads(json_array_str)
+                function_call_arr = json.loads(json_array_str)
                 if not isinstance(function_call_arr, list):
                     function_call_arr = [function_call_arr]
                 calls = self.parse_base_json(function_call_arr, tools)
@@ -340,7 +338,7 @@ class MistralDetector(BaseFormatDetector):
 
         json_str = text[self._compact_json_start : end_idx]
         try:
-            args_obj = orjson.loads(json_str)
+            args_obj = json.loads(json_str)
         except json.JSONDecodeError:
             self._compact_failed = True
             return None
@@ -375,7 +373,7 @@ class MistralDetector(BaseFormatDetector):
             return None
 
         try:
-            args_obj = orjson.loads(json_str)
+            args_obj = json.loads(json_str)
         except json.JSONDecodeError:
             return None
 

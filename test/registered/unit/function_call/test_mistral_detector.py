@@ -233,6 +233,21 @@ class TestMistralDetector(CustomTestCase):
         params = json.loads("".join(c.parameters for c in all_calls))
         self.assertEqual(params, {"query": 'a "} {b} \\'})
 
+    def test_tool_call_integer_wider_than_64_bits_keeps_its_value(self):
+        """Tool-call arguments keep an integer wider than 64 bits exact in the
+        canonical, compact and streaming compact formats."""
+        big = 2**64 + 1
+        args = f'{{"city": "Paris", "id": {big}}}'
+        canonical = f'[TOOL_CALLS] [{{"name": "get_weather", "arguments": {args}}}]'
+        compact = f"[TOOL_CALLS]get_weather[ARGS]{args}"
+        for text in (canonical, compact):
+            with self.subTest(text=text):
+                calls = self.detector.detect_and_parse(text, self.tools).calls
+                self.assertEqual(json.loads(calls[0].parameters)["id"], big)
+        calls = MistralDetector().parse_streaming_increment(compact, self.tools).calls
+        params = "".join(c.parameters for c in calls if c.parameters)
+        self.assertEqual(json.loads(params)["id"], big)
+
     def test_streaming_normal_text_before_tool(self):
         detector = MistralDetector()
         result = detector.parse_streaming_increment("Let me check. ", self.tools)
