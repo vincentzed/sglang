@@ -556,6 +556,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
     decoder_layer_cls = _MistralLarge4DSparkMLADecoderLayer
     supports_vocab_parallel_draft_logits = True
     vocab_sharded_markov_heads = (VanillaMarkov, GatedMarkovHead, RNNHead)
+    quantize_markov_bias = True
     supports_pre_gather_target_hidden_projection = False
     owns_block_embedding = True
 

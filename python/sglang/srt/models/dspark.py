@@ -661,6 +661,8 @@ class DSparkDraftMixin:
     supports_vocab_parallel_draft_logits = False
     # Markov heads whose markov_w2 is TP-sharded with the lm_head vocab.
     vocab_sharded_markov_heads: Tuple[type, ...] = (VanillaMarkov,)
+    # --speculative-dspark-lm-head-dtype also quantizes the markov_w2 bias projection.
+    quantize_markov_bias = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
@@ -738,7 +740,7 @@ class DSparkDraftMixin:
         if not self.is_nemotron_35_draft:
             self.embed_tokens = embed_tokens
         self.lm_head = lm_head
-        if isinstance(self.markov_head, VanillaMarkov):
+        if self.quantize_markov_bias:
             self.markov_head.set_bias_quant_dtype(
                 get_spec().speculative_dspark_lm_head_dtype
             )
