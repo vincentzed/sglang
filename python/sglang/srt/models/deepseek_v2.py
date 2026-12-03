@@ -208,7 +208,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_block_scale_fp8,
     _is_cpu,
     _is_cpu_amx_available,
-    _is_cublas_ge_129,
     _is_cuda,
     _is_gfx95_supported,
     _is_hip,
@@ -3528,16 +3527,10 @@ class DeepseekV2Model(nn.Module):
                 "topk_indices from the previous stage."
             )
         device = positions.device
-        zero_allocator = (
-            None
-            if (_is_cuda and _is_cublas_ge_129)
-            else BumpAllocator(
-                buffer_size=total_num_layers
-                * 2
-                * (2 if forward_batch.can_run_tbo else 1),
-                dtype=torch.float32,
-                device=device,
-            )
+        zero_allocator = BumpAllocator(
+            buffer_size=total_num_layers * 2 * (2 if forward_batch.can_run_tbo else 1),
+            dtype=torch.float32,
+            device=device,
         )
 
         has_gemm_output_zero_allocator = hasattr(
