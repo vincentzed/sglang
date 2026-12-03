@@ -5850,11 +5850,11 @@ class DSATokenToKVPool(MLATokenToKVPool):
         data_ptrs = (
             None
             if info.data_ptrs is None
-            else info.data_ptrs[
+            else info.data_ptrs.view(torch.int64)[
                 torch.tensor(
                     active_positions, dtype=torch.long, device=info.data_ptrs.device
                 )
-            ]
+            ].view(info.data_ptrs.dtype)
         )
         return msgspec.structs.replace(
             info,
