@@ -403,15 +403,18 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
                 device=device, dtype=torch.float32
             )
             num_pos, cache_dim = self.cos_sin_cache.shape
-            half = self.rotary_dim // 2
             assert cache_dim == self.rotary_dim, (cache_dim, self.rotary_dim)
+            # Picked, not measured: 64K-row chunks keep the fp32 temporaries to a few MB.
             chunk_size = 65536
             for start in range(0, num_pos, chunk_size):
-                end = min(start + chunk_size, num_pos)
-                t = torch.arange(start, end, device=device, dtype=torch.float32)
-                freqs = torch.outer(t, inv_freq)
-                self.cos_sin_cache[start:end, :half].copy_(freqs.cos() * self.mscale)
-                self.cos_sin_cache[start:end, half:].copy_(freqs.sin() * self.mscale)
+                t = torch.arange(
+                    start,
+                    min(start + chunk_size, num_pos),
+                    device=device,
+                    dtype=torch.float32,
+                )
+                _, rows = self._cos_sin_rows(t, inv_freq)
+                self.cos_sin_cache[start : start + t.numel()].copy_(rows)
         self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
@@ -491,6 +494,15 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         )
         return inv_freq
 
+    def _cos_sin_rows(
+        self, t: torch.Tensor, inv_freq: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """(freqs, [cos | sin] * mscale) for positions t."""
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        cos = freqs.cos() * self.mscale
+        sin = freqs.sin() * self.mscale
+        return freqs, torch.cat((cos, sin), dim=-1)
+
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         t = torch.arange(
@@ -498,10 +510,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             device=self.device,
             dtype=torch.float32,
         )
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos() * self.mscale
-        sin = freqs.sin() * self.mscale
-        cache = torch.cat((cos, sin), dim=-1)
+        freqs, cache = self._cos_sin_rows(t, inv_freq)
         if _is_npu:
             emb = torch.cat((freqs, freqs), dim=-1)
             self.cos_cached_total = torch.cos(emb) * self.mscale
