@@ -60,5 +60,151 @@ def test_head_gate_matches_bf16_reference(tokens):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("n_heads", [32, 8])
+@pytest.mark.parametrize("tokens", [0, 1, 7, 1024])
+@pytest.mark.parametrize("scale_fmt", [None, "ue8m0"])
+def test_quant_head_gate_ml4_nope_ssmax(n_heads, tokens, scale_fmt):
+    from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+
+    torch.manual_seed(42)
+    width = 128
+    query = torch.randn(tokens, n_heads, width, device="cuda", dtype=torch.bfloat16)
+    kw = torch.randn(tokens, width + n_heads, device="cuda", dtype=torch.bfloat16)
+    gate = kw[:, width:]
+    positions = torch.randint(0, 262144, (tokens,), device="cuda", dtype=torch.int64)
+    if tokens:
+        positions[0] = 0
+        query[0, 0] = 0
+        query[0, 1] *= 1e-6
+    log1p_pos = torch.log1p(positions.to(torch.float32))
+    ssmax_s = torch.empty(n_heads, device="cuda", dtype=torch.float32).uniform_(
+        0.02, 0.12
+    )
+    ssmax_b = torch.empty(n_heads, device="cuda", dtype=torch.float32).uniform_(
+        0.6, 1.0
+    )
+
+    actual_q, actual_w = indexer_q_quant_head_gate(
+        query,
+        gate,
+        width**-0.5,
+        scale_fmt,
+        bf16_head_gate=False,
+        ssmax_log1p_pos=log1p_pos,
+        ssmax_s=ssmax_s,
+        ssmax_b=ssmax_b,
+    )
+    if not tokens:
+        assert actual_q.shape == query.shape
+        assert actual_w.shape == (0, n_heads, 1)
+        return
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual_q, actual_w = indexer_q_quant_head_gate(
+            query,
+            gate,
+            width**-0.5,
+            scale_fmt,
+            bf16_head_gate=False,
+            ssmax_log1p_pos=log1p_pos,
+            ssmax_s=ssmax_s,
+            ssmax_b=ssmax_b,
+        )
+
+    for mult in [1.0, -0.25]:
+        query.mul_(mult)
+        gate.mul_(mult)
+        expected_q, scale = act_quant(query, 128, scale_fmt)
+        ssmax_factor = log1p_pos.unsqueeze(-1) * ssmax_s + ssmax_b
+        gate_ssmax = (gate.float() * ssmax_factor).to(torch.bfloat16).float()
+        expected_w = (gate_ssmax * n_heads**-0.5).unsqueeze(-1) * scale * width**-0.5
+        graph.replay()
+        torch.testing.assert_close(
+            actual_q.view(torch.uint8), expected_q.view(torch.uint8), rtol=0, atol=0
+        )
+        # FMA on lp * s + b can flip at most 1 bf16 ULP of gate_ssmax on rare ties
+        # (2**-7 relative plus fp32 multiply rounding).
+        torch.testing.assert_close(actual_w, expected_w, rtol=1e-2, atol=0.0)
+        rel_diff = (actual_w - expected_w).abs()
+        beyond = float((rel_diff > 2e-6 * expected_w.abs()).float().mean())
+        assert beyond <= 0.01, f"too many elements shifted by FMA rounding: {beyond:.4%}"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Requires CUDA for fused_q_indexer_rope_first_quant reference",
+)
+@pytest.mark.parametrize("n_heads", [32, 8])
+@pytest.mark.parametrize("tokens", [1, 7, 3001])
+def test_quant_head_gate_ml4_nope_ssmax_matches_identity_rope_indexer(n_heads, tokens):
+    from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+    from sglang.kernels.ops.attention.dsa.indexer_q import (
+        fused_q_indexer_rope_first_quant,
+    )
+
+    torch.manual_seed(42)
+    width, rope_dim, max_pos = 128, 64, 8192
+    softmax_scale = width**-0.5
+    identity = torch.cat(
+        [
+            torch.ones(max_pos, rope_dim // 2, device="cuda", dtype=torch.float32),
+            torch.zeros(max_pos, rope_dim // 2, device="cuda", dtype=torch.float32),
+        ],
+        dim=-1,
+    )
+    q = torch.randn(tokens, n_heads, width, device="cuda", dtype=torch.bfloat16) * 1.5
+    kw = torch.randn(tokens, width + n_heads, device="cuda", dtype=torch.bfloat16)
+    gate = kw[:, width:]
+    positions = torch.randint(0, max_pos, (tokens,), device="cuda", dtype=torch.int64)
+    positions[0] = 0
+    log1p_pos = torch.log1p(positions.to(torch.float32))
+    ssmax_s = torch.empty(n_heads, device="cuda", dtype=torch.float32).uniform_(
+        0.02, 0.12
+    )
+    ssmax_b = torch.empty(n_heads, device="cuda", dtype=torch.float32).uniform_(
+        0.6, 1.0
+    )
+
+    q8, w = indexer_q_quant_head_gate(
+        q,
+        gate,
+        softmax_scale,
+        None,
+        bf16_head_gate=False,
+        ssmax_log1p_pos=log1p_pos,
+        ssmax_s=ssmax_s,
+        ssmax_b=ssmax_b,
+    )
+
+    # Exact e0e103bf6a reference: SSMax on gates + fused_q_indexer_rope_first_quant
+    # with the identity RoPE table.
+    ssmax_factor = log1p_pos.unsqueeze(-1) * ssmax_s + ssmax_b
+    gate_ref = (gate.float() * ssmax_factor).to(gate.dtype)
+    q8_ref, w_ref = fused_q_indexer_rope_first_quant(
+        q,
+        gate_ref,
+        softmax_scale * n_heads**-0.5,
+        identity,
+        positions,
+        hadamard=False,
+        neox_style=False,
+    )
+
+    # Check FP8 codes are within 1 step on <= 0.1% of elements.
+    b_out = q8.view(torch.uint8).to(torch.int32)
+    b_ref = q8_ref.view(torch.uint8).to(torch.int32)
+    ord_out = torch.where(b_out >= 0x80, -(b_out & 0x7F), b_out & 0x7F)
+    ord_ref = torch.where(b_ref >= 0x80, -(b_ref & 0x7F), b_ref & 0x7F)
+    code_diff = (ord_out - ord_ref).abs()
+    assert int(code_diff.max()) <= 1
+    assert float((code_diff > 0).float().mean()) <= 1e-3
+
+    torch.testing.assert_close(w, w_ref, rtol=1e-2, atol=0.0)
+    beyond = float(((w - w_ref).abs() > 2e-6 * w_ref.abs()).float().mean())
+    assert beyond <= 0.01, f"too many weights differed beyond 2e-6: {beyond:.4%}"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

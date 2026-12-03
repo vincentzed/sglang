@@ -85,6 +85,25 @@ class TestAdler32(unittest.TestCase):
             [first, second], [idx, idx], [first.numel(), second.numel()]
         )
 
+    def test_strided_skips_zero_stride_entries(self):
+        t1 = torch.randn(50, 32, dtype=torch.float16, device="cuda")
+        t2 = torch.randn(80, 64, dtype=torch.float16, device="cuda")
+        idx1 = torch.tensor([0, 10, 49], dtype=torch.int64, device="cuda")
+        idx_zero = torch.tensor([0, 1, 2], dtype=torch.int64, device="cuda")
+        idx2 = torch.tensor([30, 79], dtype=torch.int64, device="cuda")
+
+        # Elided shared-KV consumer layers report stride == 0 (and may carry data_ptr == 0).
+        actual = adler32_strided_checksum(
+            [t1.data_ptr(), 0, t2.data_ptr()],
+            [32 * 2, 0, 64 * 2],
+            [idx1, idx_zero, idx2],
+        )
+        expected = _ref_strided_adler32([t1, t2], [idx1, idx2], [32 * 2, 64 * 2])
+        self.assertEqual(actual, expected)
+
+        # All-zero-stride input returns the empty Adler-32 checksum (1).
+        self.assertEqual(adler32_strided_checksum([0], [0], [idx_zero]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
