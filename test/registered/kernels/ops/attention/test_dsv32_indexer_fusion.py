@@ -433,7 +433,7 @@ def test_k_nope_store_matches_identity_rope(hadamard, neox, tokens):
     fused_k_indexer_norm_store(
         key, out_cache, loc, weight, bias, EPS, PAGE_SIZE, hadamard=hadamard
     )
-    # Exact e0e103bf6a reference: RoPE store kernel fed the identity cos/sin table.
+    # Reference: the RoPE store kernel with an identity cos/sin table (no rotation).
     fused_k_indexer_norm_rope_store(
         key,
         ref_cache,

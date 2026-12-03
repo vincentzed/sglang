@@ -180,7 +180,7 @@ def test_quant_head_gate_ml4_nope_ssmax_matches_identity_rope_indexer(n_heads, t
         ssmax_b=ssmax_b,
     )
 
-    # Exact e0e103bf6a reference: SSMax on gates + fused_q_indexer_rope_first_quant
+    # Reference: gates scaled by SSMax in torch, then fused_q_indexer_rope_first_quant
     # with the identity RoPE table.
     ssmax_factor = log1p_pos.unsqueeze(-1) * ssmax_s + ssmax_b
     gate_ref = (gate.float() * ssmax_factor).to(gate.dtype)

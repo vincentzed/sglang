@@ -44,7 +44,7 @@ class TestSoftcapRowArgmax(CustomTestCase):
                 gathered = torch.stack([vals, idx], dim=-1).contiguous()
                 out = merge_row_argmax_shards(gathered)
 
-                # Exact e0e103bf6a reference (logits_processor.py deferred_argmax).
+                # Reference: torch argmax over ranks, which keeps the lowest rank on ties.
                 best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
                 ref = gathered[..., 1].gather(0, best_rank).squeeze(0).long()
                 self.assertTrue(torch.equal(out, ref))
