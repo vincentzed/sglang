@@ -192,13 +192,12 @@ def concat_and_cast_q_fp8_heads(out, q_nope, q_rope=None):
     """Fused bf16->fp8 concat-cast of q_nope [T, H, NOPE] / q_rope [T, H, ROPE] into
     ``out[:, :H, :]``; heads past H (padding) are left untouched. Same values as
     ``torch.cat([q_nope, q_rope], -1).to(fp8)`` in one pass; NOPE / ROPE must be powers
-    of two (ROPE may be 0). Pass ``q_rope=None`` on NoPE layers to write zero tail
-    directly without loading from memory."""
+    of two (ROPE may be 0; ``q_rope=None`` writes a zero tail)."""
     num_tokens, num_heads, nope_dim = q_nope.shape
     zero_rope = q_rope is None
-    rope_dim = out.shape[2] - nope_dim if zero_rope else q_rope.shape[-1]
+    rope_dim = out.shape[2] - nope_dim
     assert out.dtype == torch.float8_e4m3fn and out.shape[1] >= num_heads
-    assert out.shape[2] == nope_dim + rope_dim
+    assert zero_rope or q_rope.shape[-1] == rope_dim
     if num_tokens == 0:
         return out
     block_h = 8
