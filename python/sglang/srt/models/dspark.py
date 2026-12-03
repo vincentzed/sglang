@@ -27,7 +27,7 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
-from sglang.srt.runtime_context import get_context, get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import can_dflash_slice_qkv_weight
 from sglang.srt.speculative.dspark_components.dspark_config import (
     builds_confidence_head,
@@ -239,6 +239,7 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
 class VanillaMarkov(BaseDSparkMarkovHead):
     # This rank's lm_head vocab rows of markov_w2; None biases the whole vocab.
     _w2_rows: Optional[slice] = None
+    _bias_quant_dtype: Optional[str] = None
 
     def __init__(self, *, vocab_size: int, markov_rank: int) -> None:
         super().__init__()
@@ -297,23 +298,22 @@ class VanillaMarkov(BaseDSparkMarkovHead):
             if self._w2_rows is None
             else self.markov_w2.weight[self._w2_rows]
         )
+        dtype = self._bias_quant_dtype
         if (
-            get_context().is_config_namespace_published("spec")
+            dtype is not None
+            and latent_states.is_cuda
             and weight.is_floating_point()
             and latent_states.ndim == 2
             and latent_states.shape[0] > 0
         ):
-            dtype = get_spec().speculative_dspark_lm_head_dtype
             if (
                 dtype == "fp8"
-                and latent_states.is_cuda
                 and weight.shape[-1] % 16 == 0
                 and weight.shape[0] % 16 == 0
             ):
                 return _fp8_weight_matmul(latent_states, weight, self.markov_w2)
             if (
                 dtype == "mxfp8"
-                and latent_states.is_cuda
                 and weight.shape[-1] % 32 == 0
                 and weight.shape[0] % 128 == 0
             ):
@@ -441,20 +441,6 @@ class RNNHead(VanillaMarkov):
         if not (w.is_cuda and torch.cuda.is_current_stream_capturing()):
             self._split_joint_weights = (key, w_sp, w_prev, w_hidden)
         return w_sp, w_prev, w_hidden
-
-    def _rnn_step(
-        self,
-        state: torch.Tensor,
-        prev_embeddings: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        z = torch.cat([state, prev_embeddings, hidden_states], dim=-1)
-        gate_raw, candidate_raw, output_raw = self.joint_proj(z).chunk(3, dim=-1)
-        gate = torch.sigmoid(gate_raw)
-        candidate = torch.tanh(candidate_raw)
-        new_state = gate * state + (1.0 - gate) * candidate
-        bias = self.project_bias(torch.tanh(output_raw))
-        return new_state, bias
 
     def init_state(
         self, hidden_states: Optional[torch.Tensor]
@@ -735,6 +721,10 @@ class DSparkDraftMixin:
         if not self.is_nemotron_35_draft:
             self.embed_tokens = embed_tokens
         self.lm_head = lm_head
+        if isinstance(self.markov_head, VanillaMarkov):
+            self.markov_head._bias_quant_dtype = (
+                get_spec().speculative_dspark_lm_head_dtype
+            )
         if (
             not self.supports_vocab_parallel_draft_logits
             or int(getattr(lm_head, "tp_size", 1)) <= 1

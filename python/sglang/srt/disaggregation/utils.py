@@ -1483,6 +1483,19 @@ def compute_mamba_state_slice_byte_blocks(
     return blocks
 
 
+def allows_dst_elision(
+    state_type: Optional["StateType"],
+    *,
+    is_mla_backend: bool,
+    is_hybrid_mla_backend: bool,
+) -> bool:
+    if state_type is None:
+        return is_mla_backend or is_hybrid_mla_backend
+    from sglang.srt.disaggregation.base.conn import StateType
+
+    return state_type == StateType.DSA
+
+
 def is_elided_entry(
     src_len: int,
     dst_lens: Optional[Sequence[int]],

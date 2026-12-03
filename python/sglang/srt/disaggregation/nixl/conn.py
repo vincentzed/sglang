@@ -70,6 +70,7 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
+    allows_dst_elision,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     slice_dsa_tail_dst_ptrs_for_pp,
@@ -2411,8 +2412,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     _, mapped_dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
                         item_lens, dst_item_lens, state_type
                     )
-                    if state_type == StateType.DSA or (
-                        state_type is None and self.is_mla_backend
+                    if allows_dst_elision(
+                        state_type,
+                        is_mla_backend=self.is_mla_backend,
+                        is_hybrid_mla_backend=self.is_hybrid_mla_backend,
                     ):
                         for i in range(layers_current_pp_stage):
                             if is_elided_entry(item_lens[i], mapped_dst_lens, i):

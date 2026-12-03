@@ -590,26 +590,9 @@ class VisionTransformer(nn.Module):
             sin_2d[positions[:, 0], positions[:, 1]],
         )
 
-        cu = [0]
-        for sl in seqlens:
-            cu.append(cu[-1] + sl)
-        cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=patch_embeds.device)
-        max_seqlen = max(seqlens) if seqlens else 0
-        first_attn = (
-            self.transformer.layers[0].attention if self.transformer.layers else None
+        cu_seqlens, forward_metadata = _prepare_pixtral_vision_attention_metadata(
+            seqlens, self.transformer.layers, patch_embeds.device
         )
-        if first_attn is not None and first_attn.qkv_backend_name == "flashinfer_cudnn":
-            forward_metadata = prepare_flashinfer_cudnn_vision_attention_metadata(
-                cu_seqlens,
-                device=patch_embeds.device,
-                elem_per_token=first_attn.q_size,
-            )
-        else:
-            forward_metadata = prepare_vision_attention_metadata(
-                cu_seqlens,
-                device=patch_embeds.device,
-                max_seqlen=max_seqlen,
-            )
         out = self.transformer(
             patch_embeds,
             cu_seqlens=cu_seqlens,
@@ -621,6 +604,30 @@ class VisionTransformer(nn.Module):
             bsz = images[0].shape[0]
             return out.view(bsz, -1, out.shape[-1])
         return out.unsqueeze(0)
+
+
+def _prepare_pixtral_vision_attention_metadata(
+    seqlens: list[int], layers: nn.ModuleList, device: torch.device
+):
+    cu = [0]
+    for sl in seqlens:
+        cu.append(cu[-1] + sl)
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32, device=device)
+    max_seqlen = max(seqlens) if seqlens else 0
+    first_attn = layers[0].attention if layers else None
+    if first_attn is not None and first_attn.qkv_backend_name == "flashinfer_cudnn":
+        forward_metadata = prepare_flashinfer_cudnn_vision_attention_metadata(
+            cu_seqlens,
+            device=device,
+            elem_per_token=first_attn.q_size,
+        )
+    else:
+        forward_metadata = prepare_vision_attention_metadata(
+            cu_seqlens,
+            device=device,
+            max_seqlen=max_seqlen,
+        )
+    return cu_seqlens, forward_metadata
 
 
 def position_meshgrid(
@@ -1247,28 +1254,9 @@ class PixtralHFVisionModel(nn.Module):
             embeds_featurized, position_ids
         )
         seqlens = [p.shape[-2] * p.shape[-1] for p in embeds_2d]
-        cu = [0]
-        for sl in seqlens:
-            cu.append(cu[-1] + sl)
-        cu_seqlens = torch.tensor(
-            cu, dtype=torch.int32, device=embeds_featurized.device
+        cu_seqlens, forward_metadata = _prepare_pixtral_vision_attention_metadata(
+            seqlens, self.transformer.layers, embeds_featurized.device
         )
-        max_seqlen = max(seqlens) if seqlens else 0
-        first_attn = (
-            self.transformer.layers[0].attention if self.transformer.layers else None
-        )
-        if first_attn is not None and first_attn.qkv_backend_name == "flashinfer_cudnn":
-            forward_metadata = prepare_flashinfer_cudnn_vision_attention_metadata(
-                cu_seqlens,
-                device=embeds_featurized.device,
-                elem_per_token=first_attn.q_size,
-            )
-        else:
-            forward_metadata = prepare_vision_attention_metadata(
-                cu_seqlens,
-                device=embeds_featurized.device,
-                max_seqlen=max_seqlen,
-            )
 
         transformer_outputs = self.transformer(
             embeds_featurized,  # add batch dimension

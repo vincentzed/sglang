@@ -77,6 +77,7 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
+    allows_dst_elision,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
@@ -1010,10 +1011,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     item_lens[i],
                     dst_item_lens,
                     j,
-                    allow_dst_elision=state_type == StateType.DSA
-                    or (
-                        state_type is None
-                        and (self.is_mla_backend or self.is_hybrid_mla_backend)
+                    allow_dst_elision=allows_dst_elision(
+                        state_type,
+                        is_mla_backend=self.is_mla_backend,
+                        is_hybrid_mla_backend=self.is_hybrid_mla_backend,
                     ),
                 ):
                     # One peer elided this shared-topk layer's index-K (e.g. a
@@ -1045,10 +1046,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 item_lens[layer_id],
                 mapped_dst_lens,
                 layer_id,
-                allow_dst_elision=state_type == StateType.DSA
-                or (
-                    state_type is None
-                    and (self.is_mla_backend or self.is_hybrid_mla_backend)
+                allow_dst_elision=allows_dst_elision(
+                    state_type,
+                    is_mla_backend=self.is_mla_backend,
+                    is_hybrid_mla_backend=self.is_hybrid_mla_backend,
                 ),
             ):
                 continue  # Elided by one peer; see the paired loop above.
@@ -1569,10 +1570,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         item_lens[i],
                         dst_item_lens,
                         j,
-                        allow_dst_elision=state_type == StateType.DSA
-                        or (
-                            state_type is None
-                            and (self.is_mla_backend or self.is_hybrid_mla_backend)
+                        allow_dst_elision=allows_dst_elision(
+                            state_type,
+                            is_mla_backend=self.is_mla_backend,
+                            is_hybrid_mla_backend=self.is_hybrid_mla_backend,
                         ),
                     )
                 ]
@@ -1591,10 +1592,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     item_lens[layer_id],
                     mapped_dst_lens,
                     layer_id,
-                    allow_dst_elision=state_type == StateType.DSA
-                    or (
-                        state_type is None
-                        and (self.is_mla_backend or self.is_hybrid_mla_backend)
+                    allow_dst_elision=allows_dst_elision(
+                        state_type,
+                        is_mla_backend=self.is_mla_backend,
+                        is_hybrid_mla_backend=self.is_hybrid_mla_backend,
                     ),
                 )
             ]
