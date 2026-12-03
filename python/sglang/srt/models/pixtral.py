@@ -27,8 +27,9 @@ from transformers.models.pixtral.modeling_pixtral import (
     PixtralVisionRotaryEmbedding,
 )
 
-from sglang.kernels.ops.attention.vision_rope_interleaved import (
-    apply_interleaved_rope_qk_inplace,
+from sglang.kernels.ops.attention.vision_rope import (
+    PreparedInplaceComplexRoPE,
+    apply_fused_qk_complex_rope_inplace,
 )
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
@@ -61,6 +62,9 @@ from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.models.mistral_large_4 import MistralLarge4ForCausalLM
 from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils import is_cuda
+
+_is_cuda = is_cuda()
 
 PATCH_MERGE = "patch_merge"
 
@@ -489,54 +493,29 @@ class VisionTransformer(nn.Module):
 
         head_dim = self.args.hidden_size // self.args.num_attention_heads
         assert head_dim % 2 == 0, "ROPE requires even head_dim"
-        self._freqs_cis: torch.Tensor | None = None
-        self._cos_sin_2d: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        # fp32 [cos | sin] rows indexed by row * max_patches_per_side + col.
+        self._rope_cache: Optional[torch.Tensor] = None
 
     @property
     def max_patches_per_side(self) -> int:
         return self.args.image_size // self.args.patch_size
 
     @property
-    def device(self) -> torch.types.Device:
-        return next(self.parameters()).device
-
-    @property
     def dtype(self) -> torch.dtype:
         return next(self.parameters()).dtype
 
-    @property
-    def freqs_cis(self) -> torch.Tensor:
-        if self._freqs_cis is None:
-            self._freqs_cis = precompute_freqs_cis_2d(
-                dim=self.args.hidden_size // self.args.num_attention_heads,
-                height=self.max_patches_per_side,
-                width=self.max_patches_per_side,
-                theta=self.args.rope_theta,
-            )
-
-        if self._freqs_cis.device != self.device:
-            self._freqs_cis = self._freqs_cis.to(device=self.device)
-
-        return self._freqs_cis
-
-    def _get_cos_sin_2d(
-        self, device: torch.device
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        if self._cos_sin_2d is None:
+    def _get_rope_cache(self, device: torch.device) -> torch.Tensor:
+        if self._rope_cache is None or self._rope_cache.device != device:
+            side = self.max_patches_per_side
             cos_2d, sin_2d = precompute_cos_sin_2d(
                 dim=self.args.hidden_size // self.args.num_attention_heads,
-                height=self.max_patches_per_side,
-                width=self.max_patches_per_side,
+                height=side,
+                width=side,
                 theta=self.args.rope_theta,
                 device=device,
             )
-            self._cos_sin_2d = (cos_2d, sin_2d)
-        elif self._cos_sin_2d[0].device != device:
-            self._cos_sin_2d = (
-                self._cos_sin_2d[0].to(device=device),
-                self._cos_sin_2d[1].to(device=device),
-            )
-        return self._cos_sin_2d
+            self._rope_cache = torch.cat([cos_2d, sin_2d], dim=-1).view(side * side, -1)
+        return self._rope_cache
 
     def forward(
         self,
@@ -584,10 +563,9 @@ class VisionTransformer(nn.Module):
         positions = position_meshgrid(
             patch_embeds_list, expand_batch=True, device=patch_embeds.device
         )
-        cos_2d, sin_2d = self._get_cos_sin_2d(patch_embeds.device)
         position_embeddings = (
-            cos_2d[positions[:, 0], positions[:, 1]],
-            sin_2d[positions[:, 0], positions[:, 1]],
+            self._get_rope_cache(patch_embeds.device),
+            positions[:, 0] * self.max_patches_per_side + positions[:, 1],
         )
 
         cu_seqlens, forward_metadata = _prepare_pixtral_vision_attention_metadata(
@@ -850,17 +828,6 @@ def precompute_cos_sin_2d(
     return freqs_2d.cos(), freqs_2d.sin()
 
 
-def precompute_freqs_cis_2d(
-    dim: int,
-    height: int,
-    width: int,
-    theta: float,
-) -> torch.Tensor:
-    """Complex [height, width, dim // 2] table indexed by (row, col) patch position."""
-    cos_2d, sin_2d = precompute_cos_sin_2d(dim, height, width, theta)
-    return torch.complex(cos_2d, sin_2d)
-
-
 def apply_rotary_emb_vit(
     xq: torch.Tensor,
     xk: torch.Tensor,
@@ -909,19 +876,21 @@ class FeedForward(nn.Module):
 def _apply_pixtral_rotary_emb(
     q: torch.Tensor,
     k: torch.Tensor,
-    position_embeddings: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    position_embeddings: PreparedInplaceComplexRoPE,
     x_shape: Tuple[int, ...],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     del x_shape
-    if isinstance(position_embeddings, tuple):
-        cos, sin = position_embeddings
-        if q.is_cuda and not torch.compiler.is_compiling():
-            return apply_interleaved_rope_qk_inplace(q, k, cos, sin)
-        freqs_cis = torch.complex(cos.float(), sin.float())
-    else:
-        freqs_cis = position_embeddings
+    # The in-place kernel is tested for fp16/bf16 only (test_vision_rope_inplace).
+    if (
+        _is_cuda
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and not torch.compiler.is_compiling()
+    ):
+        return apply_fused_qk_complex_rope_inplace(q, k, position_embeddings)
+    cos_sin_cache, positions = position_embeddings
+    cos, sin = cos_sin_cache[positions].chunk(2, dim=-1)
     q_rot, k_rot = apply_rotary_emb_vit(
-        q.unsqueeze(0), k.unsqueeze(0), freqs_cis=freqs_cis
+        q.unsqueeze(0), k.unsqueeze(0), freqs_cis=torch.complex(cos, sin)
     )
     return q_rot.squeeze(0), k_rot.squeeze(0)
 
@@ -984,7 +953,7 @@ class TransformerBlock(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        freqs_cis: torch.Tensor,
+        freqs_cis: PreparedInplaceComplexRoPE,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         residual: Optional[torch.Tensor] = None,
         use_ar_fusion: Optional[bool] = None,
@@ -1044,7 +1013,7 @@ class Transformer(nn.Module):
         self,
         x: torch.Tensor,
         cu_seqlens: torch.Tensor,
-        freqs_cis: torch.Tensor | None,
+        freqs_cis: PreparedInplaceComplexRoPE,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         post_norm: Optional[RMSNorm] = None,
     ) -> torch.Tensor:

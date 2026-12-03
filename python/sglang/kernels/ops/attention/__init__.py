@@ -852,10 +852,3 @@ for _fn in ("ssmax_scale_q", "ssmax_scale_head_gates"):
         )
     )
 del _fn
-register_kernel(
-    KernelSpec(
-        op="attention.apply_interleaved_rope_qk_inplace",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.attention.vision_rope_interleaved:apply_interleaved_rope_qk_inplace",
-    )
-)
