@@ -2522,6 +2522,7 @@ class TestFlashinferA2ADispatchType(CustomTestCase):
         server_args._model_config = SimpleNamespace(
             nvfp4_moe_meta=None,
             hf_config=SimpleNamespace(architectures=["Qwen3MoeForCausalLM"]),
+            hf_quant_config={},
         )
         return server_args
 
@@ -2678,6 +2679,7 @@ class TestFlashinferMegaMoeConfig(CustomTestCase):
         )
         server_args._model_config = SimpleNamespace(
             hf_config=SimpleNamespace(architectures=[architecture]),
+            hf_quant_config={},
             is_fp4_experts=is_fp4_experts,
             nvfp4_moe_meta=nvfp4_moe_meta,
         )

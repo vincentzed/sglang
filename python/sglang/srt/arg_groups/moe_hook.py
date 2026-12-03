@@ -28,6 +28,7 @@ from sglang.srt.configs.moe_model_registry import (
     model_deepep_v2_prefill_dispatch_tokens,
     model_supports_deepep_v2,
 )
+from sglang.srt.configs.quant_utils import has_modelopt_mixed_nvfp4_experts
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import AscendOpsConfig
@@ -177,18 +178,6 @@ def handle_moe_kernel_config(server_args: Any):
         )
 
 
-def _has_modelopt_mixed_nvfp4_experts(model_config: Any, quantization: Any) -> bool:
-    if quantization != "modelopt_mixed":
-        return False
-    from sglang.srt.layers.quantization.modelopt_quant import (
-        ModelOptMixedPrecisionConfig,
-    )
-
-    return ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts(
-        model_config.hf_config, quantization
-    )
-
-
 def handle_flashinfer_a2a_dispatch_type(server_args: Any):
     cfg = resolving_view(server_args)
     cli_dispatch_type = cfg.flashinfer_a2a_dispatch_type
@@ -206,7 +195,9 @@ def handle_flashinfer_a2a_dispatch_type(server_args: Any):
     supports_nvfp4_dispatch = (
         cfg.quantization == "modelopt_fp4"
         or model_config.nvfp4_moe_meta is not None
-        or _has_modelopt_mixed_nvfp4_experts(model_config, cfg.quantization)
+        or has_modelopt_mixed_nvfp4_experts(
+            model_config.hf_quant_config, cfg.quantization
+        )
     )
     if dispatch_type == "auto":
         if cfg.quantization == "mxfp8":
@@ -307,7 +298,9 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
 
     quantization = resolved_view(server_args).quantization
-    mixed_nvfp4_experts = _has_modelopt_mixed_nvfp4_experts(model_config, quantization)
+    mixed_nvfp4_experts = has_modelopt_mixed_nvfp4_experts(
+        model_config.hf_quant_config, quantization
+    )
     supports_megamoe_quantization = (
         quantization in ("mxfp8", "modelopt_fp4")
         or (
@@ -612,8 +605,8 @@ def handle_a2a_moe(server_args: Any):
                 and (
                     resolved_view(server_args).quantization == "modelopt_fp4"
                     or model_config_of(server_args).nvfp4_moe_meta is not None
-                    or _has_modelopt_mixed_nvfp4_experts(
-                        model_config_of(server_args),
+                    or has_modelopt_mixed_nvfp4_experts(
+                        model_config_of(server_args).hf_quant_config,
                         resolved_view(server_args).quantization,
                     )
                 )
