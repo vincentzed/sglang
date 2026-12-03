@@ -62,6 +62,7 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_topk,
     is_deepseek_dsa,
     is_glm_moe_dsa,
+    is_mistral_large_4,
     mla_attention_dcp_size,
 )
 from sglang.srt.distributed import divide
@@ -822,7 +823,7 @@ class DeepseekV2MoE(nn.Module):
         self.routed_quant_stream = routed_quant_stream
         self.is_nextn = is_nextn
         self.is_deepseek_v4 = is_deepseek_v4
-        self._is_mistral_large_4 = config.model_type == "mistral_large_4"
+        self._is_mistral_large_4 = is_mistral_large_4(config)
         n_hash_layers = getattr(config, "num_hash_layers", 0)
         self.is_hash = layer_id < n_hash_layers and not (is_deepseek_v4 and is_nextn)
 
@@ -2921,6 +2922,7 @@ def _use_mnnvl_cutedsl_fusion() -> bool:
 
 class DeepseekV2DecoderLayer(nn.Module):
     attention_cls = DeepseekV2AttentionMLA
+    enable_silu_fp8_down_fusion = False
 
     def __init__(
         self,
@@ -3008,7 +3010,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 swiglu_limit=getattr(config, "swiglu_limit", None),
                 reduce_results=False,
                 allow_fused_down=False,
-                enable_silu_fp8_down_fusion=config.model_type == "mistral_large_4",
+                enable_silu_fp8_down_fusion=self.enable_silu_fp8_down_fusion,
             )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -3380,20 +3382,6 @@ class DeepseekV2Model(nn.Module):
             stage_facts=lambda idx: self.decoder_layer_cls.stage_facts(config, idx),
             kv_source_layers=dsa_kv_source_layers(config) if self.use_dsa else None,
         )
-
-        self.routed_quant_stream = (
-            torch.cuda.Stream()
-            if _is_cuda
-            and config.model_type == "mistral_large_4"
-            and get_platform().is_blackwell
-            and get_moe_runner_backend().is_flashinfer_trtllm()
-            else None
-        )
-        if self.routed_quant_stream is not None:
-            for layer in self.layers[self.start_layer : self.end_layer]:
-                mlp = layer.mlp
-                if isinstance(mlp, DeepseekV2MoE) and mlp.routed_quant_stream is None:
-                    mlp.routed_quant_stream = self.routed_quant_stream
 
         local_layer_ids = list(range(self.start_layer, self.end_layer))
         self.next_full_attention_layer_id = dict(

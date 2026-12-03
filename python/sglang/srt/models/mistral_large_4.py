@@ -12,6 +12,7 @@ from sglang.srt.configs.model_config import dsa_kv_source_layers
 from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
+from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.modelopt_quant import (
@@ -30,11 +31,13 @@ from sglang.srt.models.deepseek_v2 import (
     DeepseekV2AttentionMLA,
     DeepseekV2DecoderLayer,
     DeepseekV2Model,
+    DeepseekV2MoE,
     DeepseekV3ForCausalLM,
 )
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+from sglang.srt.utils import is_cuda
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
@@ -385,6 +388,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
 
 class MistralLarge4DecoderLayer(DeepseekV2DecoderLayer):
     attention_cls = MistralLarge4AttentionMLA
+    enable_silu_fp8_down_fusion = True
 
 
 class MistralLarge4Model(DeepseekV2Model):
@@ -404,6 +408,7 @@ class MistralLarge4Model(DeepseekV2Model):
                 requires_grad=False,
             )
         self._share_provider_attention()
+        self._attach_routed_quant_stream()
 
     def forward(
         self,
@@ -425,6 +430,18 @@ class MistralLarge4Model(DeepseekV2Model):
             )
         finally:
             forward_batch.ssmax_log1p_positions = prev_ssmax_cache
+
+    def _attach_routed_quant_stream(self) -> None:
+        if not (
+            is_cuda()
+            and get_platform().is_blackwell
+            and get_moe_runner_backend().is_flashinfer_trtllm()
+        ):
+            return
+        routed_quant_stream = torch.cuda.Stream()
+        for layer in self.layers[self.start_layer : self.end_layer]:
+            if isinstance(layer.mlp, DeepseekV2MoE):
+                layer.mlp.routed_quant_stream = routed_quant_stream
 
     def local_attention_layers(self) -> list[MistralLarge4AttentionMLA]:
         return [
