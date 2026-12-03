@@ -25,8 +25,7 @@ def softcap_inplace_logits_kernel(
     # Load values
     row_ptr = full_logits_ptr + row * row_stride
     x = tl.load(row_ptr + offsets, mask=mask)
-    orig_dtype = x.dtype
-    if CAST_TO_FP32 or APPLY_SOFTCAP:
+    if CAST_TO_FP32:
         x = x.to(tl.float32)
 
     if APPLY_SOFTCAP:
@@ -38,8 +37,6 @@ def softcap_inplace_logits_kernel(
     if CAST_TO_FP32:
         tl.store(output_ptr + row * output_row_stride + offsets, x, mask=mask)
     else:
-        if APPLY_SOFTCAP:
-            x = x.to(orig_dtype)
         tl.store(row_ptr + offsets, x, mask=mask)
 
 
