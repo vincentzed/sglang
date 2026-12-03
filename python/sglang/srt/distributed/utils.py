@@ -161,6 +161,7 @@ def _compute_kv_sharing_pp_partitions(
     for start, end in spans:
         assert start == pref[-1]
         pref.append(end)
+    # Cost is (largest stage, sum of squared stage sizes); inf is worse than any split.
     inf = (num_hidden_layers + 1, (num_hidden_layers + 1) ** 2)
     dp: list[list[Tuple[int, int]]] = [[inf] * (m + 1) for _ in range(pp_size + 1)]
     prev: list[list[int]] = [[-1] * (m + 1) for _ in range(pp_size + 1)]
@@ -196,59 +197,18 @@ def _validate_pp_kv_sharing_partition(
     kv_source_layers: Sequence[int],
     partition_list_str: str,
 ) -> None:
-    """Reject a pipeline partition that places any KV consumer on a different
-    stage than its KV provider, naming the offending layers and stages."""
-    num_hidden_layers = len(kv_source_layers)
-    stages: list[Tuple[int, int]] = []
-    layer_to_stage: list[int] = [-1] * num_hidden_layers
-    cursor = 0
-    for stage_idx, count in enumerate(partitions):
-        start, end = cursor, cursor + count
-        stages.append((start, end))
-        for layer_id in range(start, end):
-            layer_to_stage[layer_id] = stage_idx
-        cursor = end
-
-    violations: Dict[Tuple[int, int, int], list[int]] = {}
-    for layer_id, source in enumerate(kv_source_layers):
-        if source == layer_id:
-            continue
-        consumer_stage = layer_to_stage[layer_id]
-        provider_stage = layer_to_stage[source]
-        if consumer_stage != provider_stage:
-            violations.setdefault((source, provider_stage, consumer_stage), []).append(
-                layer_id
-            )
-    if not violations:
-        return
-
-    details = []
-    for (source, provider_stage, consumer_stage), consumers in sorted(
-        violations.items()
-    ):
-        p_start, p_end = stages[provider_stage]
-        c_start, c_end = stages[consumer_stage]
-        details.append(
-            f"stage {consumer_stage} (layers [{c_start}, {c_end})) contains "
-            f"KV-sharing consumer layer(s) {consumers} whose provider layer "
-            f"{source} is on stage {provider_stage} (layers [{p_start}, {p_end}))"
+    """Reject a partition that puts a KV consumer on another stage than its provider."""
+    stage_of = [stage for stage, count in enumerate(partitions) for _ in range(count)]
+    split = [
+        f"layer {layer} (provider layer {source})"
+        for layer, source in enumerate(kv_source_layers)
+        if stage_of[layer] != stage_of[source]
+    ]
+    if split:
+        raise ValueError(
+            f"Invalid SGLANG_PP_LAYER_PARTITION={partition_list_str!r}: KV-sharing "
+            f"consumers {', '.join(split)} must share their provider's pipeline stage."
         )
-    suggestion = ""
-    try:
-        suggested = _compute_kv_sharing_pp_partitions(
-            num_hidden_layers, len(partitions), kv_source_layers
-        )
-        suggestion = (
-            f" (valid default for pp_size={len(partitions)}: "
-            f"'{','.join(str(x) for x in suggested)}')"
-        )
-    except ValueError:
-        pass
-    raise ValueError(
-        f"Invalid SGLANG_PP_LAYER_PARTITION={partition_list_str!r} for "
-        f"KV-sharing model: {'; '.join(details)}. Keep each KV provider and "
-        f"all of its consumers on the same pipeline stage{suggestion}."
-    )
 
 
 def get_pp_indices(
