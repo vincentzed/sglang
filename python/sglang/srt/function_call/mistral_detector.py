@@ -146,7 +146,7 @@ class MistralDetector(BaseFormatDetector):
                 if not isinstance(function_call_arr, list):
                     function_call_arr = [function_call_arr]
                 calls = self.parse_base_json(function_call_arr, tools)
-            except (orjson.JSONDecodeError, json.JSONDecodeError) as e:
+            except json.JSONDecodeError as e:
                 logger.warning(
                     f"Failed to parse JSON part: {json_array_str}, JSON parse error: {str(e)}"
                 )
@@ -341,7 +341,7 @@ class MistralDetector(BaseFormatDetector):
         json_str = text[self._compact_json_start : end_idx]
         try:
             args_obj = orjson.loads(json_str)
-        except (orjson.JSONDecodeError, json.JSONDecodeError):
+        except json.JSONDecodeError:
             self._compact_failed = True
             return None
 
@@ -376,7 +376,7 @@ class MistralDetector(BaseFormatDetector):
 
         try:
             args_obj = orjson.loads(json_str)
-        except (orjson.JSONDecodeError, json.JSONDecodeError):
+        except json.JSONDecodeError:
             return None
 
         return func_name, args_obj, end_idx
