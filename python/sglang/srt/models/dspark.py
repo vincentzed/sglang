@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple, Optional, Tuple, Union
 
 import msgspec
 import torch
@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
-from sglang.kernels.ops.speculative.dspark.rnn_head import fused_rnn_head_gates
+from sglang.kernels.ops.speculative.inkling2_mtp import rnn_gates
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -59,11 +59,11 @@ def _fp8_weight_matmul(
 ) -> torch.Tensor:
     """logits = hidden @ weight.T computed in fp8 via torch._scaled_mm."""
     key = (weight.data_ptr(), weight.shape, weight._version)
-    cache = getattr(owner, "_fp8_weight_cache_v2", None)
+    cache = getattr(owner, "_fp8_weight_cache", None)
     if cache is None or cache[0] != key:
         w_fp8, w_scale = _fp8_quant_per_row(weight)  # [N,K], [N,1]
         if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
-            owner._fp8_weight_cache_v2 = (key, w_fp8, w_scale)
+            owner._fp8_weight_cache = (key, w_fp8, w_scale)
     else:
         _, w_fp8, w_scale = cache
     h_fp8, h_scale = _fp8_quant_per_row(hidden)  # [M,K], [M,1]
@@ -88,7 +88,7 @@ def _mxfp8_weight_matmul(
     from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
 
     key = (weight.data_ptr(), weight.shape, weight._version)
-    cache = getattr(owner, "_mxfp8_weight_cache_v2", None)
+    cache = getattr(owner, "_mxfp8_weight_cache", None)
     if cache is None or cache[0] != key:
         n, k = weight.shape
         w_q, w_sf = mxfp8_quantize(
@@ -98,7 +98,7 @@ def _mxfp8_weight_matmul(
             w_sf.view(torch.uint8).reshape(n, k // 32).contiguous()
         ).contiguous()
         if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
-            owner._mxfp8_weight_cache_v2 = (key, w_q, w_sf)
+            owner._mxfp8_weight_cache = (key, w_q, w_sf)
     else:
         _, w_q, w_sf = cache
     h_q, h_sf = mxfp8_quantize(hidden.to(torch.bfloat16), is_sf_swizzled_layout=True)
@@ -292,6 +292,9 @@ class VanillaMarkov(BaseDSparkMarkovHead):
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
 
+    def set_bias_quant_dtype(self, dtype: Optional[str]) -> None:
+        self._bias_quant_dtype = dtype
+
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
         weight = (
             self.markov_w2.weight
@@ -416,6 +419,14 @@ class GatedMarkovHead(VanillaMarkov):
         return self.project_bias(gate * prev_embeddings), state
 
 
+class RNNHeadState(NamedTuple):
+    # [bs, markov_rank]; None before the block's first step.
+    state: Optional[torch.Tensor]
+    # [bs, steps, 3 * markov_rank]: joint_proj of each step's hidden, bias included.
+    hidden_proj: torch.Tensor
+    step: int
+
+
 class RNNHead(VanillaMarkov):
     def __init__(self, *, vocab_size: int, markov_rank: int, hidden_size: int) -> None:
         super().__init__(vocab_size=vocab_size, markov_rank=markov_rank)
@@ -444,13 +455,14 @@ class RNNHead(VanillaMarkov):
 
     def init_state(
         self, hidden_states: Optional[torch.Tensor]
-    ) -> Optional[torch.Tensor]:
+    ) -> Union[torch.Tensor, RNNHeadState]:
         if hidden_states is None:
             raise ValueError("RNNHead requires hidden_states.")
         if hidden_states.ndim == 3:
+            # A whole block's hidden states: project them once for every step.
             _, _, w_hidden = self._get_split_joint_weights()
-            h_proj = F.linear(hidden_states, w_hidden, self.joint_proj.bias)
-            return None, h_proj, 0
+            hidden_proj = F.linear(hidden_states, w_hidden, self.joint_proj.bias)
+            return RNNHeadState(state=None, hidden_proj=hidden_proj, step=0)
         return torch.zeros(
             hidden_states.shape[0],
             self.markov_rank,
@@ -458,50 +470,53 @@ class RNNHead(VanillaMarkov):
             dtype=hidden_states.dtype,
         )
 
+    @staticmethod
+    def _gates(
+        proj: torch.Tensor, state: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # rnn_gates rounds each op to BF16 like the eager BF16 ops below.
+        if (
+            proj.is_cuda
+            and proj.dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+        ):
+            return rnn_gates(proj, state)
+        gate_raw, candidate_raw, output_raw = proj.chunk(3, dim=-1)
+        gate = torch.sigmoid(gate_raw)
+        candidate = torch.tanh(candidate_raw)
+        return gate * state + (1.0 - gate) * candidate, torch.tanh(output_raw)
+
     def _rnn_step_latent(
         self,
         prev_tokens: torch.Tensor,
         *,
         hidden_states: Optional[torch.Tensor],
-        state,
-    ) -> Tuple[torch.Tensor, object]:
+        state: Union[torch.Tensor, RNNHeadState],
+    ) -> Tuple[torch.Tensor, Union[torch.Tensor, RNNHeadState]]:
         prev_emb = self.get_prev_embeddings(prev_tokens)
-        if isinstance(state, tuple):
-            cur_state, h_proj_all, step = state
-            w_sp, w_prev, _ = self._get_split_joint_weights()
-            if cur_state is None:
-                sp_proj = F.linear(prev_emb, w_prev)
-            else:
-                sp_proj = F.linear(torch.cat([cur_state, prev_emb], dim=-1), w_sp)
-            h_proj = h_proj_all[:, step]
-            if sp_proj.is_cuda and not torch.compiler.is_compiling():
-                new_state, latent = fused_rnn_head_gates(sp_proj, h_proj, cur_state)
-            else:
-                gate_raw, candidate_raw, output_raw = (sp_proj + h_proj).chunk(
-                    3, dim=-1
-                )
-                gate = torch.sigmoid(gate_raw)
-                candidate = torch.tanh(candidate_raw)
-                if cur_state is None:
-                    new_state = (1.0 - gate) * candidate
-                else:
-                    new_state = gate * cur_state + (1.0 - gate) * candidate
-                latent = torch.tanh(output_raw)
-            return latent, (new_state, h_proj_all, step + 1)
-        z = torch.cat([state, prev_emb, hidden_states], dim=-1)
-        gate_raw, candidate_raw, output_raw = self.joint_proj(z).chunk(3, dim=-1)
-        gate = torch.sigmoid(gate_raw)
-        candidate = torch.tanh(candidate_raw)
-        new_state = gate * state + (1.0 - gate) * candidate
-        return torch.tanh(output_raw), new_state
+        if not isinstance(state, RNNHeadState):
+            z = torch.cat([state, prev_emb, hidden_states], dim=-1)
+            new_state, latent = self._gates(self.joint_proj(z), state)
+            return latent, new_state
+        w_sp, w_prev, _ = self._get_split_joint_weights()
+        hidden_proj = state.hidden_proj[:, state.step]
+        if state.state is None:
+            proj = torch.addmm(hidden_proj, prev_emb, w_prev.t())
+            rnn_state = proj.new_zeros(proj.shape[0], self.markov_rank)
+        else:
+            rnn_in = torch.cat([state.state, prev_emb], dim=-1)
+            proj = torch.addmm(hidden_proj, rnn_in, w_sp.t())
+            rnn_state = state.state
+        new_state, latent = self._gates(proj, rnn_state)
+        return latent, state._replace(state=new_state, step=state.step + 1)
 
     def step_bias(
         self,
         prev_tokens: torch.Tensor,
         *,
         hidden_states: Optional[torch.Tensor],
-        state: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        state: Union[torch.Tensor, RNNHeadState],
+    ) -> Tuple[torch.Tensor, Union[torch.Tensor, RNNHeadState]]:
         latent, next_state = self._rnn_step_latent(
             prev_tokens, hidden_states=hidden_states, state=state
         )
@@ -724,7 +739,7 @@ class DSparkDraftMixin:
             self.embed_tokens = embed_tokens
         self.lm_head = lm_head
         if isinstance(self.markov_head, VanillaMarkov):
-            self.markov_head._bias_quant_dtype = (
+            self.markov_head.set_bias_quant_dtype(
                 get_spec().speculative_dspark_lm_head_dtype
             )
         if (
