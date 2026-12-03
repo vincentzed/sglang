@@ -24,7 +24,7 @@ def _indexer_q_quant_head_gate_kernel(
     BF16_GATE_ROUND: tl.constexpr = True,
     USE_SSMAX: tl.constexpr = False,
 ):
-    # Keep act_quant's arithmetic and the BF16 gate rounding point unchanged.
+    # Keep act_quant's arithmetic and (BF16_GATE_ROUND) the BF16 gate rounding point.
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.arange(0, 128)
     q = tl.load(
@@ -66,6 +66,7 @@ def indexer_q_quant_head_gate(
 
     Equivalent to act_quant(query, 128, scale_fmt), followed by
     float(bf16(gate * heads**-0.5)) * q_scale * softmax_scale.
+    SSMax first rounds gate * (log1p_pos * s + b) to bf16; bf16_head_gate=False drops bf16().
     Query is contiguous [tokens, heads, 128]; gate may have a padded row stride.
     """
     assert query.is_cuda and query.dtype == torch.bfloat16
