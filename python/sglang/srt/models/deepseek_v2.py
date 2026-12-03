@@ -1365,19 +1365,7 @@ class DeepseekV2MoE(nn.Module):
                 ready = self.routed_quant_stream.record_event()
             routed_pre_quant_input = Mxfp8RoutedInputPreQuant(x_q, x_sf, ready)
         elif should_quant_routed_input_nvfp4:
-            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-                Nvfp4RoutedInputPreQuant,
-                quantize_hidden_states_fp4,
-            )
-
-            with torch.cuda.stream(self.routed_quant_stream):
-                x_q, x_sf = quantize_hidden_states_fp4(
-                    hidden_states,
-                    self.experts.w13_input_scale_quant,
-                    enable_pdl=False,
-                )
-                ready = self.routed_quant_stream.record_event()
-            routed_pre_quant_input = Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
+            routed_pre_quant_input = self._quant_routed_input_nvfp4(hidden_states)
         deferred_finalize = (
             has_shared_output
             and not self._shared_expert_tp1
@@ -1604,26 +1592,12 @@ class DeepseekV2MoE(nn.Module):
             )
 
         overlap_deferred_shared = (
-            self._is_mistral_large_4
-            and defer_shared
-            and self.alt_stream is not None
-            and self.num_fused_shared_experts == 0
-            and not self._fuse_shared_experts_inside_sbo
+            defer_shared
             and not skip_shared_experts
-            and 0 < hidden_states.shape[0] <= 512
-            and not is_in_breakable_cuda_graph()
-            and not is_in_tc_piecewise_cuda_graph()
-            and not torch.compiler.is_compiling()
+            and self._can_overlap_deferred_shared(hidden_states)
         )
         if overlap_deferred_shared:
-            current_stream = torch.cuda.current_stream()
-            capturing = torch.cuda.is_current_stream_capturing()
-            self.alt_stream.wait_stream(current_stream)
-            if not capturing:
-                hidden_states.record_stream(self.alt_stream)
-                if pre_quant_input is not None:
-                    for t in pre_quant_input:
-                        t.record_stream(self.alt_stream)
+            self._fork_alt_stream(hidden_states, pre_quant_input)
 
         if pre_quant_input is not None:
             final_hidden_states = self.experts(
@@ -1646,15 +1620,9 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states *= self.routed_scaling_factor
 
         if overlap_deferred_shared:
-            with torch.cuda.stream(self.alt_stream):
-                shared_output = self._forward_shared_experts(
-                    hidden_states,
-                    gemm_output_zero_allocator,
-                    pre_quant_input=pre_quant_input,
-                )
-            if shared_output is not None and not capturing:
-                shared_output.record_stream(current_stream)
-            current_stream.wait_stream(self.alt_stream)
+            shared_output = self._forward_shared_experts_on_alt_stream(
+                hidden_states, gemm_output_zero_allocator, pre_quant_input
+            )
         elif (
             defer_shared
             and hidden_states.shape[0] > 0
@@ -1683,6 +1651,49 @@ class DeepseekV2MoE(nn.Module):
             self.routed_scaling_factor,
         )
         return self._finalize_normal_output(final_hidden_states, shared_output)
+
+    def _can_overlap_deferred_shared(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            self._is_mistral_large_4
+            and self.alt_stream is not None
+            and self.num_fused_shared_experts == 0
+            and not self._fuse_shared_experts_inside_sbo
+            # Picked, not measured: larger batches keep the shared expert on the main stream.
+            and 0 < hidden_states.shape[0] <= 512
+            and not is_in_breakable_cuda_graph()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not torch.compiler.is_compiling()
+        )
+
+    def _fork_alt_stream(
+        self,
+        hidden_states: torch.Tensor,
+        pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]],
+    ) -> None:
+        self.alt_stream.wait_stream(torch.cuda.current_stream())
+        if not torch.cuda.is_current_stream_capturing():
+            hidden_states.record_stream(self.alt_stream)
+            if pre_quant_input is not None:
+                for t in pre_quant_input:
+                    t.record_stream(self.alt_stream)
+
+    def _forward_shared_experts_on_alt_stream(
+        self,
+        hidden_states: torch.Tensor,
+        gemm_output_zero_allocator: BumpAllocator,
+        pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]],
+    ) -> Optional[torch.Tensor]:
+        current_stream = torch.cuda.current_stream()
+        with torch.cuda.stream(self.alt_stream):
+            shared_output = self._forward_shared_experts(
+                hidden_states,
+                gemm_output_zero_allocator,
+                pre_quant_input=pre_quant_input,
+            )
+        if shared_output is not None and not torch.cuda.is_current_stream_capturing():
+            shared_output.record_stream(current_stream)
+        current_stream.wait_stream(self.alt_stream)
+        return shared_output
 
     def _adds_replicated_output(self) -> bool:
         """Whether this rank adds the replicated TP1 shared-expert output."""
@@ -2176,6 +2187,19 @@ class DeepseekV2MoE(nn.Module):
         if should_use_flashinfer_cutlass_moe_fp4_allgather():
             return False
         return True
+
+    def _quant_routed_input_nvfp4(self, hidden_states: torch.Tensor):
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            Nvfp4RoutedInputPreQuant,
+            quantize_hidden_states_fp4,
+        )
+
+        with torch.cuda.stream(self.routed_quant_stream):
+            x_q, x_sf = quantize_hidden_states_fp4(
+                hidden_states, self.experts.w13_input_scale_quant, enable_pdl=False
+            )
+            ready = self.routed_quant_stream.record_event()
+        return Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
 
     def _should_quant_routed_input_nvfp4(self, hidden_states: torch.Tensor) -> bool:
         return (
