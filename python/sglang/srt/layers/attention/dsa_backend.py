@@ -3025,25 +3025,21 @@ class DeepseekSparseAttnBackend(
         ):
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 # A shared-KV consumer's provider has already written the current rows.
-                _has_prefix = any(forward_batch.extend_prefix_lens_cpu) or (
-                    not save_kv_cache and self.has_shared_kv_consumers
+                reads_shared_kv = not save_kv_cache and self.has_shared_kv_consumers
+                _has_prefix = (
+                    any(forward_batch.extend_prefix_lens_cpu) or reads_shared_kv
                 )
                 page_table_1 = topk_indices
                 page_table_1_flattened = self.forward_metadata.page_table_1_flattened
                 can_cache_shared_kv = (
-                    not save_kv_cache
-                    and self.has_shared_kv_consumers
+                    reads_shared_kv
                     and forward_batch.forward_mode.is_extend_without_speculative()
                     and not torch.compiler.is_compiling()
                     and not (is_cuda() and torch.cuda.is_current_stream_capturing())
                     and not self._is_in_breakable_cuda_graph()
                     and not self._is_in_tc_piecewise_cuda_graph()
                 )
-                if (
-                    not save_kv_cache
-                    and self.has_shared_kv_consumers
-                    and page_table_1_flattened is None
-                ):
+                if reads_shared_kv and page_table_1_flattened is None:
                     metadata = self.forward_metadata
                     page_table_1_flattened = torch.cat(
                         [
