@@ -1135,7 +1135,8 @@ def _assistant_content_is_empty(content):
 
 
 def _prepare_messages_for_mistral_common(messages):
-    """Adapt multimodal placeholders and drop empty assistant turns in one pass."""
+    """Adapt multimodal placeholders and drop empty assistant turns in one pass.
+    mistral_common rejects empty assistant turns; a trailing one is the continue_final_message prefix."""
     if not isinstance(messages, (list, tuple)):
         return messages
 
