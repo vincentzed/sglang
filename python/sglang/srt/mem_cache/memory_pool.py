@@ -34,6 +34,7 @@ from dataclasses import KW_ONLY, dataclass, fields
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 import triton
@@ -5837,7 +5838,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
     def _mla_buffer_info(self):
         info = super()._mla_buffer_info()
         skip_kv_layers = self.skip_kv_layers
-        if not any(skip_kv_layers) or not isinstance(info.buffers, tuple):
+        if not any(skip_kv_layers):
             return info
         active_positions = [
             pos
@@ -5846,8 +5847,6 @@ class DSATokenToKVPool(MLATokenToKVPool):
         ]
         if len(active_positions) == len(info.layer_indices):
             return info
-        import msgspec
-
         data_ptrs = (
             None
             if info.data_ptrs is None
