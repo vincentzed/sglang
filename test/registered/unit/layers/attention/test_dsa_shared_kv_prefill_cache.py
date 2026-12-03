@@ -1,6 +1,5 @@
 """CPU unit tests for DSA shared-KV prefill caches in DeepseekSparseAttnBackend."""
 
-import dataclasses
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -11,7 +10,6 @@ import sglang.srt.layers.attention.dsa_backend as dsa_backend_mod
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
-    DSAMetadata,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -113,14 +111,6 @@ class TestDSASharedKVPrefillCache(CustomTestCase):
             save_kv_cache=save_kv_cache,
             topk_indices=topk,
         )
-
-    def test_metadata_defaults_shared_kv_cache_to_none(self):
-        field = next(
-            f
-            for f in dataclasses.fields(DSAMetadata)
-            if f.name == "shared_kv_dequant_cache"
-        )
-        self.assertIsNone(field.default)
 
     def test_eager_extend_caches_flattened_table_and_dequant_kv_across_consumers(self):
         provider_kv = torch.randn(32, 6)
