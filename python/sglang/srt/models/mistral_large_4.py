@@ -9,7 +9,6 @@ from transformers import PretrainedConfig
 
 from sglang.kernels.ops.attention.ssmax import ssmax_scale_q
 from sglang.srt.configs.model_config import dsa_kv_source_layers
-from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from sglang.srt.layers.moe import get_moe_runner_backend
@@ -23,10 +22,12 @@ from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
+from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+    MlaQLatent,
+)
 from sglang.srt.models.deepseek_v2 import (
     DeepseekV2AttentionMLA,
     DeepseekV2DecoderLayer,
@@ -35,7 +36,7 @@ from sglang.srt.models.deepseek_v2 import (
     DeepseekV3ForCausalLM,
 )
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
-from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import get_device_sm, is_cuda
 
@@ -52,7 +53,6 @@ def layer_flag(config: PretrainedConfig, name: str, layer_id: int) -> bool:
 
 
 class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
-    dsa_decode_absorb_under_indexer = True
     dcp_v_preproject = True
 
     def __init__(
@@ -142,28 +142,22 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         )
         return param
 
-    def _apply_ssmax(
+    def _project_q(
         self,
-        q: torch.Tensor,
         positions: torch.Tensor,
-        forward_batch: Optional[ForwardBatch] = None,
-        *,
-        inplace: bool = False,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        q = self.q_proj(hidden_states)[0].view(
+            -1, self.num_local_heads, self.qk_head_dim
+        )
         if self.ssmax_scaling_s is None:
             return q
-        log1p_pos = (
-            forward_batch.get_ssmax_log1p_positions(positions)
-            if forward_batch is not None
-            else torch.log1p(positions.to(torch.float32))
-        )
+        # SSMax is a per-token, per-head scalar, so it commutes with RoPE.
+        log1p_pos = forward_batch.get_ssmax_log1p_positions(positions)
         if q.is_cuda and q.stride(-1) == 1 and not torch.compiler.is_compiling():
             return ssmax_scale_q(
-                q,
-                log1p_pos,
-                self.ssmax_scaling_s,
-                self.ssmax_scaling_b,
-                inplace=inplace,
+                q, log1p_pos, self.ssmax_scaling_s, self.ssmax_scaling_b, inplace=True
             )
         factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return q * factor.unsqueeze(-1).to(q.dtype)
@@ -192,8 +186,6 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         q_replicate_active: bool,
         prev_topk_indices: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        from sglang.srt.model_executor.runner import get_is_capture_mode
-
         run_indexer = self.use_dsa and self.should_run_indexer(prev_topk_indices)
         if (
             not run_indexer
@@ -206,10 +198,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.alt_stream.wait_stream(current_stream)
             if not capturing:
                 hidden_states.record_stream(self.alt_stream)
-            q = self.q_proj(hidden_states)[0].view(
-                -1, self.num_local_heads, self.qk_head_dim
-            )
-            q = self._apply_ssmax(q, positions, forward_batch, inplace=True)
+            q = self._project_q(positions, hidden_states, forward_batch)
             with torch.cuda.stream(self.alt_stream):
                 latent_cache, k_nope = self._project_kv_latent(hidden_states)
             if not capturing:
@@ -217,11 +206,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
                 k_nope.record_stream(current_stream)
             current_stream.wait_stream(self.alt_stream)
         else:
-            q = self.q_proj(hidden_states)[0].view(
-                -1, self.num_local_heads, self.qk_head_dim
-            )
-            # SSMax is a per-token, per-head scalar, so it commutes with RoPE.
-            q = self._apply_ssmax(q, positions, forward_batch, inplace=True)
+            q = self._project_q(positions, hidden_states, forward_batch)
             latent_cache, k_nope = self._project_kv_latent(hidden_states)
         topk_indices = self._select_topk(
             positions, hidden_states, forward_batch, prev_topk_indices
@@ -237,33 +222,23 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         q_replicate_active: bool,
         prev_topk_indices: Optional[torch.Tensor],
         fuse_bmm_attention: bool = False,
-    ):
-        from sglang.srt.model_executor.runner import get_is_capture_mode
-
+    ) -> MlaQLatent:
         if fuse_bmm_attention:
-            q = self.q_proj(hidden_states)[0].view(
-                -1, self.num_local_heads, self.qk_head_dim
-            )
-            q = self._apply_ssmax(q, positions, forward_batch, inplace=True)
+            q = self._project_q(positions, hidden_states, forward_batch)
             latent_cache, k_nope = self._project_kv_latent(hidden_states)
-            k_nope = k_nope.unsqueeze(1)
             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
-            fusion_plan = self._make_mla_bmm_fusion_plan(q, q_nope)
-            topk_indices = self._select_topk(
-                positions, hidden_states, forward_batch, prev_topk_indices
-            )
-            return (
+            return MlaQLatent(
                 q,
                 latent_cache,
-                k_nope,
-                topk_indices,
-                q_nope,
-                q_pe,
-                k_pe,
-                None,
-                fusion_plan,
+                k_nope.unsqueeze(1),
+                self._select_topk(
+                    positions, hidden_states, forward_batch, prev_topk_indices
+                ),
+                q_nope=q_nope,
+                q_pe=q_pe,
+                k_pe=k_pe,
+                fusion_plan=self._make_mla_bmm_fusion_plan(q, q_nope),
             )
-
         if (
             self.alt_stream is not None
             and get_is_capture_mode()
@@ -271,84 +246,13 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             and self.should_run_indexer(prev_topk_indices)
             and (
                 forward_batch.forward_mode.is_decode_or_idle()
-                or (
-                    self.dsa_decode_absorb_under_indexer
-                    and forward_batch.forward_mode.is_target_verify()
-                )
+                or forward_batch.forward_mode.is_target_verify()
             )
             and not q_replicate_active
         ):
-            current_stream = torch.cuda.current_stream()
-            capturing = torch.cuda.is_current_stream_capturing()
-            self.alt_stream.wait_stream(current_stream)
-            if not capturing:
-                hidden_states.record_stream(self.alt_stream)
-                positions.record_stream(self.alt_stream)
-            topk_indices = self._select_topk(
+            return self._prepare_q_latent_under_indexer(
                 positions, hidden_states, forward_batch, prev_topk_indices
             )
-            q_nope = q_pe = k_pe = q_nope_out_alt = None
-            with torch.cuda.stream(self.alt_stream):
-                q = self.q_proj(hidden_states)[0].view(
-                    -1, self.num_local_heads, self.qk_head_dim
-                )
-                q = self._apply_ssmax(q, positions, forward_batch, inplace=True)
-                latent_cache, k_nope = self._project_kv_latent(hidden_states)
-                k_nope = k_nope.unsqueeze(1)
-                if (
-                    self.dsa_decode_absorb_under_indexer
-                    and self._decode_absorb_on_alt_stream()
-                ):
-                    q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
-                    if uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend):
-                        q_nope_out_alt = torch.bmm(
-                            q_nope.transpose(0, 1), self.w_kc
-                        ).transpose(0, 1)
-                    else:
-                        q_all = q_nope.new_empty(
-                            q_nope.shape[:2]
-                            + (self.kv_lora_rank + self.qk_rope_head_dim,)
-                        )
-                        torch.bmm(
-                            q_nope.transpose(0, 1),
-                            self.w_kc,
-                            out=q_all.transpose(0, 1)[..., : self.kv_lora_rank],
-                        )
-                        q_all[..., self.kv_lora_rank :].copy_(q_pe)
-                        q_nope_out_alt = q_all[..., : self.kv_lora_rank]
-                        q_pe = q_all[..., self.kv_lora_rank :]
-                    if (
-                        self.rotary_emb is None
-                        and self.save_kv_cache
-                        and self.dcp_size == 1
-                        and not forward_batch.forward_mode.is_idle()
-                    ):
-                        if not capturing and forward_batch.out_cache_loc is not None:
-                            forward_batch.out_cache_loc.record_stream(self.alt_stream)
-                        get_token_to_kv_pool().set_mla_kv_buffer(
-                            self.attn_mqa,
-                            KVWriteLoc.for_batch(forward_batch),
-                            k_nope,
-                            k_pe,
-                        )
-                        self._kv_cache_saved_early = True
-            if not capturing:
-                for t in (q, latent_cache, k_nope, q_nope, q_pe, k_pe, q_nope_out_alt):
-                    if t is not None:
-                        t.record_stream(current_stream)
-            current_stream.wait_stream(self.alt_stream)
-            return (
-                q,
-                latent_cache,
-                k_nope,
-                topk_indices,
-                q_nope,
-                q_pe,
-                k_pe,
-                q_nope_out_alt,
-                None,
-            )
-
         return super().prepare_q_latent_and_absorb_without_q_lora(
             positions,
             hidden_states,
@@ -356,6 +260,58 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             q_replicate_active=q_replicate_active,
             prev_topk_indices=prev_topk_indices,
             fuse_bmm_attention=fuse_bmm_attention,
+        )
+
+    def _prepare_q_latent_under_indexer(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        prev_topk_indices: Optional[torch.Tensor],
+    ) -> MlaQLatent:
+        # The indexer stays on the main stream; Q, KV-a and the absorb run under it.
+        current_stream = torch.cuda.current_stream()
+        capturing = torch.cuda.is_current_stream_capturing()
+        self.alt_stream.wait_stream(current_stream)
+        if not capturing:
+            hidden_states.record_stream(self.alt_stream)
+            positions.record_stream(self.alt_stream)
+        topk_indices = self._select_topk(
+            positions, hidden_states, forward_batch, prev_topk_indices
+        )
+        q_nope = q_pe = k_pe = q_nope_out = None
+        with torch.cuda.stream(self.alt_stream):
+            q = self._project_q(positions, hidden_states, forward_batch)
+            latent_cache, k_nope = self._project_kv_latent(hidden_states)
+            k_nope = k_nope.unsqueeze(1)
+            if self._decode_absorb_on_alt_stream():
+                save_kv_early = (
+                    self.rotary_emb is None
+                    and self.save_kv_cache
+                    and self.dcp_size == 1
+                    and not forward_batch.forward_mode.is_idle()
+                )
+                if (
+                    save_kv_early
+                    and not capturing
+                    and forward_batch.out_cache_loc is not None
+                ):
+                    forward_batch.out_cache_loc.record_stream(self.alt_stream)
+                q_nope, q_pe, k_pe, q_nope_out = self._absorb_q(
+                    q,
+                    latent_cache,
+                    k_nope,
+                    forward_batch,
+                    w_kc=self.w_kc,
+                    save_kv_early=save_kv_early,
+                )
+        if not capturing:
+            for t in (q, latent_cache, k_nope, q_nope, q_pe, k_pe, q_nope_out):
+                if t is not None:
+                    t.record_stream(current_stream)
+        current_stream.wait_stream(self.alt_stream)
+        return MlaQLatent(
+            q, latent_cache, k_nope, topk_indices, q_nope, q_pe, k_pe, q_nope_out
         )
 
     def _select_topk(
