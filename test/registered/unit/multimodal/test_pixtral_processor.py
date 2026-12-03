@@ -42,6 +42,7 @@ class TestPixtralProcessor(CustomTestCase):
         processor.image_token = "[IMG]"
         processor.mm_tokens = MagicMock()
         processor._mistral_common_image_encoder = None
+        processor._is_mistral_large_4 = True
         return processor
 
     def test_multi_image_features_are_split_before_transport(self):
@@ -181,6 +182,12 @@ class TestPixtralProcessor(CustomTestCase):
         self.assertEqual(item1.offsets, [(9, 10)])
 
         with envs.SGLANG_MM_AVOID_RETOKENIZE.override(False):
+            self.assertFalse(
+                processor._is_placeholder_prompt(prompt_ids, ["img0", "img1"])
+            )
+        # Other HF Pixtral models keep the retokenizing path.
+        processor._is_mistral_large_4 = False
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(True):
             self.assertFalse(
                 processor._is_placeholder_prompt(prompt_ids, ["img0", "img1"])
             )

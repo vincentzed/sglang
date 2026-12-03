@@ -10,6 +10,7 @@ from transformers.models.pixtral.image_processing_pixtral import (
     _num_image_tokens as _get_pixtral_hf_num_image_tokens,
 )
 
+from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.mistral_utils import mistral_common_image_encoder
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
@@ -78,6 +79,7 @@ class PixtralProcessor(BaseMultimodalProcessor):
         } - {None, tokenizer.unk_token_id}
         self._non_img_grid_token_ids = tuple(self._grid_token_ids - {self.IM_TOKEN_ID})
         self._mistral_common_image_encoder = mistral_common_image_encoder(tokenizer)
+        self._is_mistral_large_4 = is_mistral_large_4(hf_config)
         tokenizer.add_special_tokens(
             {
                 "pad_token": getattr(hf_config, "pad_token", self.PAD_TOKEN),
@@ -115,7 +117,7 @@ class PixtralProcessor(BaseMultimodalProcessor):
         return (
             (
                 self._mistral_common_image_encoder is not None
-                or envs.SGLANG_MM_AVOID_RETOKENIZE.get()
+                or (self._is_mistral_large_4 and envs.SGLANG_MM_AVOID_RETOKENIZE.get())
             )
             and self._img_end_id in self._grid_token_ids
             and isinstance(input_text, list)
@@ -174,77 +176,42 @@ class PixtralProcessor(BaseMultimodalProcessor):
         grid_ids: List[int],
         mm_items: List[MultimodalDataItem],
     ) -> List[int]:
-        grid_token_ids = self._grid_token_ids
-        img_end_id = self._img_end_id
-        im_token_id = self.IM_TOKEN_ID
-
-        contiguous_runs: List[Tuple[int, int]] = []
-        image_runs: List[List[int]] = []
-        all_contiguous = True
+        # Each image's grid is one contiguous run in grid_ids, ending at [IMG_END].
+        runs: List[Tuple[int, int]] = []
         run_start: Optional[int] = None
-        run_len = 0
-        run: List[int] = []
         for pos, token_id in enumerate(grid_ids):
-            if token_id in grid_token_ids:
+            if token_id in self._grid_token_ids:
                 if run_start is None:
                     run_start = pos
-                elif pos != run_start + run_len:
-                    all_contiguous = False
-                run_len += 1
-                run.append(pos)
-                if token_id == img_end_id:
-                    contiguous_runs.append((run_start, pos + 1))
-                    image_runs.append(run)
+                if token_id == self._img_end_id:
+                    runs.append((run_start, pos + 1))
                     run_start = None
-                    run_len = 0
-                    run = []
 
-        expected_runs = prompt_ids.count(im_token_id)
-        if len(image_runs) != expected_runs:
+        expected_runs = prompt_ids.count(self.IM_TOKEN_ID)
+        if len(runs) != expected_runs:
             raise ValueError(
                 f"Pixtral placeholder expansion expected {expected_runs} image run(s), "
-                f"but found {len(image_runs)}"
+                f"but found {len(runs)}"
             )
 
-        if all_contiguous:
-            input_ids: List[int] = []
-            run_starts: List[int] = []
-            run_deltas: List[int] = []
-            cursor = 0
-            for start, end in contiguous_runs:
-                idx = prompt_ids.index(im_token_id, cursor)
-                if idx > cursor:
-                    input_ids.extend(prompt_ids[cursor:idx])
-                run_starts.append(start)
-                run_deltas.append(len(input_ids) - start)
-                input_ids.extend(grid_ids[start:end])
-                cursor = idx + 1
-            if cursor < len(prompt_ids):
-                input_ids.extend(prompt_ids[cursor:])
-            for item in mm_items:
-                new_offsets = []
-                for s, e in item.offsets:
-                    r_idx = bisect.bisect_right(run_starts, s) - 1
-                    delta = run_deltas[r_idx]
-                    new_offsets.append((s + delta, e + delta))
-                item.offsets = new_offsets
-            return input_ids
-
-        input_ids = []
-        grid_to_prompt_offset = {}
-        runs = iter(image_runs)
-        for token_id in prompt_ids:
-            if token_id != im_token_id:
-                input_ids.append(token_id)
-                continue
-            for pos in next(runs):
-                grid_to_prompt_offset[pos] = len(input_ids)
-                input_ids.append(grid_ids[pos])
+        input_ids: List[int] = []
+        run_starts: List[int] = []
+        run_deltas: List[int] = []
+        cursor = 0
+        for start, end in runs:
+            idx = prompt_ids.index(self.IM_TOKEN_ID, cursor)
+            input_ids.extend(prompt_ids[cursor:idx])
+            run_starts.append(start)
+            run_deltas.append(len(input_ids) - start)
+            input_ids.extend(grid_ids[start:end])
+            cursor = idx + 1
+        input_ids.extend(prompt_ids[cursor:])
         for item in mm_items:
-            item.offsets = [
-                (grid_to_prompt_offset[s], grid_to_prompt_offset[e])
-                for s, e in item.offsets
-            ]
+            new_offsets = []
+            for s, e in item.offsets:
+                delta = run_deltas[bisect.bisect_right(run_starts, s) - 1]
+                new_offsets.append((s + delta, e + delta))
+            item.offsets = new_offsets
         return input_ids
 
     def _postprocess_mm_items_before_transport(
