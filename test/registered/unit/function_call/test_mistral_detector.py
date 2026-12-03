@@ -214,6 +214,25 @@ class TestMistralDetector(CustomTestCase):
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Beijing")
 
+    def test_streaming_compact_args_split_after_backslash(self):
+        """A chunk ending right after a backslash inside a JSON string carries the
+        escape into the next chunk, so an escaped quote or brace cannot close the args."""
+        detector = MistralDetector()
+        chunks = [
+            '[TOOL_CALLS]search[ARGS]{"query": "a \\',
+            '"} {b} \\',
+            '\\"}',
+        ]
+        all_calls = []
+        for chunk in chunks:
+            all_calls.extend(
+                detector.parse_streaming_increment(chunk, self.tools).calls
+            )
+
+        self.assertEqual([c.name for c in all_calls if c.name], ["search"])
+        params = json.loads("".join(c.parameters for c in all_calls))
+        self.assertEqual(params, {"query": 'a "} {b} \\'})
+
     def test_streaming_normal_text_before_tool(self):
         detector = MistralDetector()
         result = detector.parse_streaming_increment("Let me check. ", self.tools)
