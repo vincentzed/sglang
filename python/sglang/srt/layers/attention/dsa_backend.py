@@ -22,8 +22,8 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_topk,
     is_deepseek_dsa,
     is_kimi_k31,
-    is_mistral_large_4,
     is_q8_raw_fp8_nope_layout,
+    uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
@@ -971,7 +971,7 @@ class DeepseekSparseAttnBackend(
         self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
         self._trtllm_fused_q = (
             _is_cuda
-            and (kimi_k31 or is_mistral_large_4(hf_config))
+            and uses_dsa_fp8_cast_on_write(hf_config)
             and (
                 uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
                 or uses_raw_fp8_dsa_kv_layout(self.dsa_decode_impl)
