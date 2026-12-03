@@ -247,6 +247,15 @@ class MLAView(MLAKVView):
         self.dtype = kv_cache_dtype
         self.store_dtype = store_dtype
         self.device = arena.device
+        cap = (
+            current_platform.get_device_capability()
+            if current_platform.is_cuda() and torch.device(self.device).type == "cuda"
+            else None
+        )
+        # Triton cannot store fp8e4nv below SM89; fall back to eager .to(dtype).
+        self._can_triton_fp8_cast = (
+            cap is not None and cap >= (8, 9) and self.dtype == torch.float8_e4m3fn
+        )
         self.kv_lora_rank = spec.kv_lora_rank
         self.qk_rope_head_dim = spec.qk_rope_head_dim
         self.kv_cache_dim = spec.kv_cache_dim
@@ -392,8 +401,7 @@ class MLAView(MLAKVView):
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
         if (
-            current_platform.is_cuda()
-            and self.dtype == torch.float8_e4m3fn
+            self._can_triton_fp8_cast
             and cache_k_nope.dtype == torch.bfloat16
             and cache_k_rope is not None
             and cache_k_rope.dtype == torch.bfloat16
