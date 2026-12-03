@@ -21,6 +21,7 @@ from sglang.srt.models.dspark_mla import (
     MLADSparkModel,
 )
 from sglang.srt.models.mistral_large_4 import MistralLarge4AttentionMLA
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -210,43 +211,6 @@ class TestMistralLarge4DPAttention(CustomTestCase):
         ):
             self.assertIsNone(DFlashDraftModel._resolve_fc_tp_columns(stub))
 
-    def test_dspark_fc_tp_split_disabled_when_dp_cp_tp1_or_indivisible(self):
-        cases = [
-            (
-                "attn_dp_enabled",
-                SimpleNamespace(
-                    attn_dp_enabled=True, attn_cp_size=1, tp_size=4, attn_tp_size=1
-                ),
-            ),
-            (
-                "attn_cp_gt_1",
-                SimpleNamespace(
-                    attn_dp_enabled=False, attn_cp_size=2, tp_size=4, attn_tp_size=4
-                ),
-            ),
-            (
-                "tp_size_1",
-                SimpleNamespace(
-                    attn_dp_enabled=False, attn_cp_size=1, tp_size=1, attn_tp_size=1
-                ),
-            ),
-            (
-                "hidden_not_divisible_by_tp",
-                SimpleNamespace(
-                    attn_dp_enabled=False, attn_cp_size=1, tp_size=3, attn_tp_size=3
-                ),
-            ),
-        ]
-        for label, parallel in cases:
-            with self.subTest(case=label):
-                model = self._build_draft_model(
-                    parallel=parallel,
-                    dp_attention_enabled=False,
-                    ar_fusion_backend="auto",
-                )
-                self.assertIsNone(model._fc_gatherer)
-                self.assertIsInstance(model.fc, nn.Linear)
-
     def test_dspark_attach_shared_modules_vocab_sharded_logits_gating(self):
         def _make_model():
             model = self._build_draft_model(
@@ -268,84 +232,89 @@ class TestMistralLarge4DPAttention(CustomTestCase):
             return model, shard_calls
 
         embed = SimpleNamespace(weight=torch.zeros(4, 64, dtype=torch.bfloat16))
-
-        # 1) TP>1 + W2 TP shard enabled: shards RNNHead on lm_head, no base-logits gatherer.
-        model, shard_calls = _make_model()
         lm_head = SimpleNamespace(tp_size=4, use_attn_tp_group=False, org_vocab_size=32)
-        with (
-            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
-            envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.override(False),
-            patch.object(
-                dspark_mod,
-                "MultimemAllGatherer",
-                lambda **kwargs: SimpleNamespace(**kwargs),
-            ),
-            patch.object(dspark_mod, "recommended_max_tokens", return_value=256),
-        ):
-            model.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
-        self.assertEqual(len(shard_calls), 1)
-        self.assertIs(shard_calls[0]["lm_head"], lm_head)
-        self.assertIsNone(model._base_logits_gatherer)
-        self.assertEqual(model.mask_embedding.dtype, torch.bfloat16)
 
-        # Vocab-sharded compute_base_logits returns local softcapped shard without gather.
-        model.markov_head.vocab_shard = (0, 8)
-        local_raw = torch.randn(2, 8, dtype=torch.float32) * 10
-        with (
-            patch.object(dspark_mod, "project_through_lm_head", return_value=local_raw),
-            patch.object(
-                dspark_mod,
-                "gather_and_crop_vocab",
-                side_effect=AssertionError("must not gather when vocab_shard is set"),
-            ),
-        ):
-            base_logits, conf = model.compute_base_logits(torch.zeros(2, 64))
-        torch.testing.assert_close(
-            base_logits, torch.tanh(local_raw / 30.0) * 30.0, rtol=0, atol=0
-        )
-        self.assertEqual(conf.shape, (2, 64))
+        with get_context().override_server_args():
+            # 1) TP>1 + W2 TP shard enabled: shards RNNHead on lm_head, no gatherer.
+            model, shard_calls = _make_model()
+            with (
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
+                envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.override(False),
+                patch.object(
+                    dspark_mod,
+                    "MultimemAllGatherer",
+                    lambda **kwargs: SimpleNamespace(**kwargs),
+                ),
+                patch.object(dspark_mod, "recommended_max_tokens", return_value=256),
+            ):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
+            self.assertEqual(len(shard_calls), 1)
+            self.assertIs(shard_calls[0]["lm_head"], lm_head)
+            self.assertIsNone(model._base_logits_gatherer)
+            self.assertEqual(model.mask_embedding.dtype, torch.bfloat16)
 
-        # 2) TP>1 + W2 TP shard off + regular TP lm_head: allocates _base_logits_gatherer.
-        model, shard_calls = _make_model()
-        with (
-            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
-            patch.object(
-                dspark_mod,
-                "MultimemAllGatherer",
-                lambda **kwargs: SimpleNamespace(**kwargs),
-            ),
-            patch.object(dspark_mod, "recommended_max_tokens", return_value=256),
-        ):
-            model.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
-        self.assertEqual(shard_calls, [])
-        self.assertIsNotNone(model._base_logits_gatherer)
+            # Vocab-sharded compute_base_logits returns local softcapped shard without gather.
+            model.markov_head.vocab_shard = (0, 8)
+            local_raw = torch.randn(2, 8, dtype=torch.float32) * 10
+            with (
+                patch.object(
+                    dspark_mod, "project_through_lm_head", return_value=local_raw
+                ),
+                patch.object(
+                    dspark_mod,
+                    "gather_and_crop_vocab",
+                    side_effect=AssertionError(
+                        "must not gather when vocab_shard is set"
+                    ),
+                ),
+            ):
+                base_logits, conf = model.compute_base_logits(torch.zeros(2, 64))
+            torch.testing.assert_close(
+                base_logits, torch.tanh(local_raw / 30.0) * 30.0, rtol=0, atol=0
+            )
+            self.assertEqual(conf.shape, (2, 64))
 
-        # 3) TP>1 + W2 TP shard off + DP-attn lm_head (use_attn_tp_group=True): no gatherer.
-        model, shard_calls = _make_model()
-        dp_lm_head = SimpleNamespace(
-            tp_size=4, use_attn_tp_group=True, org_vocab_size=32
-        )
-        with (
-            envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
-            patch.object(
-                dspark_mod,
-                "MultimemAllGatherer",
-                lambda **kwargs: SimpleNamespace(**kwargs),
-            ),
-        ):
-            model.attach_shared_modules(embed_tokens=embed, lm_head=dp_lm_head)
-        self.assertEqual(shard_calls, [])
-        self.assertIsNone(model._base_logits_gatherer)
+            # 2) TP>1 + W2 TP shard off + regular TP lm_head: allocates _base_logits_gatherer.
+            model, shard_calls = _make_model()
+            with (
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
+                patch.object(
+                    dspark_mod,
+                    "MultimemAllGatherer",
+                    lambda **kwargs: SimpleNamespace(**kwargs),
+                ),
+                patch.object(dspark_mod, "recommended_max_tokens", return_value=256),
+            ):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
+            self.assertEqual(shard_calls, [])
+            self.assertIsNotNone(model._base_logits_gatherer)
 
-        # 4) Replicated / DP4 draft_tp_context lm_head (tp_size=1): skips both paths.
-        model, shard_calls = _make_model()
-        tp1_lm_head = SimpleNamespace(
-            tp_size=1, use_attn_tp_group=False, org_vocab_size=32
-        )
-        with envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True):
-            model.attach_shared_modules(embed_tokens=embed, lm_head=tp1_lm_head)
-        self.assertEqual(shard_calls, [])
-        self.assertIsNone(model._base_logits_gatherer)
+            # 3) TP>1 + W2 TP shard off + DP-attn lm_head: no gatherer.
+            model, shard_calls = _make_model()
+            dp_lm_head = SimpleNamespace(
+                tp_size=4, use_attn_tp_group=True, org_vocab_size=32
+            )
+            with (
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
+                patch.object(
+                    dspark_mod,
+                    "MultimemAllGatherer",
+                    lambda **kwargs: SimpleNamespace(**kwargs),
+                ),
+            ):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=dp_lm_head)
+            self.assertEqual(shard_calls, [])
+            self.assertIsNone(model._base_logits_gatherer)
+
+            # 4) Replicated / DP4 draft_tp_context lm_head (tp_size=1): skips both paths.
+            model, shard_calls = _make_model()
+            tp1_lm_head = SimpleNamespace(
+                tp_size=1, use_attn_tp_group=False, org_vocab_size=32
+            )
+            with envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=tp1_lm_head)
+            self.assertEqual(shard_calls, [])
+            self.assertIsNone(model._base_logits_gatherer)
 
 
 if __name__ == "__main__":

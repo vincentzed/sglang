@@ -44,7 +44,7 @@ class TestDsparkRnnHead(CustomTestCase):
 
                     new_state, latent = fused_rnn_head_gates(sp_proj, h_proj, state)
 
-                    # Exact e0e103bf6a eager bf16 reference (dspark.py RNNHead._rnn_step).
+                    # Eager bf16 reference for RNNHead gate/candidate/output step.
                     gate_raw, cand_raw, out_raw = (sp_proj + h_proj).chunk(3, dim=-1)
                     gate = torch.sigmoid(gate_raw)
                     cand = torch.tanh(cand_raw)

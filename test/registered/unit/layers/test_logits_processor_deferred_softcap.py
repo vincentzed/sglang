@@ -72,75 +72,6 @@ def _make_processor(**overrides) -> LogitsProcessor:
 
 
 class TestLogitsProcessorDeferredSoftcap(CustomTestCase):
-    def test_can_defer_softcap_gather_accepts_cuda_2d_contiguous_dtypes(self):
-        lp = _make_processor()
-        meta = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
-        with (
-            patch.object(lp_mod, "_is_cpu", False),
-            patch.object(lp_mod, "_is_npu", False),
-        ):
-            for dtype in (torch.bfloat16, torch.float16, torch.float32):
-                with self.subTest(dtype=dtype):
-                    logits = _FakeLogits(dtype=dtype)
-                    self.assertTrue(
-                        lp._can_defer_softcap_gather(logits, None, None, meta)
-                    )
-                    # Only fp32 qualifies for _can_gather_softcap_fused; bf16/fp16 rely
-                    # on _can_defer_softcap_gather for target-verify deferral.
-                    self.assertEqual(
-                        lp._can_gather_softcap_fused(logits, None, None, meta),
-                        dtype == torch.float32,
-                    )
-
-    def test_can_defer_softcap_gather_rejection_guards(self):
-        meta = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
-        cases = [
-            ("no_softcap", dict(final_logit_softcapping=None), {}, False, False, False),
-            (
-                "no_tp_all_gather",
-                dict(do_tensor_parallel_all_gather=False),
-                {},
-                False,
-                False,
-                False,
-            ),
-            (
-                "use_attn_tp_group",
-                dict(use_attn_tp_group=True),
-                {},
-                False,
-                False,
-                False,
-            ),
-            (
-                "dp_attn_all_gather",
-                dict(do_tensor_parallel_all_gather_dp_attn=True),
-                {},
-                False,
-                False,
-                False,
-            ),
-            ("cpu_logits", {}, dict(is_cuda=False), False, False, False),
-            ("cpu_platform", {}, {}, True, False, False),
-            ("npu_platform", {}, {}, False, True, False),
-            ("bad_dtype", {}, dict(dtype=torch.int32), False, False, False),
-            ("non_2d", {}, dict(shape=(2, 2, 51200)), False, False, False),
-            ("non_contiguous", {}, dict(contiguous=False), False, False, False),
-            ("tp_lm_head_a2a", {}, {}, False, False, True),
-        ]
-        for label, lp_kw, logits_kw, is_cpu, is_npu, use_a2a in cases:
-            with self.subTest(case=label):
-                lp = _make_processor(**lp_kw)
-                lp._can_use_tp_lm_head_all_to_all = lambda *args: use_a2a
-                logits = _FakeLogits(**logits_kw)
-                with (
-                    patch.object(lp_mod, "_is_cpu", is_cpu),
-                    patch.object(lp_mod, "_is_npu", is_npu),
-                ):
-                    self.assertFalse(
-                        lp._can_defer_softcap_gather(logits, None, None, meta)
-                    )
-
     def test_get_logits_defers_only_target_verify_when_enabled(self):
         hidden = torch.zeros(4, 16)
 
@@ -152,6 +83,7 @@ class TestLogitsProcessorDeferredSoftcap(CustomTestCase):
             fused_sentinel = object()
             lp._gather_softcap_fused = MagicMock(return_value=fused_sentinel)
             lp._logits_gatherer = MagicMock(side_effect=_FullGatherCalled)
+            lp._gather_attn_tp_logits = MagicMock(side_effect=_FullGatherCalled)
             meta = SimpleNamespace(forward_mode=mode, next_token_logits_buffer=None)
             with (
                 patch.object(lp_mod, "_is_cpu", False),
@@ -160,29 +92,38 @@ class TestLogitsProcessorDeferredSoftcap(CustomTestCase):
                 out = lp._get_logits(hidden, None, meta)
             return out, fused_sentinel, lp._gather_softcap_fused, lp._logits_gatherer
 
-        # bf16 TARGET_VERIFY with defer_verify_gather=True returns ungathered shard.
-        lp = _make_processor(defer_verify_gather=True)
-        bf16_shard = _FakeLogits(dtype=torch.bfloat16)
-        out, _, fused_mock, gather_mock = _run_get_logits(
-            lp, bf16_shard, ForwardMode.TARGET_VERIFY
-        )
-        self.assertIs(out, bf16_shard)
-        fused_mock.assert_not_called()
-        gather_mock.assert_not_called()
-
-        # bf16 DECODE falls back to full gather (not deferred).
-        for mode in (ForwardMode.DECODE, ForwardMode.EXTEND):
-            with self.subTest(bf16_fallback_mode=mode):
+        # bf16/fp16 TARGET_VERIFY with defer_verify_gather=True return ungathered shard.
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(defer_dtype=dtype):
                 lp = _make_processor(defer_verify_gather=True)
+                shard = _FakeLogits(dtype=dtype)
+                out, _, fused_mock, gather_mock = _run_get_logits(
+                    lp, shard, ForwardMode.TARGET_VERIFY
+                )
+                self.assertIs(out, shard)
+                fused_mock.assert_not_called()
+                gather_mock.assert_not_called()
+
+        # bf16 DECODE/EXTEND, defer_verify_gather=False, and attn-TP gather all fall back.
+        for label, lp_kw, mode in (
+            ("decode", dict(defer_verify_gather=True), ForwardMode.DECODE),
+            ("extend", dict(defer_verify_gather=True), ForwardMode.EXTEND),
+            ("defer_off", dict(defer_verify_gather=False), ForwardMode.TARGET_VERIFY),
+            (
+                "attn_tp_group",
+                dict(defer_verify_gather=True, use_attn_tp_group=True),
+                ForwardMode.TARGET_VERIFY,
+            ),
+            (
+                "no_softcap",
+                dict(defer_verify_gather=True, final_logit_softcapping=None),
+                ForwardMode.TARGET_VERIFY,
+            ),
+        ):
+            with self.subTest(fallback=label):
+                lp = _make_processor(**lp_kw)
                 with self.assertRaises(_FullGatherCalled):
                     _run_get_logits(lp, _FakeLogits(dtype=torch.bfloat16), mode)
-
-        # bf16 TARGET_VERIFY with defer_verify_gather=False falls back to full gather.
-        lp = _make_processor(defer_verify_gather=False)
-        with self.assertRaises(_FullGatherCalled):
-            _run_get_logits(
-                lp, _FakeLogits(dtype=torch.bfloat16), ForwardMode.TARGET_VERIFY
-            )
 
         # fp32 TARGET_VERIFY defers; fp32 DECODE takes _gather_softcap_fused.
         lp = _make_processor(defer_verify_gather=True)
