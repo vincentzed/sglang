@@ -392,19 +392,18 @@ struct FusedKIndexerNormRopeStoreKernel {
   static constexpr auto kernel =
       fused_k_indexer_norm_rope_store<DType, PosT, kUsePDL, kPageBits, kHadamard, kNeoxStyle, kSkipRope>;
 
-  static void forward_nope(
+  // Verifies the inputs both entry points share; the RoPE inputs stay null.
+  static FusedKIndexerNormRopeStoreParams make_params(
       const tvm::ffi::TensorView k_input,
       const tvm::ffi::TensorView cache,
       const tvm::ffi::TensorView indices,
       const tvm::ffi::TensorView weight,
       const tvm::ffi::TensorView bias,
-      double eps) {
+      double eps,
+      host::SymbolicSize& B,
+      host::SymbolicDevice& device_) {
     using namespace host;
     constexpr int64_t kHeadDim = 128;
-
-    auto B = SymbolicSize{"batch_size"};
-    auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
 
     TensorMatcher({B, kHeadDim})  //
         .with_strides({-1, 1})
@@ -431,16 +430,15 @@ struct FusedKIndexerNormRopeStoreKernel {
         .with_device(device_)
         .verify(bias);
 
+    // A single-page view may report any row stride (DLPack normalizes it).
     const int64_t cache_page_stride = num_pages.unwrap() > 1 ? page_stride.unwrap() : kPageBytes;
+    // the fp32 scales need 4-byte alignment in every page
     RuntimeCheck(
         cache_page_stride >= kPageBytes && cache_page_stride % 4 == 0,
         "invalid index-K page stride: ",
         cache_page_stride);
 
-    const auto batch_size = static_cast<uint32_t>(B.unwrap());
-    if (batch_size == 0) return;
-
-    const auto params = FusedKIndexerNormRopeStoreParams{
+    return FusedKIndexerNormRopeStoreParams{
         .k_input = k_input.data_ptr(),
         .cache = cache.data_ptr(),
         .indices = indices.data_ptr(),
@@ -450,10 +448,27 @@ struct FusedKIndexerNormRopeStoreKernel {
         .positions = nullptr,
         .k_input_stride_batch = k_input.stride(0),
         .cache_page_stride = cache_page_stride,
-        .batch_size = batch_size,
+        .batch_size = static_cast<uint32_t>(B.unwrap()),
         .eps = static_cast<float>(eps),
     };
-    const auto num_blocks = div_ceil(batch_size, kFusedKIndexerNumWarps);
+  }
+
+  static void forward_nope(
+      const tvm::ffi::TensorView k_input,
+      const tvm::ffi::TensorView cache,
+      const tvm::ffi::TensorView indices,
+      const tvm::ffi::TensorView weight,
+      const tvm::ffi::TensorView bias,
+      double eps) {
+    using namespace host;
+
+    auto B = SymbolicSize{"batch_size"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+    const auto params = make_params(k_input, cache, indices, weight, bias, eps, B, device_);
+    if (params.batch_size == 0) return;
+
+    const auto num_blocks = div_ceil(params.batch_size, kFusedKIndexerNumWarps);
     LaunchKernel(num_blocks, kFusedKIndexerBlockSize, device_.unwrap())  //
         .enable_pdl(kUsePDL)(kernel<int32_t>, params);
   }
@@ -468,37 +483,12 @@ struct FusedKIndexerNormRopeStoreKernel {
       const tvm::ffi::TensorView positions,
       double eps) {
     using namespace host;
-    constexpr int64_t kHeadDim = 128;
     constexpr int64_t kRopeDim = 64;
 
     auto B = SymbolicSize{"batch_size"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
-
-    TensorMatcher({B, kHeadDim})  //
-        .with_strides({-1, 1})
-        .with_dtype<DType>()
-        .with_device(device_)
-        .verify(k_input);
-    auto num_pages = SymbolicSize{"num_pages"};
-    auto page_stride = SymbolicSize{"page_stride"};
-    TensorMatcher({num_pages, kPageBytes})  // one row per page, rows may be strided
-        .with_strides({page_stride, 1})
-        .with_dtype<uint8_t>()
-        .with_device(device_)
-        .verify(cache);
-    TensorMatcher({B})  //
-        .with_dtype<int64_t>()
-        .with_device(device_)
-        .verify(indices);
-    TensorMatcher({kHeadDim})  //
-        .with_dtype<float>()
-        .with_device(device_)
-        .verify(weight);
-    TensorMatcher({kHeadDim})  //
-        .with_dtype<float>()
-        .with_device(device_)
-        .verify(bias);
+    auto params = make_params(k_input, cache, indices, weight, bias, eps, B, device_);
     TensorMatcher({-1, kRopeDim})  //
         .with_dtype<float>()
         .with_device(device_)
@@ -508,32 +498,11 @@ struct FusedKIndexerNormRopeStoreKernel {
         .with_dtype<int32_t, int64_t>(pos_dtype)
         .with_device(device_)
         .verify(positions);
+    if (params.batch_size == 0) return;
 
-    // A single-page view may report any row stride (DLPack normalizes it).
-    const int64_t cache_page_stride = num_pages.unwrap() > 1 ? page_stride.unwrap() : kPageBytes;
-    // the fp32 scales need 4-byte alignment in every page
-    RuntimeCheck(
-        cache_page_stride >= kPageBytes && cache_page_stride % 4 == 0,
-        "invalid index-K page stride: ",
-        cache_page_stride);
-
-    const auto batch_size = static_cast<uint32_t>(B.unwrap());
-    if (batch_size == 0) return;
-
-    const auto params = FusedKIndexerNormRopeStoreParams{
-        .k_input = k_input.data_ptr(),
-        .cache = cache.data_ptr(),
-        .indices = indices.data_ptr(),
-        .weight = static_cast<const float*>(weight.data_ptr()),
-        .bias = static_cast<const float*>(bias.data_ptr()),
-        .cos_sin_cache = static_cast<const float*>(cos_sin_cache.data_ptr()),
-        .positions = positions.data_ptr(),
-        .k_input_stride_batch = k_input.stride(0),
-        .cache_page_stride = cache_page_stride,
-        .batch_size = batch_size,
-        .eps = static_cast<float>(eps),
-    };
-    const auto num_blocks = div_ceil(batch_size, kFusedKIndexerNumWarps);
+    params.cos_sin_cache = static_cast<const float*>(cos_sin_cache.data_ptr());
+    params.positions = positions.data_ptr();
+    const auto num_blocks = div_ceil(params.batch_size, kFusedKIndexerNumWarps);
     const auto k_int32 = kernel<int32_t>;
     const auto k_int64 = kernel<int64_t>;
     const auto k = pos_dtype.is_type<int32_t>() ? k_int32 : k_int64;

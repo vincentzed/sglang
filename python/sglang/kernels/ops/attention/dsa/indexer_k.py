@@ -1,4 +1,4 @@
-"""DSA only. JIT-compiled CUDA indexer K kernels."""
+"""DSA only. Indexer K kernels (JIT)."""
 
 import torch
 
@@ -115,7 +115,10 @@ def fused_k_indexer_norm_rope_store(
 def _jit_k_indexer_norm_store_module(
     dtype: torch.dtype, page_size: int, hadamard: bool
 ):
-    args = make_cpp_args(dtype, is_arch_support_pdl(), page_size, hadamard, False, True)
+    neox_style, skip_rope = False, True
+    args = make_cpp_args(
+        dtype, is_arch_support_pdl(), page_size, hadamard, neox_style, skip_rope
+    )
     return load_jit(
         f"dpsk_v32_k_indexer_norm_store_p{page_size}"
         + ("_hadamard" if hadamard else ""),
