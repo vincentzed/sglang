@@ -1410,9 +1410,10 @@ def _single_token_id(tokenizer: PreTrainedTokenizerBase, marker: str) -> Optiona
 # streaming leaves without their closing "]".
 _MISTRAL_TOOL_CALLS = "[TOOL_CALLS"
 _MISTRAL_ARGS = "[ARGS"
+# (think_start_token, think_end_token)
 _MISTRAL_THINK_MARKERS = ("[THINK]", "[/THINK]")
-_MISTRAL_TEXT_MARKERS = ("[THINK]", "[/THINK]", _MISTRAL_TOOL_CALLS)
-_MISTRAL_HEADER_MARKERS = ("[THINK]", "[/THINK]", _MISTRAL_TOOL_CALLS, _MISTRAL_ARGS)
+_MISTRAL_TEXT_MARKERS = (*_MISTRAL_THINK_MARKERS, _MISTRAL_TOOL_CALLS)
+_MISTRAL_HEADER_MARKERS = (*_MISTRAL_TEXT_MARKERS, _MISTRAL_ARGS)
 _JSON_VALUE_START = re.compile(r"[{\[]")
 _PAYLOAD_IN_STR_RE = re.compile(r'[\\"]')
 _PAYLOAD_OUT_STR_RE = re.compile(r'["{}\[\]]')
@@ -1439,8 +1440,7 @@ class MistralDetector(BaseReasoningFormatDetector):
         # The model opens its own [THINK] block; forcing reasoning would route a
         # think-free reply (e.g. under a JSON response_format) into reasoning.
         super().__init__(
-            "[THINK]",
-            "[/THINK]",
+            *_MISTRAL_THINK_MARKERS,
             force_reasoning=False,
             stream_reasoning=stream_reasoning,
             continue_final_message=continue_final_message,
