@@ -62,7 +62,7 @@ def adler32_strided_checksum(
     total_items = 0
     for base, idx, stride in zip(data_ptrs, indices, strides):
         assert idx.is_contiguous(), "index tensor must be contiguous"
-        if idx.numel() == 0 or stride == 0:
+        if idx.numel() == 0:
             continue
         offsets = idx.to(torch.int64) * stride + base
         all_ptrs.append(offsets)
