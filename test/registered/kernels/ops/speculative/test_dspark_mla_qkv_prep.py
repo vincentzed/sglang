@@ -4,10 +4,8 @@ The prep kernel needs power-of-two head dims; Mistral Large 4 (128 + 64) skips i
 import unittest
 
 import torch
-import torch.nn.functional as F
 
 from sglang.kernels.ops.speculative.dspark.mla_qkv_prep import (
-    fused_dspark_mla_qkv_prep,
     strided_rmsnorm,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -82,91 +80,6 @@ class TestDsparkMlaQkvPrep(CustomTestCase):
         if not torch.cuda.is_available():
             self.skipTest("CUDA required")
         torch.manual_seed(42)
-
-    def test_fused_dspark_mla_qkv_prep_matches_reference(self):
-        # Power-of-two (nope, rope, v_dim) geometries accepted by the call-site gate.
-        for nope, rope, v_dim in ((64, 64, 128), (64, 64, 64), (128, 128, 128)):
-            head_dim = nope + rope
-            cos_sin = _rope_cos_sin_cache(rope, MAX_POS)
-            q_size = HEADS * head_dim
-            for is_neox in (False, True):
-                for tokens in (0, 1, 4, 7, 28, 2048):
-                    q_kv_a = torch.randn(
-                        tokens,
-                        q_size + KV_LORA_RANK + rope,
-                        device=DEV,
-                        dtype=torch.bfloat16,
-                    )
-                    q = q_kv_a[:, :q_size].view(tokens, HEADS, head_dim)
-                    k_pe = q_kv_a[:, q_size + KV_LORA_RANK :]
-                    kv = torch.randn(
-                        tokens, HEADS, nope + v_dim, device=DEV, dtype=torch.bfloat16
-                    )
-                    positions = torch.randint(0, MAX_POS, (tokens,), device=DEV)
-
-                    q_out, k_out, v_out = fused_dspark_mla_qkv_prep(
-                        q,
-                        kv,
-                        k_pe,
-                        positions,
-                        cos_sin,
-                        qk_nope_head_dim=nope,
-                        qk_rope_head_dim=rope,
-                        v_head_dim=v_dim,
-                        is_neox_style=is_neox,
-                    )
-
-                    # Exact e0e103bf6a reference (dspark_mla.py project_kv / forward).
-                    k_nope_r, v_r = kv.split([nope, v_dim], -1)
-                    v_r = F.pad(v_r, (0, head_dim - v_dim))
-                    k_pe_r = k_pe.unsqueeze(1).contiguous()
-                    q_nope_r, q_pe_r = q.split([nope, rope], -1)
-                    q_pe_r = q_pe_r.contiguous()
-                    _native_rope_inplace(q_pe_r, cos_sin, positions, is_neox)
-                    _native_rope_inplace(k_pe_r, cos_sin, positions, is_neox)
-                    q_r = torch.cat([q_nope_r, q_pe_r], dim=-1)
-                    k_r = torch.cat([k_nope_r, k_pe_r.expand(-1, HEADS, -1)], dim=-1)
-
-                    _assert_max_ulp(q_out, q_r, max_ulp=1, atol=1e-6)
-                    _assert_max_ulp(k_out, k_r, max_ulp=1, atol=1e-6)
-                    self.assertTrue(torch.equal(v_out, v_r))
-
-    def test_fused_dspark_mla_qkv_prep_context_kv_without_q(self):
-        for nope, rope, v_dim in ((64, 64, 128), (64, 64, 64), (128, 128, 128)):
-            head_dim = nope + rope
-            cos_sin = _rope_cos_sin_cache(rope, MAX_POS)
-            for is_neox in (False, True):
-                for tokens in (0, 1, 7, 256):
-                    latent_pe = torch.randn(
-                        tokens, KV_LORA_RANK + rope, device=DEV, dtype=torch.bfloat16
-                    )
-                    k_pe = latent_pe[:, KV_LORA_RANK:]
-                    kv = torch.randn(
-                        tokens, HEADS, nope + v_dim, device=DEV, dtype=torch.bfloat16
-                    )
-                    positions = torch.randint(0, MAX_POS, (tokens,), device=DEV)
-
-                    q_none, k_out, v_out = fused_dspark_mla_qkv_prep(
-                        None,
-                        kv,
-                        k_pe,
-                        positions,
-                        cos_sin,
-                        qk_nope_head_dim=nope,
-                        qk_rope_head_dim=rope,
-                        v_head_dim=v_dim,
-                        is_neox_style=is_neox,
-                    )
-                    self.assertIsNone(q_none)
-
-                    k_nope_r, v_r = kv.split([nope, v_dim], -1)
-                    v_r = F.pad(v_r, (0, head_dim - v_dim))
-                    k_pe_r = k_pe.unsqueeze(1).contiguous()
-                    _native_rope_inplace(k_pe_r, cos_sin, positions, is_neox)
-                    k_r = torch.cat([k_nope_r, k_pe_r.expand(-1, HEADS, -1)], dim=-1)
-
-                    _assert_max_ulp(k_out, k_r, max_ulp=1, atol=1e-6)
-                    self.assertTrue(torch.equal(v_out, v_r))
 
     def test_strided_rmsnorm_matches_reference(self):
         rope_dim = 64

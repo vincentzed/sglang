@@ -12,7 +12,6 @@ from torch import nn
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
 from sglang.kernels.ops.speculative.dspark.mla_qkv_prep import (
-    fused_dspark_mla_qkv_prep,
     strided_rmsnorm,
 )
 from sglang.srt.configs.model_config import compute_mla_mscale_scaling
@@ -36,7 +35,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
+from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
@@ -182,21 +181,6 @@ class MistralDSparkMLAAttention(nn.Module):
         q, _ = self.q_proj(hidden_states)
         return q.view(-1, self.num_heads, self.head_dim)
 
-    def _can_use_fused_qkv_prep(self, tensor: torch.Tensor) -> bool:
-        rotary = self.rotary_emb
-        return (
-            tensor.is_cuda
-            and not torch.compiler.is_compiling()
-            and isinstance(rotary, RotaryEmbedding)
-            and rotary.cos_sin_cache.device == tensor.device
-            and rotary.cos_sin_cache.stride(-1) == 1
-            and self.qk_nope_head_dim > 0
-            and (self.qk_nope_head_dim & (self.qk_nope_head_dim - 1)) == 0
-            and self.qk_rope_head_dim >= 2
-            and (self.qk_rope_head_dim & (self.qk_rope_head_dim - 1)) == 0
-            and (self.head_dim & (self.head_dim - 1)) == 0
-        )
-
     def _project_kv_raw(
         self, latent_pe: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -244,20 +228,6 @@ class MistralDSparkMLAAttention(nn.Module):
     def context_kv_from_latent_pe(
         self, positions: torch.Tensor, latent_pe: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        if self._can_use_fused_qkv_prep(latent_pe):
-            kv, k_pe = self._project_kv_raw(latent_pe)
-            _, k, v = fused_dspark_mla_qkv_prep(
-                None,
-                kv,
-                k_pe,
-                positions,
-                self.rotary_emb.cos_sin_cache,
-                qk_nope_head_dim=self.qk_nope_head_dim,
-                qk_rope_head_dim=self.qk_rope_head_dim,
-                v_head_dim=self.v_head_dim,
-                is_neox_style=self.rotary_emb.is_neox_style,
-            )
-            return k, v
         k_nope, k_pe, v = self._project_kv_from_latent_pe(latent_pe)
         dummy_q = k_pe.new_empty(k_pe.shape)
         _, k_pe = self.rotary_emb(positions, dummy_q, k_pe)
@@ -284,25 +254,11 @@ class MistralDSparkMLAAttention(nn.Module):
         else:
             q = self.project_q(hidden_states)
             latent_pe, _ = self.kv_a_proj_with_mqa(hidden_states)
-        if self._can_use_fused_qkv_prep(latent_pe):
-            kv, k_pe = self._project_kv_raw(latent_pe)
-            q, k, v = fused_dspark_mla_qkv_prep(
-                q,
-                kv,
-                k_pe,
-                positions,
-                self.rotary_emb.cos_sin_cache,
-                qk_nope_head_dim=self.qk_nope_head_dim,
-                qk_rope_head_dim=self.qk_rope_head_dim,
-                v_head_dim=self.v_head_dim,
-                is_neox_style=self.rotary_emb.is_neox_style,
-            )
-        else:
-            k_nope, k_pe, v = self._project_kv_from_latent_pe(latent_pe)
-            q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], -1)
-            q_pe, k_pe = self.rotary_emb(positions, q_pe.contiguous(), k_pe)
-            q = torch.cat([q_nope, q_pe], dim=-1)
-            k = self.assemble_k(k_nope, k_pe)
+        k_nope, k_pe, v = self._project_kv_from_latent_pe(latent_pe)
+        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], -1)
+        q_pe, k_pe = self.rotary_emb(positions, q_pe.contiguous(), k_pe)
+        q = torch.cat([q_nope, q_pe], dim=-1)
+        k = self.assemble_k(k_nope, k_pe)
         attn_output = self.attn(q, k, v, forward_batch)
         if self.v_head_dim < self.head_dim:
             attn_output = attn_output.view(-1, self.num_heads, self.head_dim)[
