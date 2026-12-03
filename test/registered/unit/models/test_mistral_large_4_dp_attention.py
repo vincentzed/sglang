@@ -13,10 +13,8 @@ import sglang.srt.models.dspark as dspark_mod
 import sglang.srt.models.dspark_mla as dspark_mla_mod
 from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.models.dspark import RNNHead
 from sglang.srt.models.dspark_mla import (
-    MistralDSparkMLADraftModel,
     MistralLarge4DSparkModel,
     MLADSparkModel,
 )
@@ -194,22 +192,42 @@ class TestMistralLarge4DPAttention(CustomTestCase):
         self.assertFalse(model.layers[0].self_attn.o_proj.reduce_results)
         self.assertFalse(model.layers[0].mlp.down_proj.reduce_results)
 
-    def test_mla_dspark_draft_never_splits_plain_fc_by_tp_columns(self):
-        self.assertFalse(MistralDSparkMLADraftModel.supports_fc_tp_split)
-        self.assertFalse(MistralLarge4DSparkModel.supports_fc_tp_split)
-        stub = SimpleNamespace(
-            config=SimpleNamespace(hidden_size=64),
-            supports_fc_tp_split=MistralDSparkMLADraftModel.supports_fc_tp_split,
-            quantizable=False,
-        )
-        parallel = SimpleNamespace(
-            tp_size=2, tp_rank=0, attn_dp_enabled=False, attn_cp_size=1
-        )
-        with (
-            envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(True),
-            patch("sglang.srt.models.dflash.get_parallel", return_value=parallel),
-        ):
-            self.assertIsNone(DFlashDraftModel._resolve_fc_tp_columns(stub))
+    def test_dspark_fc_tp_split_disabled_when_dp_cp_tp1_or_indivisible(self):
+        cases = [
+            (
+                "attn_dp_enabled",
+                SimpleNamespace(
+                    attn_dp_enabled=True, attn_cp_size=1, tp_size=4, attn_tp_size=1
+                ),
+            ),
+            (
+                "attn_cp_gt_1",
+                SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=2, tp_size=4, attn_tp_size=4
+                ),
+            ),
+            (
+                "tp_size_1",
+                SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=1, tp_size=1, attn_tp_size=1
+                ),
+            ),
+            (
+                "hidden_not_divisible_by_tp",
+                SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=1, tp_size=3, attn_tp_size=3
+                ),
+            ),
+        ]
+        for label, parallel in cases:
+            with self.subTest(case=label):
+                model = self._build_draft_model(
+                    parallel=parallel,
+                    dp_attention_enabled=False,
+                    ar_fusion_backend="auto",
+                )
+                self.assertIsNone(model._fc_gatherer)
+                self.assertIsInstance(model.fc, nn.Linear)
 
     def test_dspark_attach_shared_modules_vocab_sharded_logits_gating(self):
         def _make_model():

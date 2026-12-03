@@ -288,7 +288,6 @@ _HEAD_PREFIXES = ("markov_head.", "confidence_head.")
 class MistralDSparkMLADraftModel(DFlashDraftModel):
     decoder_layer_cls = MistralDSparkMLADecoderLayer
     supports_fused_context_kv = False
-    supports_fc_tp_split = False
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         # Strict: a silently random draft parameter only shows up as low acceptance.
@@ -577,14 +576,16 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         hidden_size = int(config.hidden_size)
         parallel = get_parallel()
-        self._fc_gatherer: Optional[MultimemAllGatherer] = None
-        if (
+        # Under DP attention draft_tp_context clears attn_dp_enabled, while
+        # is_dp_attention_enabled() still reports it.
+        plain_tp = (
             not parallel.attn_dp_enabled
             and not is_dp_attention_enabled()
-            and parallel.attn_cp_size <= 1
+            and parallel.attn_cp_size == 1
             and parallel.tp_size > 1
-            and hidden_size % parallel.tp_size == 0
-        ):
+        )
+        self._fc_gatherer: Optional[MultimemAllGatherer] = None
+        if plain_tp and hidden_size % parallel.tp_size == 0:
             self.fc = ColumnParallelLinear(
                 self.num_context_features * hidden_size,
                 hidden_size,
@@ -593,6 +594,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
                 quant_config=quant_config,
                 prefix=f"{prefix}.fc" if prefix else "fc",
             )
+            # Rows are the injected target tokens, up to a prefill chunk (as DSparkMiniMax).
             self._fc_gatherer = MultimemAllGatherer(
                 max_tokens=recommended_max_tokens(include_prefill=True, floor=512)
             )
@@ -605,11 +607,8 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         for layer in self.layers:
             layer.self_attn.rotary_emb = rotary_emb
         self._use_fused_allreduce_norm = (
-            get_exec().comm.flashinfer_allreduce_fusion_backend is not None
-            and not parallel.attn_dp_enabled
-            and not is_dp_attention_enabled()
-            and parallel.attn_cp_size == 1
-            and parallel.tp_size > 1
+            plain_tp
+            and get_exec().comm.flashinfer_allreduce_fusion_backend is not None
             and parallel.attn_tp_size == parallel.tp_size
             and isinstance(self.norm, RMSNorm)
             and all(
