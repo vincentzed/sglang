@@ -24,6 +24,7 @@ from sglang.srt.arg_groups.overrides import (
     max_speculative_num_draft_tokens,
     run_post_process_pass,
 )
+from sglang.srt.configs.model_config import is_pixtral_mistral_large_4
 from sglang.srt.configs.moe_model_registry import (
     model_deepep_v2_prefill_dispatch_tokens,
     model_supports_deepep_v2,
@@ -286,10 +287,10 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         "KimiK3ForConditionalGeneration",
         "KimiK3LinearForCausalLM",
         "MistralLarge4ForCausalLM",
-        "PixtralForConditionalGeneration",
     )
-    if not any(
-        architecture in validated_architectures for architecture in architectures
+    if not (
+        any(architecture in validated_architectures for architecture in architectures)
+        or is_pixtral_mistral_large_4(model_config.hf_config)
     ):
         raise ValueError(
             "FlashInfer MegaMOE is not validated for model architectures "

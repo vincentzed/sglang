@@ -2713,6 +2713,16 @@ class TestFlashinferMegaMoeConfig(CustomTestCase):
             handle_a2a_moe(self._make_args("UnsupportedMoeForCausalLM"))
 
     @patch("sglang.srt.arg_groups.moe_hook.is_sm100_supported", return_value=True)
+    def test_megamoe_accepts_pixtral_only_around_mistral_large_4(self, _):
+        with self.assertRaisesRegex(ValueError, "not validated"):
+            handle_a2a_moe(self._make_args("PixtralForConditionalGeneration"))
+        server_args = self._make_args("PixtralForConditionalGeneration")
+        server_args._model_config.hf_config.text_config = SimpleNamespace(
+            architectures=["MistralLarge4ForCausalLM"]
+        )
+        handle_a2a_moe(server_args)
+
+    @patch("sglang.srt.arg_groups.moe_hook.is_sm100_supported", return_value=True)
     def test_megamoe_accepts_supported_quantization_formats(self, _):
         supported = (
             {"quantization": "modelopt_fp4"},
