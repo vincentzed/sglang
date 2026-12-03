@@ -58,7 +58,7 @@ def _make_backend(
     backend.use_fused_topk = False
     backend.hisparse_coordinator = None
     backend.has_shared_kv_consumers = True
-    backend.kv_layers = _FakeKVLayers(kv_by_layer)
+    backend.token_to_kv_pool = SimpleNamespace(layer_router=_FakeKVLayers(kv_by_layer))
     backend.forward_metadata = metadata
     backend._resolve_kpool_tail_backend = lambda topk, impl: impl
     backend._check_kpool_tail_backend = lambda topk, impl, phase: None
