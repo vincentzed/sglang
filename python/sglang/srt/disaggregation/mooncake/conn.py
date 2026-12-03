@@ -993,6 +993,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             # The MHA branch splits the entries into K/V and is not covered.
             return None
+        allow_dst_elision = allows_dst_elision(
+            state_type,
+            is_mla_backend=self.is_mla_backend,
+            is_hybrid_mla_backend=self.is_hybrid_mla_backend,
+        )
         if has_layer_ids:
             pairs = build_transfer_entry_pairs(
                 src_layer_ids or [],
@@ -1011,14 +1016,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     item_lens[i],
                     dst_item_lens,
                     j,
-                    allow_dst_elision=allows_dst_elision(
-                        state_type,
-                        is_mla_backend=self.is_mla_backend,
-                        is_hybrid_mla_backend=self.is_hybrid_mla_backend,
-                    ),
+                    allow_dst_elision=allow_dst_elision,
                 ):
-                    # One peer elided this shared-topk layer's index-K (e.g. a
-                    # dense HiSparse decode); no bytes move, so no stride to match.
+                    # One peer elided this entry (a shared-topk index-K or a shared-KV
+                    # consumer's latent rows); no bytes move, so no stride to match.
                     continue
                 if item_lens[i] != dst_item_lens[j]:
                     return (
@@ -1046,11 +1047,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 item_lens[layer_id],
                 mapped_dst_lens,
                 layer_id,
-                allow_dst_elision=allows_dst_elision(
-                    state_type,
-                    is_mla_backend=self.is_mla_backend,
-                    is_hybrid_mla_backend=self.is_hybrid_mla_backend,
-                ),
+                allow_dst_elision=allow_dst_elision,
             ):
                 continue  # Elided by one peer; see the paired loop above.
             if item_lens[layer_id] != mapped_dst_lens[layer_id]:
@@ -1551,6 +1548,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             num_src_entries=num_src_entries,
             num_dst_entries=num_dst_entries,
         ):
+            allow_dst_elision = allows_dst_elision(
+                state_type,
+                is_mla_backend=self.is_mla_backend,
+                is_hybrid_mla_backend=self.is_hybrid_mla_backend,
+            )
             # Layer IDs map PP-local buffers to global decode entries.
             # Registrations without them retain the existing PP mapping.
             if has_layer_ids:
@@ -1570,11 +1572,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         item_lens[i],
                         dst_item_lens,
                         j,
-                        allow_dst_elision=allows_dst_elision(
-                            state_type,
-                            is_mla_backend=self.is_mla_backend,
-                            is_hybrid_mla_backend=self.is_hybrid_mla_backend,
-                        ),
+                        allow_dst_elision=allow_dst_elision,
                     )
                 ]
             src_layers, dst_layers, layers_current_pp_stage = (
@@ -1592,11 +1590,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     item_lens[layer_id],
                     mapped_dst_lens,
                     layer_id,
-                    allow_dst_elision=allows_dst_elision(
-                        state_type,
-                        is_mla_backend=self.is_mla_backend,
-                        is_hybrid_mla_backend=self.is_hybrid_mla_backend,
-                    ),
+                    allow_dst_elision=allow_dst_elision,
                 )
             ]
         src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (

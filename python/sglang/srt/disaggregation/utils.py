@@ -1489,6 +1489,7 @@ def allows_dst_elision(
     is_mla_backend: bool,
     is_hybrid_mla_backend: bool,
 ) -> bool:
+    """Whether a 0-length decode entry is elided; None (main KV list): MLA pools only."""
     if state_type is None:
         return is_mla_backend or is_hybrid_mla_backend
     from sglang.srt.disaggregation.base.conn import StateType
@@ -1503,7 +1504,8 @@ def is_elided_entry(
     *,
     allow_dst_elision: bool = True,
 ) -> bool:
-    """True when either peer elided this entry (a 0-row DSA index-K buffer).
+    """True when either peer elided this entry: a 0-row DSA index-K buffer or a
+    shared-KV consumer's 0-row latent buffer.
 
     Nothing moves for it, and the elided side never registered the buffer.
     allow_dst_elision=False restricts the skip to a zero-length source.
