@@ -1458,6 +1458,7 @@ class TestQwen4StateWire(unittest.TestCase):
                 manager.is_mla_backend = True
                 manager.is_hybrid_mla_backend = False
                 manager.pp_size = 1
+                manager.state_strides_validated = set()
                 manager.kv_args = SimpleNamespace(
                     mla_compression_ratios=None,
                     prefill_start_layer=0,

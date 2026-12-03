@@ -1403,12 +1403,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 dst_layer_ids=dst_layer_ids,
             )
             if mismatch is not None:
-                assert bootstrap_room is not None
                 logger.error(mismatch)
-                self.conclude_failure(
-                    bootstrap_room=bootstrap_room,
-                    failure_reason=mismatch,
-                )
+                if bootstrap_room is not None:
+                    self.conclude_failure(
+                        bootstrap_room=bootstrap_room,
+                        failure_reason=mismatch,
+                    )
                 return -1
 
         layers_params = self._generic_entry_pairs(
