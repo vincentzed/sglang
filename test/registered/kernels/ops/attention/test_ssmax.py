@@ -81,7 +81,6 @@ class TestSSMax(CustomTestCase):
                         )
                         * 2
                     )
-                    # Exact PyTorch reference (MistralLarge4Attention._apply_ssmax).
                     factor = (
                         torch.log1p(positions.to(torch.float32)).unsqueeze(-1) * s + b
                     )
@@ -132,7 +131,6 @@ class TestSSMax(CustomTestCase):
             positions = _positions(tokens)
             s, b = _ssmax_params(n_heads)
             log1p_pos = torch.log1p(positions.to(torch.float32))
-            # Exact PyTorch reference (Indexer._apply_ssmax_to_head_gates).
             factor = log1p_pos.unsqueeze(-1) * s + b
             ref = (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
 

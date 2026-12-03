@@ -45,6 +45,10 @@ def ssmax_scale_q(
 ) -> torch.Tensor:
     """Scale q [T, H, D] by (log1p_pos[t] * s[h] + b[h]).to(q.dtype) in one launch."""
     num_tokens, num_heads, head_dim = q.shape
+    assert q.stride(-1) == 1
+    assert log1p_pos.dtype == torch.float32 and log1p_pos.shape == (num_tokens,)
+    assert s.shape == (num_heads,) and s.is_contiguous()
+    assert b.shape == (num_heads,) and b.is_contiguous()
     if num_tokens == 0 or num_heads == 0 or head_dim == 0:
         return q if inplace else q.clone()
     out = q if inplace else torch.empty_like(q)
@@ -100,6 +104,10 @@ def ssmax_scale_head_gates(
 ) -> torch.Tensor:
     """Scale indexer head gates [T, H] by (log1p_pos[t] * s[h] + b[h]) in one launch."""
     num_tokens, num_heads = weights.shape
+    assert weights.stride(-1) == 1
+    assert log1p_pos.dtype == torch.float32 and log1p_pos.shape == (num_tokens,)
+    assert s.shape == (num_heads,) and s.is_contiguous()
+    assert b.shape == (num_heads,) and b.is_contiguous()
     if num_tokens == 0 or num_heads == 0:
         return weights if inplace else weights.clone()
     out = weights if inplace else torch.empty_like(weights)
