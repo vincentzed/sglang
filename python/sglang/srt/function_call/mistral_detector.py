@@ -278,9 +278,7 @@ class MistralDetector(BaseFormatDetector):
         # Otherwise, keep buffering.
         return StreamingParseResult()
 
-    def _parse_compact_header(
-        self, text: str, start: int
-    ) -> Optional[Tuple[str, int]]:
+    def _parse_compact_header(self, text: str, start: int) -> Optional[Tuple[str, int]]:
         n = len(text)
         i = start + len(self._tool_calls_marker)  # position after "[TOOL_CALLS"
         if i < n and text[i] == "]":
@@ -307,9 +305,7 @@ class MistralDetector(BaseFormatDetector):
             return None
         return func_name, j
 
-    def _try_parse_compact_streaming(
-        self, text: str
-    ) -> Optional[Tuple[str, Any, int]]:
+    def _try_parse_compact_streaming(self, text: str) -> Optional[Tuple[str, Any, int]]:
         if self._compact_failed:
             return None
         if self._compact_json_start == -1:

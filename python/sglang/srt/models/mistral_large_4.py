@@ -154,11 +154,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             if forward_batch is not None
             else torch.log1p(positions.to(torch.float32))
         )
-        if (
-            q.is_cuda
-            and q.stride(-1) == 1
-            and not torch.compiler.is_compiling()
-        ):
+        if q.is_cuda and q.stride(-1) == 1 and not torch.compiler.is_compiling():
             return ssmax_scale_q(
                 q,
                 log1p_pos,
@@ -301,9 +297,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
                     and self._decode_absorb_on_alt_stream()
                 ):
                     q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
-                    if uses_raw_fp8_dsa_kv_layout(
-                        get_exec().kernel.dsa_decode_backend
-                    ):
+                    if uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend):
                         q_nope_out_alt = torch.bmm(
                             q_nope.transpose(0, 1), self.w_kc
                         ).transpose(0, 1)

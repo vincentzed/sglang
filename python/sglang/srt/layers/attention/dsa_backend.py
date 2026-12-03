@@ -5171,7 +5171,9 @@ class DeepseekSparseAttnBackend(
         zero_q_rope: bool = False,
     ) -> torch.Tensor:
         q_nope = q_nope.view(-1, num_heads, self.kv_lora_rank)
-        q_rope = None if zero_q_rope else q_rope.view(-1, num_heads, self.qk_rope_head_dim)
+        q_rope = (
+            None if zero_q_rope else q_rope.view(-1, num_heads, self.qk_rope_head_dim)
+        )
         rows = q_nope.shape[0]
         # Prims-TS runs any head count natively; trtllm-gen needs the padding.
         target = trtllm_padded_heads(num_heads) if pad_heads else num_heads

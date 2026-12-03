@@ -116,9 +116,7 @@ class TestMistralLarge4PipelineParallel(CustomTestCase):
             with self.assertRaisesRegex(
                 ValueError, r"at most 36 stages.*provider layer 35"
             ):
-                get_pp_indices(
-                    _ML4_NUM_LAYERS, 0, 37, kv_source_layers=_ML4_KV_SOURCES
-                )
+                get_pp_indices(_ML4_NUM_LAYERS, 0, 37, kv_source_layers=_ML4_KV_SOURCES)
 
     def test_share_provider_attention_reports_split_stage_clearly(self):
         # Stage [36, 72) misses provider layer 35 for consumers 39..71.

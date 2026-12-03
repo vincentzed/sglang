@@ -9,7 +9,7 @@ from torch import nn
 
 import sglang.srt.layers.logits_processor as lp_mod
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -75,8 +75,9 @@ class TestLogitsProcessorDeferredSoftcap(CustomTestCase):
     def test_can_defer_softcap_gather_accepts_cuda_2d_contiguous_dtypes(self):
         lp = _make_processor()
         meta = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
-        with patch.object(lp_mod, "_is_cpu", False), patch.object(
-            lp_mod, "_is_npu", False
+        with (
+            patch.object(lp_mod, "_is_cpu", False),
+            patch.object(lp_mod, "_is_npu", False),
         ):
             for dtype in (torch.bfloat16, torch.float16, torch.float32):
                 with self.subTest(dtype=dtype):
@@ -143,7 +144,9 @@ class TestLogitsProcessorDeferredSoftcap(CustomTestCase):
     def test_get_logits_defers_only_target_verify_when_enabled(self):
         hidden = torch.zeros(4, 16)
 
-        def _run_get_logits(lp: LogitsProcessor, logits: _FakeLogits, mode: ForwardMode):
+        def _run_get_logits(
+            lp: LogitsProcessor, logits: _FakeLogits, mode: ForwardMode
+        ):
             lp._gather_dp_attn_hidden_states = lambda h, m: (h, h)
             lp._compute_lm_head = lambda *args, **kwargs: logits
             fused_sentinel = object()

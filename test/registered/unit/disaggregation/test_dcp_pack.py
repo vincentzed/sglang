@@ -268,7 +268,9 @@ class TestTryDcpPack(CustomTestCase):
 
     def test_dcp_pack_skips_elided_zero_entries(self):
         self.assertEqual(
-            dcp_pack_buffer_bytes([256, 0, 256], page_size=64, max_tokens=16, dcp_size=2),
+            dcp_pack_buffer_bytes(
+                [256, 0, 256], page_size=64, max_tokens=16, dcp_size=2
+            ),
             2 * 8 * (4 + 4),
         )
         pack = torch.zeros(64, dtype=torch.uint8)

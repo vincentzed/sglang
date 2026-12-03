@@ -30,18 +30,15 @@ def _fused_rnn_head_gates_kernel(
 
     sp_row = sp_ptr + row * sp_s0
     hp_row = hp_ptr + row * hp_s0
-    gate_raw = (
-        tl.load(sp_row + cols, mask=mask, other=0.0).to(tl.float32)
-        + tl.load(hp_row + cols, mask=mask, other=0.0).to(tl.float32)
-    )
-    cand_raw = (
-        tl.load(sp_row + R + cols, mask=mask, other=0.0).to(tl.float32)
-        + tl.load(hp_row + R + cols, mask=mask, other=0.0).to(tl.float32)
-    )
-    out_raw = (
-        tl.load(sp_row + 2 * R + cols, mask=mask, other=0.0).to(tl.float32)
-        + tl.load(hp_row + 2 * R + cols, mask=mask, other=0.0).to(tl.float32)
-    )
+    gate_raw = tl.load(sp_row + cols, mask=mask, other=0.0).to(tl.float32) + tl.load(
+        hp_row + cols, mask=mask, other=0.0
+    ).to(tl.float32)
+    cand_raw = tl.load(sp_row + R + cols, mask=mask, other=0.0).to(
+        tl.float32
+    ) + tl.load(hp_row + R + cols, mask=mask, other=0.0).to(tl.float32)
+    out_raw = tl.load(sp_row + 2 * R + cols, mask=mask, other=0.0).to(
+        tl.float32
+    ) + tl.load(hp_row + 2 * R + cols, mask=mask, other=0.0).to(tl.float32)
 
     gate = tl.sigmoid(gate_raw)
     cand = libdevice.tanh(cand_raw)

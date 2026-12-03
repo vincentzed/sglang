@@ -141,8 +141,8 @@ class PixtralProcessor(BaseMultimodalProcessor):
         if self._mistral_common_image_encoder is not None:
             grids = []
             for image in mm_data.images:
-                cols, rows = (
-                    self._mistral_common_image_encoder._image_to_num_tokens(image)
+                cols, rows = self._mistral_common_image_encoder._image_to_num_tokens(
+                    image
                 )
                 grids.append((rows, cols))
             mm_data.images = self._fit_images_to_grids(mm_data.images, grids)

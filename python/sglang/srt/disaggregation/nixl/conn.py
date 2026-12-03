@@ -1677,9 +1677,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             has_active_src = any(item_len > 0 for item_len in self.kv_args.kv_item_lens)
             has_dst_only_elision = any(
                 src_len > 0 and dst_len == 0
-                for src_len, dst_len in zip(
-                    self.kv_args.kv_item_lens, dst_kv_item_lens
-                )
+                for src_len, dst_len in zip(self.kv_args.kv_item_lens, dst_kv_item_lens)
             )
             if not has_active_src or has_dst_only_elision:
                 # Either no active KV entries exist or the decode peer elided
@@ -2638,9 +2636,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         handles = []
         for seg in segments:
             num_layers = (
-                seg.num_entries
-                if seg.num_entries is not None
-                else seg.end - seg.start
+                seg.num_entries if seg.num_entries is not None else seg.end - seg.start
             )
             if num_layers == 0:
                 continue

@@ -38,17 +38,16 @@ from sglang.srt.layers.attention.vision import (
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.conv import Conv2dLayer
-from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     flashinfer_ar_fusion_applies,
 )
+from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
@@ -60,6 +59,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.models.mistral_large_4 import MistralLarge4ForCausalLM
+from sglang.srt.runtime_context import get_exec, get_parallel
 
 PATCH_MERGE = "patch_merge"
 
@@ -224,7 +224,11 @@ class PixtralForConditionalGeneration(nn.Module):
                     # TODO: Remove this if condition once the model is fixed
                     if "fake_quantizer.qscale_act" in trimmed_name:
                         continue
-                    for param_name, weight_name, shard_id in vision_stacked_params_mapping:
+                    for (
+                        param_name,
+                        weight_name,
+                        shard_id,
+                    ) in vision_stacked_params_mapping:
                         if weight_name in trimmed_name:
                             transformed_name = trimmed_name.replace(
                                 weight_name, param_name
@@ -1029,9 +1033,7 @@ class Transformer(nn.Module):
                     ),
                 )
             )
-        self._fuse_final_mlp_ar = (
-            bool(self.layers) and self.layers[-1]._fuse_mlp_ar_out
-        )
+        self._fuse_final_mlp_ar = bool(self.layers) and self.layers[-1]._fuse_mlp_ar_out
 
     def forward(
         self,

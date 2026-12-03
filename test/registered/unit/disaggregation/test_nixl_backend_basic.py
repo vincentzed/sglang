@@ -1731,12 +1731,8 @@ class TestNixlElidedSharedKV(CustomTestCase):
         )
         self.assertEqual(agent.prepped_calls, [])
         src_descs, dst_descs = agent.get_xfer_descs_calls
-        np.testing.assert_array_equal(
-            src_descs[0], [[0x1020, 32, 0], [0x3080, 128, 0]]
-        )
-        np.testing.assert_array_equal(
-            dst_descs[0], [[0x5040, 32, 0], [0x7100, 128, 0]]
-        )
+        np.testing.assert_array_equal(src_descs[0], [[0x1020, 32, 0], [0x3080, 128, 0]])
+        np.testing.assert_array_equal(dst_descs[0], [[0x5040, 32, 0], [0x7100, 128, 0]])
 
 
 if __name__ == "__main__":

@@ -153,9 +153,7 @@ class TestDSASharedKVElision(CustomTestCase):
         self.assertIsNotNone(flags)
         self.assertEqual(len(flags), 37)
         self.assertFalse(flags[0])  # layer 35 provider
-        expected_local_consumers = {
-            layer_id - 35 for layer_id in ML4_CONSUMER_LAYERS
-        }
+        expected_local_consumers = {layer_id - 35 for layer_id in ML4_CONSUMER_LAYERS}
         self.assertEqual(
             {i for i, f in enumerate(flags) if f}, expected_local_consumers
         )

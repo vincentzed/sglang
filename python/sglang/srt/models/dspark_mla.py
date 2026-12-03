@@ -22,11 +22,10 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 )
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     flashinfer_ar_fusion_applies,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
@@ -34,6 +33,7 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.rotary_embedding.rope_variant import (
@@ -213,7 +213,9 @@ class MistralDSparkMLAAttention(nn.Module):
         else:
             normed_latent = self.kv_a_layernorm(latent.contiguous())
         kv, _ = self.kv_b_proj(normed_latent)
-        return kv.view(-1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim), k_pe
+        return kv.view(
+            -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
+        ), k_pe
 
     def _project_kv_from_latent_pe(
         self, latent_pe: torch.Tensor

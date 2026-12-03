@@ -17,9 +17,9 @@ from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.models.dspark import RNNHead
 from sglang.srt.models.dspark_mla import (
-    MLADSparkModel,
     MistralDSparkMLADraftModel,
     MistralLarge4DSparkModel,
+    MLADSparkModel,
 )
 from sglang.srt.models.mistral_large_4 import MistralLarge4AttentionMLA
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -150,9 +150,7 @@ class TestMistralLarge4DPAttention(CustomTestCase):
                 "MultimemAllGatherer",
                 lambda **kwargs: SimpleNamespace(**kwargs),
             ),
-            patch.object(
-                dspark_mla_mod, "recommended_max_tokens", return_value=512
-            ),
+            patch.object(dspark_mla_mod, "recommended_max_tokens", return_value=512),
         ):
             return MistralLarge4DSparkModel(config)
 
@@ -296,9 +294,7 @@ class TestMistralLarge4DPAttention(CustomTestCase):
         model.markov_head.vocab_shard = (0, 8)
         local_raw = torch.randn(2, 8, dtype=torch.float32) * 10
         with (
-            patch.object(
-                dspark_mod, "project_through_lm_head", return_value=local_raw
-            ),
+            patch.object(dspark_mod, "project_through_lm_head", return_value=local_raw),
             patch.object(
                 dspark_mod,
                 "gather_and_crop_vocab",

@@ -16,11 +16,11 @@ from sglang.kernels.ops.attention.dsa.fp8_fused_writer_hip import (
     prepare_aiter_rope_caches,
 )
 from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
-from sglang.kernels.ops.attention.ssmax import ssmax_scale_head_gates
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
     fp8_indexer_topk,
     is_fp8_indexer_supported,
 )
+from sglang.kernels.ops.attention.ssmax import ssmax_scale_head_gates
 from sglang.kernels.ops.attention.topk_page_table import topk_page_table_transform_
 from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
     can_use_dsa_fused_store,
@@ -1364,9 +1364,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             out_cache_loc = out_cache_loc[:num_tokens]
 
         fuse_ssmax_in_q = (
-            self.skip_rope
-            and self.ssmax_scaling_s is not None
-            and not self.fp4_index_k
+            self.skip_rope and self.ssmax_scaling_s is not None and not self.fp4_index_k
         )
         if self.alt_stream is None or not enable_dual_stream:
             key, weights_raw = self._fused_k_weights(x)

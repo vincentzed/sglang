@@ -129,7 +129,9 @@ def test_quant_head_gate_ml4_nope_ssmax(n_heads, tokens, scale_fmt):
         torch.testing.assert_close(actual_w, expected_w, rtol=1e-2, atol=0.0)
         rel_diff = (actual_w - expected_w).abs()
         beyond = float((rel_diff > 2e-6 * expected_w.abs()).float().mean())
-        assert beyond <= 0.01, f"too many elements shifted by FMA rounding: {beyond:.4%}"
+        assert beyond <= 0.01, (
+            f"too many elements shifted by FMA rounding: {beyond:.4%}"
+        )
 
 
 @pytest.mark.skipif(

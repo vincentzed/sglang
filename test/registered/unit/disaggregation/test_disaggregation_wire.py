@@ -1504,7 +1504,10 @@ class TestQwen4StateWire(unittest.TestCase):
                 self.assertEqual(ret, 0)
                 writes.assert_called_once_with(
                     "decode",
-                    [(0x1000 + 64, 0x2000 + 128, 64), (0x1200 + 128, 0x2200 + 256, 128)],
+                    [
+                        (0x1000 + 64, 0x2000 + 128, 64),
+                        (0x1200 + 128, 0x2200 + 256, 128),
+                    ],
                 )
 
     def test_mooncake_dcp_skips_elided_shared_kv_layers(self):
@@ -1534,7 +1537,9 @@ class TestQwen4StateWire(unittest.TestCase):
             dst_keys=["d0", "d1", "d2"],
         )
         self.assertEqual(len(copies), 1)
-        self.assertEqual((copies[0].src, copies[0].dst, copies[0].token_bytes), ("s0", "d0", 16))
+        self.assertEqual(
+            (copies[0].src, copies[0].dst, copies[0].token_bytes), ("s0", "d0", 16)
+        )
 
     def test_dense_shape_keeps_positional_pairing_intact(self):
         """Both peers still publish one entry per layer, so pairing is unchanged.

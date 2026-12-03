@@ -31,9 +31,7 @@ def _assert_max_ulp(
     assert out.shape == ref.shape and out.dtype == ref.dtype
     of, rf = out.detach().float(), ref.detach().float()
     finite = torch.isfinite(of) & torch.isfinite(rf)
-    special = int(
-        (~finite & ~((of == rf) | (torch.isnan(of) & torch.isnan(rf)))).sum()
-    )
+    special = int((~finite & ~((of == rf) | (torch.isnan(of) & torch.isnan(rf)))).sum())
     assert special == 0, f"non-finite mismatches: {special}"
     if out.numel() == 0:
         return
@@ -114,7 +112,9 @@ class TestVisionRoPEInterleaved(CustomTestCase):
                     hd = heads * HEAD_DIM
                     if strided:
                         qkv = (
-                            torch.randn(tokens, 3 * hd, device=DEV, dtype=torch.bfloat16)
+                            torch.randn(
+                                tokens, 3 * hd, device=DEV, dtype=torch.bfloat16
+                            )
                             * 2
                         )
                         q = qkv[:, :hd].view(tokens, heads, HEAD_DIM)
@@ -123,13 +123,21 @@ class TestVisionRoPEInterleaved(CustomTestCase):
                     else:
                         q = (
                             torch.randn(
-                                tokens, heads, HEAD_DIM, device=DEV, dtype=torch.bfloat16
+                                tokens,
+                                heads,
+                                HEAD_DIM,
+                                device=DEV,
+                                dtype=torch.bfloat16,
                             )
                             * 2
                         )
                         k = (
                             torch.randn(
-                                tokens, heads, HEAD_DIM, device=DEV, dtype=torch.bfloat16
+                                tokens,
+                                heads,
+                                HEAD_DIM,
+                                device=DEV,
+                                dtype=torch.bfloat16,
                             )
                             * 2
                         )

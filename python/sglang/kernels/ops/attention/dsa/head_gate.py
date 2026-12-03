@@ -38,9 +38,7 @@ def _indexer_q_quant_head_gate_kernel(
     tl.store(Q8 + rows[:, None] * 128 + cols[None, :], quant, rows[:, None] < ROWS)
     tok = rows // HEADS
     head = rows % HEADS
-    gate = tl.load(
-        G + tok * GATE_STRIDE + head, rows < ROWS, other=0
-    ).to(tl.float32)
+    gate = tl.load(G + tok * GATE_STRIDE + head, rows < ROWS, other=0).to(tl.float32)
     if USE_SSMAX:
         lp = tl.load(LOG1P + tok * LOG1P_STRIDE, rows < ROWS, other=0).to(tl.float32)
         s = tl.load(SSMAX_S + head, rows < ROWS, other=0).to(tl.float32)

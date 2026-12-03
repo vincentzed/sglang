@@ -38,7 +38,9 @@ class TestMlaQkPrep(CustomTestCase):
                         .transpose(0, 1)
                     )
                     q_rope = (
-                        torch.randn(tokens, heads, rope, device=DEV, dtype=torch.bfloat16)
+                        torch.randn(
+                            tokens, heads, rope, device=DEV, dtype=torch.bfloat16
+                        )
                         * 2
                     )
                     sentinel = torch.full(

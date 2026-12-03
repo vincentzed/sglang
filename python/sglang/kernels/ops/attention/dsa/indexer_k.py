@@ -115,9 +115,7 @@ def fused_k_indexer_norm_rope_store(
 def _jit_k_indexer_norm_store_module(
     dtype: torch.dtype, page_size: int, hadamard: bool
 ):
-    args = make_cpp_args(
-        dtype, is_arch_support_pdl(), page_size, hadamard, False, True
-    )
+    args = make_cpp_args(dtype, is_arch_support_pdl(), page_size, hadamard, False, True)
     return load_jit(
         f"dpsk_v32_k_indexer_norm_store_p{page_size}"
         + ("_hadamard" if hadamard else ""),

@@ -34,9 +34,7 @@ def _assert_max_ulp(
     assert out.dtype == ref.dtype, f"dtype {out.dtype} != {ref.dtype}"
     of, rf = out.detach().float(), ref.detach().float()
     finite = torch.isfinite(of) & torch.isfinite(rf)
-    special = int(
-        (~finite & ~((of == rf) | (torch.isnan(of) & torch.isnan(rf)))).sum()
-    )
+    special = int((~finite & ~((of == rf) | (torch.isnan(of) & torch.isnan(rf)))).sum())
     assert special == 0, f"non-finite mismatches: {special}"
     if out.numel() == 0:
         return

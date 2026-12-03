@@ -397,9 +397,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         assert lerope_alpha.shape == (self.rotary_dim // 2,), lerope_alpha.shape
         assert not _is_npu, "LeRoPE does not rebuild the NPU cos/sin tables"
         device = self.cos_sin_cache.device
-        self.lerope_alpha = lerope_alpha.detach().to(
-            device=device, dtype=torch.float32
-        )
+        self.lerope_alpha = lerope_alpha.detach().to(device=device, dtype=torch.float32)
         with torch.no_grad():
             inv_freq = self._compute_inv_freq(self.scaling_factor).to(
                 device=device, dtype=torch.float32
