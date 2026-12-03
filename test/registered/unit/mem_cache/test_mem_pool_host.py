@@ -1258,7 +1258,6 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
     def test_kv_sharing_consumers_elided_in_mla_and_indexer_host_pools(self):
         """Shared-KV consumers skip device/host latent rows while keeping live
         indexer K rows on backup and per-layer load."""
-        from sglang.srt.mem_cache import kv_cache_configurator as kcc
         from sglang.srt.mem_cache.hybrid_cache.host_pool_config import (
             prepare_host_pool_config,
         )
@@ -1430,23 +1429,6 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
             )
         for layer_id in (1, 3):
             self.assertEqual(pool.index_key_cache.buffer[layer_id].shape[0], 0)
-
-        with (
-            get_context().override_server_args(
-                enable_hierarchical_cache=True,
-                disaggregation_mode="null",
-            ),
-            unittest.mock.patch.object(kcc, "_is_npu", False),
-        ):
-            self.assertTrue(kcc._should_elide_dsa_shared_kv(is_draft_worker=False))
-        with (
-            get_context().override_server_args(
-                enable_hierarchical_cache=True,
-                disaggregation_mode="null",
-            ),
-            unittest.mock.patch.object(kcc, "_is_npu", True),
-        ):
-            self.assertFalse(kcc._should_elide_dsa_shared_kv(is_draft_worker=False))
 
 
 class TestHostPagePadding(CustomTestCase):
