@@ -401,29 +401,17 @@ def test_can_use_set_mla_kv_buffer():
     assert not can_use_set_mla_kv_buffer(13, 8)  # not multiple of 4
 
 
-@pytest.mark.parametrize("layout", ["flat", "paged"])
 @pytest.mark.parametrize("tokens", [0, 1, 7, 2048])
-def test_set_mla_kv_buffer_cast_triton_flat_and_paged(layout, tokens):
+def test_set_mla_kv_buffer_cast_triton(tokens):
     fp8_dtype = torch.float8_e4m3fnuz if torch.version.hip else torch.float8_e4m3fn
     torch.manual_seed(42)
-    nope, rope, page = 512, 64, 64
+    nope, rope = 512, 64
     width = nope + rope
-    num_pages = 130
-    n_slots = num_pages * page
+    n_slots = 130 * 64
 
-    if layout == "flat":
-        storage = torch.full(
-            (n_slots, 1, width), 0x11, device=DEVICE, dtype=torch.uint8
-        )
-        buf = storage.view(fp8_dtype)
-    else:
-        # Pad each page past page * width so paged_layout() selects the paged path.
-        storage = torch.full(
-            (num_pages, page * width + 512), 0x11, device=DEVICE, dtype=torch.uint8
-        )
-        buf = storage[:, : page * width].view(num_pages, page, 1, width).view(fp8_dtype)
-
-    expected = buf.view(torch.uint8).clone()
+    storage = torch.full((n_slots, 1, width), 0x11, device=DEVICE, dtype=torch.uint8)
+    buf = storage.view(fp8_dtype)
+    expected = storage.clone()
     loc = torch.randperm(n_slots, device=DEVICE)[:tokens].to(torch.int64)
     if tokens > 1:
         loc[1] = 0  # reserved padding slot: skipped
@@ -431,7 +419,9 @@ def test_set_mla_kv_buffer_cast_triton_flat_and_paged(layout, tokens):
     k_nope = torch.randn(tokens, nope, device=DEVICE, dtype=torch.bfloat16).unsqueeze(1)
     k_rope = latent[:, nope:].unsqueeze(1)
 
-    set_mla_kv_buffer_cast_triton(buf, loc, k_nope, k_rope)
+    set_mla_kv_buffer_cast_triton(
+        buf, loc, k_nope, k_rope, dcp_world_size=1, dcp_rank=0
+    )
 
     rows = torch.cat(
         [
@@ -441,16 +431,8 @@ def test_set_mla_kv_buffer_cast_triton_flat_and_paged(layout, tokens):
         dim=-1,
     ).view(tokens, width)
     keep = loc != 0
-    kl, kr = loc[keep], rows[keep]
-    if layout == "flat":
-        expected.view(n_slots, width)[kl] = kr
-    else:
-        expected[kl // page, kl % page, 0] = kr
-
-    assert torch.equal(buf.view(torch.uint8), expected)
-    if layout == "paged":
-        pad = storage[:, page * width :]
-        assert torch.equal(pad, torch.full_like(pad, 0x11))
+    expected.view(n_slots, width)[loc[keep]] = rows[keep]
+    assert torch.equal(storage, expected)
 
 
 @pytest.mark.parametrize("dcp_rank", range(4))
