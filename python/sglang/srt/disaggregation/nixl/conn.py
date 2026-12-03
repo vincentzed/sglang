@@ -66,11 +66,11 @@ from sglang.srt.disaggregation.transport.base import (
 )
 from sglang.srt.disaggregation.utils import (
     align_window_tails,
+    allows_dst_elision,
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
-    allows_dst_elision,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     slice_dsa_tail_dst_ptrs_for_pp,

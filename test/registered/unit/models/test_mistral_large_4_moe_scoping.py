@@ -95,9 +95,7 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
         with (
             get_context().override_server_args(),
             patch.object(deepseek_v2_mod, "_is_cuda", True),
-            patch.object(
-                deepseek_v2_mod, "silu_and_mul_contig_post_quant", fused_mock
-            ),
+            patch.object(deepseek_v2_mod, "silu_and_mul_contig_post_quant", fused_mock),
             patch.object(
                 deepseek_v2_mod,
                 "create_per_token_group_quant_fp8_output_scale",
@@ -291,7 +289,9 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                     patch.object(deepseek_v2_mod, "_is_cuda", True),
                     patch.object(deepseek_v2_mod, "_use_aiter_gfx95", False),
                     patch.object(
-                        deepseek_v2_mod, "is_in_breakable_cuda_graph", return_value=False
+                        deepseek_v2_mod,
+                        "is_in_breakable_cuda_graph",
+                        return_value=False,
                     ),
                     patch.object(
                         deepseek_v2_mod,
@@ -307,9 +307,7 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                     ),
                     patch.object(torch.cuda, "stream", _fake_stream_ctx),
                 ):
-                    out = moe.forward_normal(
-                        torch.ones(4, 8), return_moe_output=True
-                    )
+                    out = moe.forward_normal(torch.ones(4, 8), return_moe_output=True)
 
                 self.assertEqual(shared_ran_in_alt, [is_ml4])
                 self.assertEqual(alt_stream.wait_stream.called, is_ml4)

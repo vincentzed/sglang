@@ -884,10 +884,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     def has_nvfp4_routed_experts(
         cls, config_or_quant_cfg: Any, quantization: Optional[str]
     ) -> bool:
-        return (
-            quantization == "modelopt_mixed"
-            and cls.routed_expert_quant_algos(config_or_quant_cfg) == {"NVFP4"}
-        )
+        return quantization == "modelopt_mixed" and cls.routed_expert_quant_algos(
+            config_or_quant_cfg
+        ) == {"NVFP4"}
 
     def can_fuse_shared_expert(self) -> bool:
         if any(

@@ -2157,7 +2157,11 @@ class DeepseekV2MoE(nn.Module):
             ModelOptNvFp4FusedMoEMethod,
         )
 
-        if not _is_cuda or not self._is_mistral_large_4 or self.routed_quant_stream is None:
+        if (
+            not _is_cuda
+            or not self._is_mistral_large_4
+            or self.routed_quant_stream is None
+        ):
             return False
         if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
             return False

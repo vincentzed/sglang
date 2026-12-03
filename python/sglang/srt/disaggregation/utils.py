@@ -1484,7 +1484,7 @@ def compute_mamba_state_slice_byte_blocks(
 
 
 def allows_dst_elision(
-    state_type: Optional["StateType"],
+    state_type: Optional[StateType],
     *,
     is_mla_backend: bool,
     is_hybrid_mla_backend: bool,
