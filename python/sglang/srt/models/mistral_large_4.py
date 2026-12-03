@@ -63,6 +63,7 @@ def kv_readers_are_nope(config: PretrainedConfig, layer_id: int) -> bool:
 
 class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     dcp_v_preproject = True
+    fuse_bmm_without_q_lora = True
 
     def __init__(
         self,

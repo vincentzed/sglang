@@ -190,6 +190,8 @@ class DeepseekMLAForwardMixin:
     # Apply W_UV to the DCP decode partials before the reduce (DSA layers only)
     dcp_v_preproject = False
     _dcp_v_weights: Optional[torch.Tensor] = None
+    # Deferred BMM+attention fusion for q_lora_rank=None layers.
+    fuse_bmm_without_q_lora = False
 
     def _prepare_dcp_v_weights(self, group):
         weights = group.all_gather(self.w_vc.contiguous(), dim=0)
@@ -562,8 +564,10 @@ class DeepseekMLAForwardMixin:
             is DeepseekMLAForwardMixin.run_mla_indexer
             else None
         )
-        fuse_bmm_attention = self._can_fuse_bmm_into_attention(forward_batch) and (
-            cp_overlap is None or cp_overlap.can_fuse_bmm
+        fuse_bmm_attention = (
+            (self.q_lora_rank is not None or self.fuse_bmm_without_q_lora)
+            and self._can_fuse_bmm_into_attention(forward_batch)
+            and (cp_overlap is None or cp_overlap.can_fuse_bmm)
         )
         # --dcp-replicate-q-proj: project full-head Q locally from pre-gathered
         # weights and skip the per-layer Q all-gather.
