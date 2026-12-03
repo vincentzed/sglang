@@ -148,8 +148,9 @@ from sglang.srt.layers.moe.utils import (
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
+    deepgemm_w8a8_block_fp8_linear_with_fallback,
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale,
     view_aiter_fused_rms_transposed_fp8_scale,
@@ -293,6 +294,33 @@ _enable_pcg_dsv2_dual_stream = (
 )
 
 
+def _silu_and_mul_fp8_quant(
+    gate_up: torch.Tensor, *, swiglu_limit: Optional[float]
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """silu(gate) * up as per-token-group-128 FP8 (q, scale) in DeepGEMM's scale layout."""
+    num_tokens, width = gate_up.shape
+    use_ue8m0 = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    q = gate_up.new_empty((num_tokens, width // 2), dtype=torch.float8_e4m3fn)
+    scale = create_per_token_group_quant_fp8_output_scale(
+        x_shape=(num_tokens, width // 2),
+        device=gate_up.device,
+        group_size=128,
+        column_major_scales=use_ue8m0,
+        scale_tma_aligned=use_ue8m0,
+        scale_ue8m0=use_ue8m0,
+    )
+    silu_and_mul_contig_post_quant(
+        input=gate_up,
+        output=q,
+        output_scale=scale,
+        quant_group_size=128,
+        scale_ue8m0=use_ue8m0,
+        transposed=use_ue8m0,
+        swiglu_limit=swiglu_limit,
+    )
+    return q, scale
+
+
 class DeepseekV2MLP(nn.Module):
     def __init__(
         self,
@@ -354,11 +382,6 @@ class DeepseekV2MLP(nn.Module):
         )
 
     def _resolve_can_fuse_silu_fp8_down(self) -> bool:
-        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
-        from sglang.srt.layers.quantization.fp8_utils import (
-            deepgemm_w8a8_block_fp8_linear_with_fallback,
-        )
-
         if (
             not _is_cuda
             or self.swiglu_limit is not None
@@ -399,6 +422,7 @@ class DeepseekV2MLP(nn.Module):
         ):
             return False
         n, k = weight.shape
+        # n % 64: DeepGEMM's N alignment (as in _compute_moe_quant_once_enabled);
         # SiluAndMulContigPostQuantKernel launches k / 8 threads/block (warp-aligned, <= 1024).
         if n % 64 != 0 or k % 256 != 0 or k > 8192:
             return False
@@ -470,28 +494,11 @@ class DeepseekV2MLP(nn.Module):
             and self.down_proj.weight.dtype == torch.uint8
             and hasattr(self.down_proj, "weight_scale_inv")
         ):
-            M, N = gate_up.shape
-            down_input_fp8 = gate_up.new_empty((M, N // 2), dtype=torch.float8_e4m3fn)
-            scale_block_size = 128
-            down_input_scale = create_per_token_group_quant_fp8_output_scale(
-                x_shape=(M, N // 2),
-                device=gate_up.device,
-                group_size=scale_block_size,
-                column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-            )
-            silu_and_mul_contig_post_quant(
-                input=gate_up,
-                output=down_input_fp8,
-                output_scale=down_input_scale,
-                quant_group_size=scale_block_size,
-                scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                transposed=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                swiglu_limit=float(self.swiglu_limit),
+            down_input_fp8, down_input_scale = _silu_and_mul_fp8_quant(
+                gate_up, swiglu_limit=float(self.swiglu_limit)
             )
             down_output = gate_up.new_empty(
-                (M, self.down_proj.output_size), dtype=torch.bfloat16
+                (gate_up.shape[0], self.down_proj.output_size), dtype=torch.bfloat16
             )
             deep_gemm_wrapper.gemm_nt_f8f8bf16(
                 (down_input_fp8, down_input_scale),
@@ -511,29 +518,9 @@ class DeepseekV2MLP(nn.Module):
             and gate_up.dtype == torch.bfloat16
             and gate_up.is_contiguous()
         ):
-            M, N = gate_up.shape
-            k = N // 2
-            use_ue8m0 = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-            down_input_fp8 = gate_up.new_empty((M, k), dtype=torch.float8_e4m3fn)
-            down_input_scale = create_per_token_group_quant_fp8_output_scale(
-                x_shape=(M, k),
-                device=gate_up.device,
-                group_size=128,
-                column_major_scales=use_ue8m0,
-                scale_tma_aligned=use_ue8m0,
-                scale_ue8m0=use_ue8m0,
-            )
-            silu_and_mul_contig_post_quant(
-                input=gate_up,
-                output=down_input_fp8,
-                output_scale=down_input_scale,
-                quant_group_size=128,
-                scale_ue8m0=use_ue8m0,
-                transposed=use_ue8m0,
-                swiglu_limit=None,
-            )
             x, _ = self.down_proj(
-                (down_input_fp8, down_input_scale), forward_batch=forward_batch
+                _silu_and_mul_fp8_quant(gate_up, swiglu_limit=None),
+                forward_batch=forward_batch,
             )
             return x
 
