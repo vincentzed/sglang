@@ -83,3 +83,39 @@ def cuda_event_us(fn, warmups: int, repeats: int, rounds: int) -> float:
         samples.append(start.elapsed_time(end) * 1000.0 / repeats)
     samples.sort()
     return samples[len(samples) // 2]
+
+
+def _ordered_bits(x: torch.Tensor) -> torch.Tensor:
+    """Bit patterns as integers ordered like the floats, so a difference counts ULPs."""
+    x = x.detach().contiguous()
+    if x.dtype in (torch.bfloat16, torch.float16):
+        bits = x.view(torch.int16).to(torch.int32)
+        mag, neg = bits & 0x7FFF, bits < 0
+    elif x.dtype == torch.float32:
+        bits = x.view(torch.int32).to(torch.int64)
+        mag, neg = bits & 0x7FFFFFFF, bits < 0
+    else:
+        raise TypeError(f"Unsupported dtype for ULP check: {x.dtype}")
+    return torch.where(neg, -mag, mag)
+
+
+def assert_max_ulp(
+    out: torch.Tensor, ref: torch.Tensor, max_ulp: int, atol: float = 0.0
+) -> None:
+    """Every finite element within ``max_ulp`` ULPs or ``atol``; non-finite ones equal."""
+    assert out.shape == ref.shape, f"shape {tuple(out.shape)} != {tuple(ref.shape)}"
+    assert out.dtype == ref.dtype, f"dtype {out.dtype} != {ref.dtype}"
+    of, rf = out.detach().float(), ref.detach().float()
+    finite = torch.isfinite(of) & torch.isfinite(rf)
+    special = int((~finite & ~((of == rf) | (torch.isnan(of) & torch.isnan(rf)))).sum())
+    assert special == 0, f"non-finite mismatches: {special}"
+    if out.numel() == 0:
+        return
+    ulps = (_ordered_bits(out) - _ordered_bits(ref)).abs()[finite]
+    absd = (of - rf).abs()[finite]
+    bad = int(((ulps > max_ulp) & (absd > atol)).sum())
+    worst = int(ulps.max()) if ulps.numel() else 0
+    assert bad == 0, (
+        f"exceeded {max_ulp} ULP (atol={atol}): {bad}/{ulps.numel()} elements, "
+        f"worst={worst} ULP, max_abs={float(absd.max()):.3e}"
+    )
