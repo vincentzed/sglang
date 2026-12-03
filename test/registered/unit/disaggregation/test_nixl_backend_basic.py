@@ -98,6 +98,7 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 mgr.transport = NixlTransport(agent=agent)
                 mgr.pp_size = mgr.state_tp_size = 1
                 mgr.is_mla_backend = False
+                mgr.is_hybrid_mla_backend = False
                 mgr._prepared_state_components = frozenset({0})
                 mgr._prepared_state_plans = {}
                 mgr._state_layout_rejections = {}
@@ -145,6 +146,7 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
             mgr, agent, state=[[10]], peers=("decode",), peer_state=[[20]]
         )
         mgr.is_mla_backend = False
+        mgr.is_hybrid_mla_backend = False
         mgr.pp_size = 1
         mgr.kv_args = SimpleNamespace(prefill_start_layer=0, kv_data_ptrs=[1])
 
@@ -170,6 +172,7 @@ class TestNixlDraftRingTransfer(CustomTestCase):
         mgr = object.__new__(NixlKVManager)
         mgr.agent = StagingFakeAgent()
         mgr.is_mla_backend = False
+        mgr.is_hybrid_mla_backend = False
         mgr.enable_unified_memory = False
         mgr.pp_size = 1
         mgr.attn_tp_size = 4
@@ -1023,6 +1026,7 @@ class TestNixlStaging(CustomTestCase):
         mgr.exchange_aux_item_lens = False
         mgr.attn_tp_size = 2
         mgr.is_mla_backend = False
+        mgr.is_hybrid_mla_backend = False
         mgr.kv_args = SimpleNamespace(
             gpu_id=1,
             engine_rank=1,
@@ -1483,6 +1487,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         self.agent = StagingFakeAgent()
         mgr.attn_tp_size = mgr.state_tp_size = mgr.pp_size = 1
         mgr.is_mla_backend = False
+        mgr.is_hybrid_mla_backend = False
         mgr.kv_args = SimpleNamespace(
             gpu_id=0,
             page_size=16,
