@@ -874,27 +874,16 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
 
     @classmethod
     def has_nvfp4_routed_experts(
-        cls, config_or_quant_cfg: Any, quantization: Optional[str]
+        cls, quant_cfg: Dict[str, Any], quantization: Optional[str]
     ) -> bool:
+        """Whether a modelopt_mixed quantization config quantizes every routed expert to NVFP4."""
         if quantization != "modelopt_mixed":
             return False
-        quant_cfg = config_or_quant_cfg
-        if not isinstance(quant_cfg, dict):
-            quant_cfg = getattr(config_or_quant_cfg, "quantization_config", None)
-            if not isinstance(quant_cfg, dict):
-                text_cfg = getattr(config_or_quant_cfg, "text_config", None)
-                quant_cfg = getattr(text_cfg, "quantization_config", None)
-        if not isinstance(quant_cfg, dict):
-            return False
         quantized_layers = quant_cfg.get("quantized_layers")
-        if not isinstance(quantized_layers, dict):
-            nested = quant_cfg.get("quantization")
-            quantized_layers = (
-                nested.get("quantized_layers") if isinstance(nested, dict) else None
-            )
-        if not isinstance(quantized_layers, dict):
-            return False
-        return _routed_expert_quant_algos(quantized_layers) == {"NVFP4"}
+        if quantized_layers is None:
+            # hf_quant_config.json nests the layer table under "quantization".
+            quantized_layers = quant_cfg.get("quantization", {}).get("quantized_layers")
+        return _routed_expert_quant_algos(quantized_layers or {}) == {"NVFP4"}
 
     def can_fuse_shared_expert(self) -> bool:
         if _excludes_shared_expert_body(self.exclude_modules):
