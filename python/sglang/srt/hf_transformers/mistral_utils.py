@@ -917,22 +917,14 @@ def to_mistral_common_response_format(response_format) -> Optional[dict]:
     }
 
 
-@lru_cache(maxsize=1)
-def _supported_mistral_common_reasoning_efforts() -> tuple[frozenset[str], list[str]]:
+def check_mistral_common_reasoning_effort(reasoning_effort) -> None:
     from mistral_common.protocol.instruct.request import ReasoningEffort
 
     supported = [e.value for e in ReasoningEffort]
-    return frozenset(supported), supported
-
-
-def check_mistral_common_reasoning_effort(reasoning_effort) -> None:
-    if reasoning_effort is None:
-        return
-    supported_set, supported_list = _supported_mistral_common_reasoning_efforts()
-    if reasoning_effort not in supported_set:
+    if reasoning_effort is not None and reasoning_effort not in supported:
         raise ValueError(
             f"reasoning_effort={reasoning_effort} is not supported by Mistral "
-            f"models. Supported values are: {supported_list}."
+            f"models. Supported values are: {supported}."
         )
 
 
