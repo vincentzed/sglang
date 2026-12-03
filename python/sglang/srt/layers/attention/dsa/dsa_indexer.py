@@ -1281,7 +1281,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                         self.k_norm.bias,
                         self.k_norm.variance_epsilon,
                         page_size,
-                        hadamard=self.fused_indexer_hadamard,
+                        hadamard=self.apply_hadamard and self.fused_indexer_hadamard,
                     )
                 return
             self._store_index_k_cache(
