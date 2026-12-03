@@ -56,6 +56,7 @@ from sglang.srt.managers.mm_utils import (
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.models.mistral_large_4 import MistralLarge4ForCausalLM
@@ -151,7 +152,7 @@ class PixtralForConditionalGeneration(nn.Module):
                 quant_config=kwargs.get("quant_config"),
             )
 
-        if hasattr(self.language_model, "prepare_context_parallel_metadata_for_dcp"):
+        if isinstance(self.language_model, DeepseekV2ForCausalLM):
             self.prepare_context_parallel_metadata_for_dcp = (
                 self.language_model.prepare_context_parallel_metadata_for_dcp
             )
@@ -361,7 +362,7 @@ class PixtralForConditionalGeneration(nn.Module):
     def routed_experts_weights_of_layer(self):
         return (
             self.language_model.routed_experts_weights_of_layer
-            if hasattr(self.language_model, "routed_experts_weights_of_layer")
+            if isinstance(self.language_model, DeepseekV2ForCausalLM)
             else {}
         )
 
@@ -848,10 +849,7 @@ def precompute_freqs_cis_2d(
     width: int,
     theta: float,
 ) -> torch.Tensor:
-    """
-    freqs_cis: 2D complex tensor of shape (height, width, dim // 2)
-        to be indexed by (height, width) position tuples
-    """
+    """Complex [height, width, dim // 2] table indexed by (row, col) patch position."""
     cos_2d, sin_2d = precompute_cos_sin_2d(dim, height, width, theta)
     return torch.complex(cos_2d, sin_2d)
 

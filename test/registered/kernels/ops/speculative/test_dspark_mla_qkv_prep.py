@@ -1,9 +1,5 @@
-"""Correctness tests for DSpark MLA Q/K/V prep and strided RMSNorm Triton kernels.
-
-Note: fused_dspark_mla_qkv_prep requires power-of-two qk_nope_head_dim,
-qk_rope_head_dim, and head_dim = qk_nope_head_dim + qk_rope_head_dim, so
-Mistral Large 4's head_dim=192 (128 + 64) declines it at the call site.
-"""
+"""DSpark MLA Q/K/V prep and strided RMSNorm Triton kernels against eager PyTorch.
+The prep kernel needs power-of-two head dims; Mistral Large 4 (128 + 64) skips it."""
 
 import unittest
 

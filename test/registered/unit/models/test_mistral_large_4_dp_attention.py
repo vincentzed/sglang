@@ -1,6 +1,5 @@
 """Unit tests for Mistral Large 4 DP attention (SSMax head sharding & DSpark draft)."""
 
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -157,9 +156,8 @@ class TestMistralLarge4DPAttention(CustomTestCase):
     def test_dspark_disables_fc_gatherer_and_ar_fusion_under_hybrid_dp_draft_context(
         self,
     ):
-        # Inside draft_tp_context for TP4/DP2 (attn_tp=2), patch_tensor_parallel_group
-        # sets attn_dp_size=1 (so parallel.attn_dp_enabled is False) and tp_size=2,
-        # while is_dp_attention_enabled() remains True.
+        # draft_tp_context at TP4/DP2 turns attn DP off and sets tp_size=2, while
+        # is_dp_attention_enabled() stays True.
         draft_ctx_parallel = SimpleNamespace(
             attn_dp_enabled=False,
             attn_cp_size=1,
@@ -207,7 +205,7 @@ class TestMistralLarge4DPAttention(CustomTestCase):
             tp_size=2, tp_rank=0, attn_dp_enabled=False, attn_cp_size=1
         )
         with (
-            patch.dict(os.environ, {"SGLANG_OPT_DFLASH_TP_AUX_FC": "1"}),
+            envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(True),
             patch("sglang.srt.models.dflash.get_parallel", return_value=parallel),
         ):
             self.assertIsNone(DFlashDraftModel._resolve_fc_tp_columns(stub))

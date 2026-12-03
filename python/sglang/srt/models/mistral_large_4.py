@@ -414,9 +414,7 @@ class MistralLarge4Model(DeepseekV2Model):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
         prev_ssmax_cache = forward_batch.ssmax_log1p_positions
-        if self.config.ssmax_scaling or getattr(
-            self.config, "indexer_ssmax_scaling", False
-        ):
+        if self.config.ssmax_scaling or self.config.indexer_ssmax_scaling:
             forward_batch.ssmax_log1p_positions = (
                 positions,
                 torch.log1p(positions.to(torch.float32)),

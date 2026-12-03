@@ -180,7 +180,7 @@ def handle_moe_kernel_config(server_args: Any):
 def _has_modelopt_mixed_nvfp4_experts(model_config: Any, quantization: Any) -> bool:
     if quantization != "modelopt_mixed":
         return False
-    hf_config = getattr(model_config, "hf_config", None)
+    hf_config = model_config.hf_config
     quant_cfg = getattr(hf_config, "quantization_config", None)
     if not isinstance(quant_cfg, dict):
         text_cfg = getattr(hf_config, "text_config", None)

@@ -5835,12 +5835,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
     def _mla_buffer_info(self):
         info = super()._mla_buffer_info()
-        skip_kv_layers = getattr(self, "skip_kv_layers", None)
-        if (
-            not skip_kv_layers
-            or not any(skip_kv_layers)
-            or not isinstance(info.buffers, tuple)
-        ):
+        skip_kv_layers = self.skip_kv_layers
+        if not any(skip_kv_layers) or not isinstance(info.buffers, tuple):
             return info
         active_positions = [
             pos

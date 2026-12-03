@@ -1101,6 +1101,7 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
         pool = object.__new__(DSATokenToKVPool)
         pool.__dict__.update(
             layer_num=5,
+            skip_kv_layers=[False] * 5,
             device="cpu",
             layer_shard_enabled=False,
             store_dtype=torch.bfloat16,

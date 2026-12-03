@@ -1680,9 +1680,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 for src_len, dst_len in zip(self.kv_args.kv_item_lens, dst_kv_item_lens)
             )
             if not has_active_src or has_dst_only_elision:
-                # Either no active KV entries exist or the decode peer elided
-                # entries that our shared src dlist carries; fall back to
-                # _send_kvcache_generic for per-peer elision filtering.
+                # The shared src dlist cannot skip a peer's elided entries, so
+                # _send_kvcache_generic sends this peer.
                 return
             # Build the shared src dlist on the first equal-TP/MLA peer; later
             # peers reuse it. Skipped entirely on heterogeneous-TP-only setups.
@@ -2504,15 +2503,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 create_msg="KVSender failed to create prepped transfer",
                 post_msg="KVSender failed to post prepped transfer",
             )
-        info = getattr(self, "decode_kv_args_table", {}).get(peer_name)
+        info = self.decode_kv_args_table.get(peer_name)
         return self._send_kvcache_generic(
             peer_name=peer_name,
             item_lens=self.kv_args.kv_item_lens,
             prefill_data_indices=prefill_kv_indices,
             dst_data_indices=dst_kv_indices,
-            src_layer_ids=getattr(self.kv_args, "kv_layer_ids", None),
-            dst_layer_ids=getattr(info, "dst_kv_layer_ids", None) if info else None,
-            dst_item_lens=getattr(info, "dst_kv_item_lens", None) if info else None,
+            src_layer_ids=self.kv_args.kv_layer_ids,
+            dst_layer_ids=info.dst_kv_layer_ids if info is not None else None,
+            dst_item_lens=info.dst_kv_item_lens if info is not None else None,
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[peer_name].keys.kv,
         )

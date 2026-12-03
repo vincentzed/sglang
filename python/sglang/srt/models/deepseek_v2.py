@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager, nullcontext
-from functools import cached_property
+from functools import cached_property, partial
 from typing import (
     Any,
     Callable,
@@ -350,7 +350,7 @@ class DeepseekV2MLP(nn.Module):
         self._can_fuse_silu_fp8_down: Optional[bool] = None
 
     def _resolve_can_fuse_silu_fp8_down(self) -> bool:
-        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
         from sglang.srt.layers.quantization.fp8_utils import (
             deepgemm_w8a8_block_fp8_linear_with_fallback,
         )
@@ -363,9 +363,12 @@ class DeepseekV2MLP(nn.Module):
             or get_exec().deterministic.enable_deterministic_inference
         ):
             return False
-        qm = getattr(self.down_proj, "quant_method", None)
+        qm = self.down_proj.quant_method
         if not isinstance(qm, Fp8LinearMethod):
             return False
+        block_linear = qm.w8a8_block_fp8_linear
+        if isinstance(block_linear, partial):
+            block_linear = block_linear.func
         if (
             not qm.block_quant
             or qm.use_mxfp8
@@ -375,22 +378,20 @@ class DeepseekV2MLP(nn.Module):
             or not self.down_proj.input_is_parallel
             or (
                 not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
-                and getattr(qm.quant_config, "scale_fmt", None) == "ue8m0"
+                and isinstance(qm.quant_config, Fp8Config)
+                and qm.quant_config.scale_fmt == "ue8m0"
             )
-            or getattr(qm.w8a8_block_fp8_linear, "func", qm.w8a8_block_fp8_linear)
-            is not deepgemm_w8a8_block_fp8_linear_with_fallback
+            or block_linear is not deepgemm_w8a8_block_fp8_linear_with_fallback
         ):
             return False
-        weight = getattr(self.down_proj, "weight", None)
+        weight = self.down_proj.weight
         if (
-            weight is None
-            or weight.ndim != 2
+            weight.ndim != 2
             or weight.dtype != torch.float8_e4m3fn
             or not weight.is_cuda
             or not weight.is_contiguous()
             or weight.data_ptr() % 16 != 0
-            or not hasattr(self.down_proj, "weight_scale_inv")
-            or getattr(self.down_proj, "bias", None) is not None
+            or self.down_proj.bias is not None
         ):
             return False
         n, k = weight.shape
@@ -876,7 +877,7 @@ class DeepseekV2MoE(nn.Module):
             uses_expert_location=uses_expert_location,
             enable_qwen35_fp8_deferred_finalize=(
                 envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
-                and getattr(config, "model_type", None) == "mistral_large_4"
+                and config.model_type == "mistral_large_4"
             ),
         )
 
@@ -896,10 +897,7 @@ class DeepseekV2MoE(nn.Module):
             )
         else:
             # Default: grouped noaux_tc top-k. Covers V3/V3.2/GLM-5/Glm4MoeLite.
-            # Unbiased single-group routing (e.g. Mistral Large 4: n_group=1,
-            # topk_group=1, correction_bias=None) is equivalent to plain top-k,
-            # unlocking TRT-LLM bypassed routing, deferred finalize, and
-            # dual-stream CUDA-graph shared-expert overlap.
+            # One group, no correction bias (Mistral Large 4) is plain top-k.
             use_grouped_topk = not (
                 config.n_group == 1
                 and config.topk_group == 1
@@ -2169,7 +2167,7 @@ class DeepseekV2MoE(nn.Module):
             return False
         if getattr(experts, "trtllm_padded_hidden_size", None) is not None:
             return False
-        if getattr(experts, "_mega_moe_nvfp4", False):
+        if experts._mega_moe_nvfp4:
             return False
         if getattr(experts, "w13_input_scale_quant", None) is None:
             return False
@@ -3379,7 +3377,7 @@ class DeepseekV2Model(nn.Module):
         )
         if self.routed_quant_stream is not None:
             for layer in self.layers[self.start_layer : self.end_layer]:
-                mlp = getattr(layer, "mlp", None)
+                mlp = layer.mlp
                 if isinstance(mlp, DeepseekV2MoE) and mlp.routed_quant_stream is None:
                     mlp.routed_quant_stream = self.routed_quant_stream
 

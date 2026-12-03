@@ -1254,13 +1254,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> None:
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
+        pool = get_token_to_kv_pool()
+        page_size = pool.index_page_size
+        if hasattr(pool, "invalidate_index_buffer_for_layer"):
+            pool.invalidate_index_buffer_for_layer(layer_id)
+        if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
+            return
         if self.skip_rope:
-            pool = get_token_to_kv_pool()
-            page_size = pool.index_page_size
-            if hasattr(pool, "invalidate_index_buffer_for_layer"):
-                pool.invalidate_index_buffer_for_layer(layer_id)
-            if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
-                return
             if (
                 not _is_fp8_fnuz
                 and not self.fp4_index_k
@@ -1291,12 +1291,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 act_quant=act_quant,
                 out_cache_loc=out_cache_loc,
             )
-            return
-        pool = get_token_to_kv_pool()
-        page_size = pool.index_page_size
-        if hasattr(pool, "invalidate_index_buffer_for_layer"):
-            pool.invalidate_index_buffer_for_layer(layer_id)
-        if hasattr(pool, "_is_layer_owned") and not pool._is_layer_owned(layer_id):
             return
         if (
             not _is_fp8_fnuz

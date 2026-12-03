@@ -101,11 +101,10 @@ def fused_dspark_mla_qkv_prep(
     v_head_dim: int,
     is_neox_style: bool,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
-    """Fuse RoPE, k_pe head broadcast, Q/K concat, and V padding in one Triton launch.
+    """RoPE, k_pe head broadcast, Q/K concat and V zero-pad in one Triton launch.
 
-    - ``q_in``: optional ``[T, H, NOPE + ROPE]`` (stride(-1) == 1)
-    - ``kv_in``: ``[T, H, NOPE + V]`` (stride(-1) == 1)
-    - ``k_pe_in``: ``[T, ROPE]`` (stride(-1) == 1)
+    q_in [T, H, NOPE + ROPE] (optional), kv_in [T, H, NOPE + V] and k_pe_in [T, ROPE]
+    need stride(-1) == 1; NOPE, ROPE and NOPE + ROPE must be powers of two.
     """
     num_tokens, num_heads, _ = kv_in.shape
     head_dim = qk_nope_head_dim + qk_rope_head_dim

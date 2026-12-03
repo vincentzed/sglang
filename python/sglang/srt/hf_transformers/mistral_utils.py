@@ -917,9 +917,6 @@ def to_mistral_common_response_format(response_format) -> Optional[dict]:
     }
 
 
-_UNSET_DEFAULT_EFFORT = object()
-
-
 @lru_cache(maxsize=1)
 def _supported_mistral_common_reasoning_efforts() -> tuple[frozenset[str], list[str]]:
     from mistral_common.protocol.instruct.request import ReasoningEffort
@@ -941,11 +938,6 @@ def check_mistral_common_reasoning_effort(reasoning_effort) -> None:
 
 def mistral_common_default_reasoning_effort(tokenizer) -> Optional[str]:
     """The effort mistral-common renders when a request leaves it unset."""
-    cached = getattr(
-        tokenizer, "_cached_mistral_default_reasoning_effort", _UNSET_DEFAULT_EFFORT
-    )
-    if cached is not _UNSET_DEFAULT_EFFORT:
-        return cached
     instruct = getattr(
         getattr(tokenizer, "tokenizer", None), "instruct_tokenizer", None
     )
@@ -954,12 +946,7 @@ def mistral_common_default_reasoning_effort(tokenizer) -> Optional[str]:
     )
     default = getattr(getattr(builder, "reasoning_effort", None), "default", None)
     default = getattr(default, "value", default)
-    result = default if isinstance(default, str) else None
-    try:
-        setattr(tokenizer, "_cached_mistral_default_reasoning_effort", result)
-    except (AttributeError, TypeError):
-        pass
-    return result
+    return default if isinstance(default, str) else None
 
 
 def mistral_template_renders_null_effort(

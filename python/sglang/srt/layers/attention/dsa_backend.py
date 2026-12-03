@@ -4843,7 +4843,7 @@ class DeepseekSparseAttnBackend(
                 q_rope,
                 layer.tp_q_head_num,
                 pad_heads=not use_prims_ts,
-                zero_q_rope=getattr(layer, "is_nope_layer", False),
+                zero_q_rope=layer.is_nope_layer,
             )
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)

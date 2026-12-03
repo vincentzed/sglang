@@ -1444,9 +1444,8 @@ class TestQwen4StateWire(unittest.TestCase):
                     )
 
     def test_mla_shared_kv_elision_accepted_by_stride_check_and_send(self):
-        """An MLA shared-KV consumer layer elided on either or both peers must
-        pass _state_stride_mismatch(state_type=None) and be skipped by
-        send_kvcache, while a real stride disagreement is still rejected."""
+        """A shared-KV consumer elided on either peer passes the stride check and
+        moves no bytes; a real stride mismatch is still rejected."""
         for src_lens, dst_lens, expect_ok in (
             ([64, 0, 128], [64, 0, 128], True),
             ([64, 0, 128], [64, 64, 128], True),

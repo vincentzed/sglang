@@ -122,6 +122,8 @@ class RadixAttention(nn.Module):
         self.pos_encoding_mode = pos_encoding_mode
         self.logit_capping_method = logit_capping_method
         self.xai_temperature_len = -1
+        # MLA layer without RoPE dims: its q_rope is all zeros (set by the model).
+        self.is_nope_layer = False
 
     @property
     def graph_layer_id(self) -> int:

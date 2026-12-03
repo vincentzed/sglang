@@ -1730,15 +1730,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                 host_backed_kv_count = len(dst_kv_ptrs) - num_draft_entries
             dst_device_entries = set(range(host_backed_kv_count, len(dst_kv_ptrs)))
-        if dst_kv_item_lens is None:
-            peer_info = getattr(self, "decode_kv_args_table", {}).get(
-                mooncake_session_id
-            )
-            dst_kv_item_lens = (
-                getattr(peer_info, "dst_kv_item_lens", None) or None
-                if peer_info is not None
-                else None
-            )
         return self._send_kvcache_generic(
             mooncake_session_id=mooncake_session_id,
             item_lens=self.kv_args.kv_item_lens,

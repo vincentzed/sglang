@@ -34,8 +34,9 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
@@ -154,12 +155,17 @@ class MistralDSparkMLAAttention(nn.Module):
 
     def build_merged_q_kv_a_weight(self) -> None:
         """Pack [q_proj; kv_a_proj_with_mqa] into one contiguous weight for a single GEMM."""
-        qw = getattr(self.q_proj, "weight", None)
-        kw = getattr(self.kv_a_proj_with_mqa, "weight", None)
+        self._q_kv_a_weight = None
+        if not (
+            isinstance(self.q_proj.quant_method, UnquantizedLinearMethod)
+            and isinstance(
+                self.kv_a_proj_with_mqa.quant_method, UnquantizedLinearMethod
+            )
+        ):
+            return
+        qw, kw = self.q_proj.weight, self.kv_a_proj_with_mqa.weight
         if (
-            isinstance(qw, torch.Tensor)
-            and isinstance(kw, torch.Tensor)
-            and self.q_proj.bias is None
+            self.q_proj.bias is None
             and self.kv_a_proj_with_mqa.bias is None
             and qw.dtype == kw.dtype
             and qw.dtype in (torch.bfloat16, torch.float16)
@@ -171,8 +177,6 @@ class MistralDSparkMLAAttention(nn.Module):
             self.q_proj.weight.data = merged[: self.q_size]
             self.kv_a_proj_with_mqa.weight.data = merged[self.q_size :]
             self._q_kv_a_weight = merged
-        else:
-            self._q_kv_a_weight = None
 
     def project_q(self, hidden_states: torch.Tensor) -> torch.Tensor:
         q, _ = self.q_proj(hidden_states)
@@ -183,8 +187,7 @@ class MistralDSparkMLAAttention(nn.Module):
         return (
             tensor.is_cuda
             and not torch.compiler.is_compiling()
-            and rotary is not None
-            and hasattr(rotary, "cos_sin_cache")
+            and isinstance(rotary, RotaryEmbedding)
             and rotary.cos_sin_cache.device == tensor.device
             and rotary.cos_sin_cache.stride(-1) == 1
             and self.qk_nope_head_dim > 0
@@ -414,11 +417,13 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
         for layer in self.layers:
             attn = layer.self_attn
             proj = attn.kv_a_proj_with_mqa
-            w = getattr(proj, "weight", None)
+            if not isinstance(proj.quant_method, UnquantizedLinearMethod):
+                self._stacked_kv_a_weight = None
+                return
+            w = proj.weight
             w_dim = attn.kv_lora_rank + attn.qk_rope_head_dim
             if (
-                not isinstance(w, torch.Tensor)
-                or proj.bias is not None
+                proj.bias is not None
                 or w.dtype not in (torch.bfloat16, torch.float16)
                 or w.shape != (w_dim, attn.hidden_size)
                 or (width is not None and w_dim != width)
@@ -681,8 +686,8 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
         super().attach_shared_modules(embed_tokens=embed_tokens, lm_head=lm_head)
-        target_dtype = getattr(getattr(embed_tokens, "weight", None), "dtype", None)
-        if target_dtype is not None and self.mask_embedding.dtype != target_dtype:
+        target_dtype = embed_tokens.weight.dtype
+        if self.mask_embedding.dtype != target_dtype:
             self.mask_embedding.data = self.mask_embedding.data.to(dtype=target_dtype)
 
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
