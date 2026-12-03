@@ -74,21 +74,14 @@ def mega_moe_needs_token_budget(
 ) -> bool:
     # NVFP4 experts are repacked into the mega layout at load: no fallback.
     mixed_nvfp4 = False
-    if quantization == "modelopt_mixed" and isinstance(hf_quant_config, dict):
-        quantized_layers = hf_quant_config.get("quantized_layers")
-        if not isinstance(quantized_layers, dict):
-            nested = hf_quant_config.get("quantization")
-            quantized_layers = (
-                nested.get("quantized_layers") if isinstance(nested, dict) else None
-            )
-        if isinstance(quantized_layers, dict):
-            mixed_nvfp4 = any(
-                ".experts" in name
-                and "shared_expert" not in name
-                and isinstance(info, dict)
-                and "FP4" in str(info.get("quant_algo", "")).upper()
-                for name, info in quantized_layers.items()
-            )
+    if quantization == "modelopt_mixed":
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptMixedPrecisionConfig,
+        )
+
+        mixed_nvfp4 = ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts(
+            hf_quant_config, quantization
+        )
     nvfp4_experts = (
         quantization in ("modelopt_fp4", "minimax_m3_nvfp4")
         or mixed_nvfp4

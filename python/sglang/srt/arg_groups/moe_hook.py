@@ -180,27 +180,13 @@ def handle_moe_kernel_config(server_args: Any):
 def _has_modelopt_mixed_nvfp4_experts(model_config: Any, quantization: Any) -> bool:
     if quantization != "modelopt_mixed":
         return False
-    hf_config = model_config.hf_config
-    quant_cfg = getattr(hf_config, "quantization_config", None)
-    if not isinstance(quant_cfg, dict):
-        text_cfg = getattr(hf_config, "text_config", None)
-        quant_cfg = getattr(text_cfg, "quantization_config", None)
-    if not isinstance(quant_cfg, dict):
-        return False
-    quantized_layers = quant_cfg.get("quantized_layers")
-    if not isinstance(quantized_layers, dict):
-        nested = quant_cfg.get("quantization")
-        quantized_layers = (
-            nested.get("quantized_layers") if isinstance(nested, dict) else None
-        )
-    if not isinstance(quantized_layers, dict):
-        return False
-    routed_algos = {
-        str(info.get("quant_algo", "")).upper()
-        for name, info in quantized_layers.items()
-        if ".experts" in name and "shared_expert" not in name and isinstance(info, dict)
-    }
-    return routed_algos == {"NVFP4"}
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptMixedPrecisionConfig,
+    )
+
+    return ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts(
+        model_config.hf_config, quantization
+    )
 
 
 def handle_flashinfer_a2a_dispatch_type(server_args: Any):

@@ -852,6 +852,43 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     def get_min_capability(cls) -> int:
         return ModelOptFp4Config.get_min_capability()
 
+    @classmethod
+    def routed_expert_quant_algos(cls, config_or_quant_cfg: Any) -> set[str]:
+        """Uppercase quant_algo names for routed MoE experts in a modelopt_mixed config."""
+        quant_cfg = config_or_quant_cfg
+        if not isinstance(quant_cfg, dict):
+            quant_cfg = getattr(config_or_quant_cfg, "quantization_config", None)
+            if not isinstance(quant_cfg, dict):
+                text_cfg = getattr(config_or_quant_cfg, "text_config", None)
+                quant_cfg = getattr(text_cfg, "quantization_config", None)
+        if not isinstance(quant_cfg, dict):
+            return set()
+        quantized_layers = quant_cfg.get("quantized_layers")
+        if not isinstance(quantized_layers, dict):
+            nested = quant_cfg.get("quantization")
+            quantized_layers = (
+                nested.get("quantized_layers") if isinstance(nested, dict) else None
+            )
+        if not isinstance(quantized_layers, dict):
+            return set()
+        return {
+            str(info["quant_algo"]).upper()
+            for name, info in quantized_layers.items()
+            if ".experts" in name
+            and "shared_expert" not in name
+            and isinstance(info, dict)
+            and info.get("quant_algo")
+        }
+
+    @classmethod
+    def has_nvfp4_routed_experts(
+        cls, config_or_quant_cfg: Any, quantization: Optional[str]
+    ) -> bool:
+        return (
+            quantization == "modelopt_mixed"
+            and cls.routed_expert_quant_algos(config_or_quant_cfg) == {"NVFP4"}
+        )
+
     def can_fuse_shared_expert(self) -> bool:
         if any(
             "shared_expert" in name and "shared_expert_gate" not in name
@@ -863,11 +900,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             for name, info in self.quantized_layers.items()
             if "shared_expert" in name and "shared_expert_gate" not in name
         }
-        routed_algos = {
-            info["quant_algo"].upper()
-            for name, info in self.quantized_layers.items()
-            if ".experts" in name and "shared_expert" not in name
-        }
+        routed_algos = self.routed_expert_quant_algos(
+            {"quantized_layers": self.quantized_layers}
+        )
         return not (shared_algos and routed_algos and shared_algos != routed_algos)
 
     @classmethod
