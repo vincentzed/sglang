@@ -78,6 +78,7 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
+    first_kv_item_len,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
@@ -4166,10 +4167,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Note(shangming): No need to add pp rank here since decode pp size should be equal to prefill pp size or 1
         tp_rank = self.kv_args.engine_rank
         # Some pools have no full-token contiguous KV (kv_item_lens empty)
-        # and ship per-pool instead, so report 0. Skip 0-row elided entries.
-        kv_item_len = next(
-            (item_len for item_len in self.kv_args.kv_item_lens if item_len > 0), 0
-        )
+        # and ship per-pool instead, so report 0.
+        kv_item_len = first_kv_item_len(self.kv_args.kv_item_lens)
         dst_tp_rank = str(tp_rank).encode("ascii")
         dst_attn_tp_size = str(self.attn_tp_size).encode("ascii")
         dst_kv_item_len = str(kv_item_len).encode("ascii")

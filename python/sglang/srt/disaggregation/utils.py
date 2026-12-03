@@ -1483,6 +1483,11 @@ def compute_mamba_state_slice_byte_blocks(
     return blocks
 
 
+def first_kv_item_len(kv_item_lens: Sequence[int]) -> int:
+    """The first non-elided (non-zero) item length, or 0 when there is none."""
+    return next((item_len for item_len in kv_item_lens if item_len > 0), 0)
+
+
 def allows_dst_elision(
     state_type: Optional[StateType],
     *,

@@ -71,6 +71,7 @@ from sglang.srt.disaggregation.utils import (
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
+    first_kv_item_len,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     slice_dsa_tail_dst_ptrs_for_pp,
@@ -3891,9 +3892,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             packed_staging_base_ptr = b""
             staging_total_size_str = b""
         if self.kv_args.kv_item_lens:
-            dst_kv_item_len = next(
-                (item_len for item_len in self.kv_args.kv_item_lens if item_len > 0), 0
-            )
+            dst_kv_item_len = first_kv_item_len(self.kv_args.kv_item_lens)
             dst_num_slots = num_kv_slots(
                 self.kv_args.kv_data_lens, self.kv_args.kv_item_lens
             )
