@@ -18,7 +18,6 @@ Provides rule-based detection of reasoning mode, reasoning parser, and tool-call
 parser from chat templates and tokenizer vocabularies.
 """
 
-import functools
 import logging
 import os
 import re
@@ -93,15 +92,12 @@ class _GenerationTagExtension(jinja2.ext.Extension):
         return jinja2.nodes.Scope(body).set_lineno(lineno)
 
 
-_PARSE_JINJA_ENV = jinja2.Environment(
-    extensions=[jinja2.ext.loopcontrols, _GenerationTagExtension]
-)
-
-
-@functools.lru_cache(maxsize=64)
 def _parse_template(template: str) -> Optional[jinja2.nodes.Template]:
     try:
-        return _PARSE_JINJA_ENV.parse(template)
+        env = jinja2.Environment(
+            extensions=[jinja2.ext.loopcontrols, _GenerationTagExtension]
+        )
+        return env.parse(template)
     except Exception:
         # Malformed or pathologically nested templates must not abort startup.
         return None
