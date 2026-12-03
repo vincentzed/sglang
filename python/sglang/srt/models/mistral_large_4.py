@@ -52,6 +52,15 @@ def layer_flag(config: PretrainedConfig, name: str, layer_id: int) -> bool:
     return flags is not None and bool(flags[layer_id])
 
 
+def kv_readers_are_nope(config: PretrainedConfig, layer_id: int) -> bool:
+    # A provider's consumers attend through its attn_mqa, so all of them count.
+    return all(
+        layer_flag(config, "nope_layer_flags", reader)
+        for reader, source in enumerate(kv_source_layer_ids(config))
+        if source == layer_id
+    )
+
+
 class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     dcp_v_preproject = True
 
@@ -80,13 +89,13 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             quant_config=quant_config,
             prefix=prefix,
             skip_rope=skip_rope or not has_rope,
+            is_nope_layer=not has_rope and kv_readers_are_nope(config, layer_id),
             **kwargs,
         )
         self.has_rope = has_rope
         self.kv_source_layer_id = kv_source_layer_ids(config)[layer_id]
         if not has_rope:
             self._build_nope_projections(quant_config=quant_config, prefix=prefix)
-            self.attn_mqa.is_nope_layer = True
         if self.kv_source_layer_id != layer_id:
             self.kv_a_proj_with_mqa = None
             self.kv_a_layernorm = None
@@ -419,8 +428,6 @@ class MistralLarge4Model(DeepseekV2Model):
             provider = self.layers[source].self_attn
             # Graph capture indexes attention modules by layer_id, so a consumer
             # must hold the provider's modules rather than equal copies.
-            if attn.has_rope != provider.has_rope:
-                provider.attn_mqa.is_nope_layer = False
             attn.attn_mqa = provider.attn_mqa
             attn.attn_mha = provider.attn_mha
             # Under DCP every DSA attention call goes through this module.
