@@ -644,6 +644,8 @@ class DSparkDraftMixin:
     # Drafts whose base logits leave the vocab-parallel lm_head via a TP-sharded
     # VanillaMarkov step (per-shard candidates) or the multimem all-gather.
     supports_vocab_parallel_draft_logits = False
+    # Markov heads whose markov_w2 is TP-sharded with the lm_head vocab.
+    vocab_sharded_markov_heads: Tuple[type, ...] = (VanillaMarkov,)
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
@@ -731,7 +733,7 @@ class DSparkDraftMixin:
         ):
             return
         if (
-            type(self.markov_head) in (VanillaMarkov, GatedMarkovHead, RNNHead)
+            type(self.markov_head) in self.vocab_sharded_markov_heads
             and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
         ):
             self.markov_head.configure_tp_shard(

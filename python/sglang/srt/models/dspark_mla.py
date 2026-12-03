@@ -45,7 +45,13 @@ from sglang.srt.models.dflash import (
     DFlashDraftModel,
     _get_dflash_layer_attention_params,
 )
-from sglang.srt.models.dspark import DSparkDraftMixin, DSparkDraftModel
+from sglang.srt.models.dspark import (
+    DSparkDraftMixin,
+    DSparkDraftModel,
+    GatedMarkovHead,
+    RNNHead,
+    VanillaMarkov,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel
 
 
@@ -563,6 +569,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
 
     decoder_layer_cls = _MistralLarge4DSparkMLADecoderLayer
     supports_vocab_parallel_draft_logits = True
+    vocab_sharded_markov_heads = (VanillaMarkov, GatedMarkovHead, RNNHead)
     supports_pre_gather_target_hidden_projection = False
     owns_block_embedding = True
 
