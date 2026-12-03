@@ -38,6 +38,7 @@ def _make_metadata(*, page_table_1_flattened=None) -> SimpleNamespace:
         indexer_seq_lens_cpu=torch.tensor([3, 2], dtype=torch.int32),
         topk_indices_offset=torch.tensor([0, 3], dtype=torch.int32),
         dsa_cache_seqlens_int32=torch.tensor([3, 2], dtype=torch.int32),
+        dcp_gathered_prefill=False,
     )
 
 

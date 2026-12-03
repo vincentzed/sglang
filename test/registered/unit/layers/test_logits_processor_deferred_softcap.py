@@ -53,6 +53,7 @@ def _make_processor(**overrides) -> LogitsProcessor:
         defer_plain_gather=False,
         logit_scale=None,
         vocab_size=204800,
+        verify_lm_head=None,
     )
     defaults.update(overrides)
     for k, v in defaults.items():
