@@ -303,6 +303,7 @@ class DeepseekV2MLP(nn.Module):
         prefix: str = "",
         swiglu_limit: Optional[float] = None,
         allow_fused_down: Optional[bool] = None,
+        enable_silu_fp8_down_fusion: bool = False,
         *,
         parallel_group: LinearParallelGroup = "tp",
     ) -> None:
@@ -347,7 +348,9 @@ class DeepseekV2MLP(nn.Module):
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
-        self._can_fuse_silu_fp8_down: Optional[bool] = None
+        self._can_fuse_silu_fp8_down: Optional[bool] = (
+            None if enable_silu_fp8_down_fusion else False
+        )
 
     def _resolve_can_fuse_silu_fp8_down(self) -> bool:
         from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
@@ -395,6 +398,7 @@ class DeepseekV2MLP(nn.Module):
         ):
             return False
         n, k = weight.shape
+        # SiluAndMulContigPostQuantKernel launches k / 8 threads/block (warp-aligned, <= 1024).
         if n % 64 != 0 or k % 256 != 0 or k > 8192:
             return False
         if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 and k % 512 != 0:
@@ -818,6 +822,7 @@ class DeepseekV2MoE(nn.Module):
         self.routed_quant_stream = routed_quant_stream
         self.is_nextn = is_nextn
         self.is_deepseek_v4 = is_deepseek_v4
+        self._is_mistral_large_4 = config.model_type == "mistral_large_4"
         n_hash_layers = getattr(config, "num_hash_layers", 0)
         self.is_hash = layer_id < n_hash_layers and not (is_deepseek_v4 and is_nextn)
 
@@ -877,7 +882,7 @@ class DeepseekV2MoE(nn.Module):
             uses_expert_location=uses_expert_location,
             enable_qwen35_fp8_deferred_finalize=(
                 envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
-                and config.model_type == "mistral_large_4"
+                and self._is_mistral_large_4
             ),
         )
 
@@ -899,7 +904,8 @@ class DeepseekV2MoE(nn.Module):
             # Default: grouped noaux_tc top-k. Covers V3/V3.2/GLM-5/Glm4MoeLite.
             # One group, no correction bias (Mistral Large 4) is plain top-k.
             use_grouped_topk = not (
-                config.n_group == 1
+                self._is_mistral_large_4
+                and config.n_group == 1
                 and config.topk_group == 1
                 and self.gate.e_score_correction_bias is None
                 and self.num_fused_shared_experts == 0
@@ -1014,6 +1020,7 @@ class DeepseekV2MoE(nn.Module):
                 quant_config=quant_config,
                 reduce_results=False,
                 swiglu_limit=getattr(config, "swiglu_limit", None),
+                enable_silu_fp8_down_fusion=self._is_mistral_large_4,
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
@@ -1422,7 +1429,7 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states *= self.routed_scaling_factor
 
         # Shared expert on alt stream, issued AFTER the main (routed) branch. See note above.
-        # Only the quant-once fp8 pair is shared with it; the routed MXFP8 pre-quant is not.
+        # Only the quant-once fp8 pair is shared with it; routed MXFP8/NVFP4 pre-quants are not.
         with torch.cuda.stream(self.alt_stream):
             shared_output = self._forward_shared_experts(
                 hidden_states,
@@ -1609,7 +1616,8 @@ class DeepseekV2MoE(nn.Module):
             )
 
         overlap_deferred_shared = (
-            defer_shared
+            self._is_mistral_large_4
+            and defer_shared
             and self.alt_stream is not None
             and self.num_fused_shared_experts == 0
             and not self._fuse_shared_experts_inside_sbo
@@ -2149,7 +2157,7 @@ class DeepseekV2MoE(nn.Module):
             ModelOptNvFp4FusedMoEMethod,
         )
 
-        if not _is_cuda or self.routed_quant_stream is None:
+        if not _is_cuda or not self._is_mistral_large_4 or self.routed_quant_stream is None:
             return False
         if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
             return False
@@ -2996,6 +3004,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 swiglu_limit=getattr(config, "swiglu_limit", None),
                 reduce_results=False,
                 allow_fused_down=False,
+                enable_silu_fp8_down_fusion=config.model_type == "mistral_large_4",
             )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -3371,6 +3380,7 @@ class DeepseekV2Model(nn.Module):
         self.routed_quant_stream = (
             torch.cuda.Stream()
             if _is_cuda
+            and config.model_type == "mistral_large_4"
             and get_platform().is_blackwell
             and get_moe_runner_backend().is_flashinfer_trtllm()
             else None

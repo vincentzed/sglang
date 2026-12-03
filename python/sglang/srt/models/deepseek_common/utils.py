@@ -238,6 +238,7 @@ def tiny_router_gemm_max_tokens(
 
     if not can_use_tiny_gemm(num_experts, hidden_size):
         return -1
+    # Mistral Large 4's 128x6144 router on SM100+; re-tune when tiny_gemm changes.
     if _device_sm >= 100 and num_experts == 128 and hidden_size == 6144:
         return 64
     return 16
