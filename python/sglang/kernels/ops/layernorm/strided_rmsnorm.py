@@ -1,4 +1,4 @@
-"""Strided RMSNorm for the latent slice of an MLA DSpark kv_a projection."""
+"""Strided RMSNorm Triton kernel for non-contiguous 2D slices."""
 
 from __future__ import annotations
 

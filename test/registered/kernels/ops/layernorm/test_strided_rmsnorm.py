@@ -1,13 +1,10 @@
-"""DSpark MLA Q/K/V prep and strided RMSNorm Triton kernels against eager PyTorch.
-The prep kernel needs power-of-two head dims; Mistral Large 4 (128 + 64) skips it."""
+"""Strided RMSNorm Triton kernel parity against eager fp32 PyTorch."""
 
 import unittest
 
 import torch
 
-from sglang.kernels.ops.speculative.dspark.mla_qkv_prep import (
-    strided_rmsnorm,
-)
+from sglang.kernels.ops.layernorm.strided_rmsnorm import strided_rmsnorm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -16,7 +13,6 @@ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-l
 DEV = "cuda"
 HEADS = 16
 KV_LORA_RANK = 512
-MAX_POS = 32768
 
 
 def _ordered_bits(x: torch.Tensor) -> torch.Tensor:
@@ -46,36 +42,7 @@ def _assert_max_ulp(
     )
 
 
-def _rope_cos_sin_cache(
-    rope_dim: int, max_pos: int, base: float = 10000.0
-) -> torch.Tensor:
-    inv_freq = 1.0 / (
-        base ** (torch.arange(0, rope_dim, 2, dtype=torch.float32) / rope_dim)
-    )
-    freqs = torch.outer(torch.arange(max_pos, dtype=torch.float32), inv_freq)
-    return torch.cat([freqs.cos(), freqs.sin()], dim=-1).to(DEV)
-
-
-def _native_rope_inplace(
-    x: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, is_neox: bool
-) -> None:
-    cos, sin = cos_sin.index_select(0, positions).chunk(2, dim=-1)
-    cos, sin = cos.unsqueeze(-2), sin.unsqueeze(-2)
-    xf = x.float()
-    if is_neox:
-        x1, x2 = torch.chunk(xf, 2, dim=-1)
-    else:
-        x1, x2 = xf[..., ::2], xf[..., 1::2]
-    o1 = x1 * cos - x2 * sin
-    o2 = x2 * cos + x1 * sin
-    if is_neox:
-        out = torch.cat((o1, o2), dim=-1)
-    else:
-        out = torch.stack((o1, o2), dim=-1).flatten(-2)
-    x.copy_(out.to(x.dtype))
-
-
-class TestDsparkMlaQkvPrep(CustomTestCase):
+class TestStridedRMSNorm(CustomTestCase):
     def setUp(self) -> None:
         if not torch.cuda.is_available():
             self.skipTest("CUDA required")

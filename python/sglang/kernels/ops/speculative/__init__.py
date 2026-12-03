@@ -111,4 +111,12 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="speculative.fused_rnn_head_gates",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.rnn_head:fused_rnn_head_gates",
+    )
+)
+
 __all__ = []

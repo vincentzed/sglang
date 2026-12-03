@@ -11,9 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
-from sglang.kernels.ops.speculative.dspark.mla_qkv_prep import (
-    strided_rmsnorm,
-)
+from sglang.kernels.ops.layernorm.strided_rmsnorm import strided_rmsnorm
 from sglang.srt.configs.model_config import compute_mla_mscale_scaling
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
