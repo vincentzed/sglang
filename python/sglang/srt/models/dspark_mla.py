@@ -11,7 +11,6 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
-from sglang.kernels.ops.layernorm.strided_rmsnorm import strided_rmsnorm
 from sglang.srt.configs.model_config import compute_mla_mscale_scaling
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -190,21 +189,8 @@ class MistralDSparkMLAAttention(nn.Module):
         self, latent_pe: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         latent, k_pe = latent_pe.split([self.kv_lora_rank, self.qk_rope_head_dim], -1)
-        if (
-            latent.is_cuda
-            and latent.stride(-1) == 1
-            and not latent.is_contiguous()
-            and not torch.compiler.is_compiling()
-            and isinstance(self.kv_a_layernorm, RMSNorm)
-        ):
-            normed_latent = strided_rmsnorm(
-                latent,
-                self.kv_a_layernorm.weight.data,
-                self.kv_a_layernorm.variance_epsilon,
-            )
-        else:
-            normed_latent = self.kv_a_layernorm(latent.contiguous())
-        kv, _ = self.kv_b_proj(normed_latent)
+        # RMSNorm takes the row-strided latent slice without a copy.
+        kv, _ = self.kv_b_proj(self.kv_a_layernorm(latent))
         return kv.view(
             -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
         ), k_pe

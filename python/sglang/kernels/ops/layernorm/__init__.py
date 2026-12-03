@@ -185,11 +185,3 @@ for _fn in (
         )
     )
 del _fn
-
-register_kernel(
-    KernelSpec(
-        op="layernorm.strided_rmsnorm",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.layernorm.strided_rmsnorm:strided_rmsnorm",
-    )
-)
