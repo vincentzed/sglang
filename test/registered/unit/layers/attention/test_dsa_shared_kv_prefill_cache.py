@@ -151,18 +151,23 @@ class TestDSASharedKVPrefillCache(CustomTestCase):
             )
             self.assertIs(seen_kv[0], seen_kv[1])
 
-            # Different provider KV tensor (different data_ptr) misses and dequantizes fresh.
+            # Different provider KV tensor misses and evicts the previous entry.
             self._run_extend(backend, 47)
             self.assertEqual(dequant.call_count, 2)
             self.assertIsNot(seen_kv[2], seen_kv[0])
+
+            # Returning to provider 39 must recompute because the cache holds one entry.
+            self._run_extend(backend, 39)
+            self.assertEqual(dequant.call_count, 3)
+            self.assertIsNot(seen_kv[3], seen_kv[0])
 
             # Next forward builds a fresh DSAMetadata, invalidating both caches.
             next_meta = _make_metadata()
             backend.forward_metadata = next_meta
             self._run_extend(backend, 39)
-            self.assertEqual(dequant.call_count, 3)
+            self.assertEqual(dequant.call_count, 4)
             self.assertIsNotNone(next_meta.shared_kv_dequant_cache)
-            self.assertIsNot(seen_kv[3], seen_kv[0])
+            self.assertIsNot(seen_kv[4], seen_kv[3])
 
     def test_never_cached_under_cuda_graph_compile_speculative_or_save_kv(self):
         provider_kv = torch.randn(32, 6)

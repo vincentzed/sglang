@@ -492,8 +492,8 @@ class DSAMetadata:
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
-    # Per-forward dequantized KV cache reused across shared-KV consumer layers.
-    shared_kv_dequant_cache: Optional[dict[tuple[int, int], torch.Tensor]] = None
+    # Single-entry per-forward dequantized KV cache reused across shared-KV consumers.
+    shared_kv_dequant_cache: Optional[tuple[tuple[int, int], torch.Tensor]] = None
 
 
 @torch.compile
@@ -3109,23 +3109,21 @@ class DeepseekSparseAttnBackend(
                 if _has_prefix:
                     assert page_table_1_flattened is not None
                     if can_cache_shared_kv:
-                        dequant_cache = self.forward_metadata.shared_kv_dequant_cache
-                        if dequant_cache is None:
-                            dequant_cache = {}
-                            self.forward_metadata.shared_kv_dequant_cache = (
-                                dequant_cache
-                            )
                         cache_key = (
                             kv_cache.data_ptr(),
                             page_table_1_flattened.data_ptr(),
                         )
-                        dequant_kv = dequant_cache.get(cache_key)
-                        if dequant_kv is None:
-                            dequant_kv = dequantize_k_cache_paged_dsa(
+                        cached = self.forward_metadata.shared_kv_dequant_cache
+                        if cached is not None and cached[0] == cache_key:
+                            kv_cache = cached[1]
+                        else:
+                            kv_cache = dequantize_k_cache_paged_dsa(
                                 kv_cache, page_table_1_flattened
                             )
-                            dequant_cache[cache_key] = dequant_kv
-                        kv_cache = dequant_kv
+                            self.forward_metadata.shared_kv_dequant_cache = (
+                                cache_key,
+                                kv_cache,
+                            )
                     else:
                         kv_cache = dequantize_k_cache_paged_dsa(
                             kv_cache, page_table_1_flattened
