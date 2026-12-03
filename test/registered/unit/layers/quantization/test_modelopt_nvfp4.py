@@ -133,6 +133,14 @@ class TestModelOptNvfp4(CustomTestCase):
             ).can_fuse_shared_expert()
         )
 
+    def test_mixed_nvfp4_routed_experts_reads_the_nested_layer_table(self):
+        """A null "quantization" entry reads as no layer table instead of raising."""
+        has_nvfp4 = ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts
+        experts = {"model.layers.1.mlp.experts": {"quant_algo": "NVFP4"}}
+        nested = {"quantization": {"quantized_layers": experts}}
+        self.assertTrue(has_nvfp4(nested, "modelopt_mixed"))
+        self.assertFalse(has_nvfp4({"quantization": None}, "modelopt_mixed"))
+
 
 if __name__ == "__main__":
     unittest.main()

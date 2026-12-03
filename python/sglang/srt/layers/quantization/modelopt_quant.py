@@ -882,7 +882,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
         quantized_layers = quant_cfg.get("quantized_layers")
         if quantized_layers is None:
             # hf_quant_config.json nests the layer table under "quantization".
-            quantized_layers = quant_cfg.get("quantization", {}).get("quantized_layers")
+            quantized_layers = (quant_cfg.get("quantization") or {}).get(
+                "quantized_layers"
+            )
         return _routed_expert_quant_algos(quantized_layers or {}) == {"NVFP4"}
 
     def can_fuse_shared_expert(self) -> bool:
