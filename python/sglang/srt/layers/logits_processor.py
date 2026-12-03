@@ -1266,8 +1266,12 @@ class LogitsProcessor(nn.Module):
                 self._can_defer_plain_gather(
                     logits, local_hidden_states, lm_head, logits_metadata
                 )
-                or self._can_defer_softcap_gather(
-                    logits, local_hidden_states, lm_head, logits_metadata
+                or self._can_gather_softcap_fused(
+                    logits,
+                    local_hidden_states,
+                    lm_head,
+                    logits_metadata,
+                    dtypes=(torch.bfloat16, torch.float16),
                 )
             )
         ):
@@ -1324,14 +1328,14 @@ class LogitsProcessor(nn.Module):
 
         return logits
 
-    def _can_softcap_gather(
+    def _can_gather_softcap_fused(
         self,
         logits: torch.Tensor,
         local_hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
         *,
-        dtypes: tuple[torch.dtype, ...],
+        dtypes: tuple[torch.dtype, ...] = (torch.float32,),
     ) -> bool:
         return (
             self.do_tensor_parallel_all_gather
@@ -1346,36 +1350,6 @@ class LogitsProcessor(nn.Module):
             and not self._can_use_tp_lm_head_all_to_all(
                 logits, local_hidden_states, lm_head, logits_metadata
             )
-        )
-
-    def _can_gather_softcap_fused(
-        self,
-        logits: torch.Tensor,
-        local_hidden_states: torch.Tensor,
-        lm_head: VocabParallelEmbedding,
-        logits_metadata: LogitsMetadata,
-    ) -> bool:
-        return self._can_softcap_gather(
-            logits,
-            local_hidden_states,
-            lm_head,
-            logits_metadata,
-            dtypes=(torch.float32,),
-        )
-
-    def _can_defer_softcap_gather(
-        self,
-        logits: torch.Tensor,
-        local_hidden_states: torch.Tensor,
-        lm_head: VocabParallelEmbedding,
-        logits_metadata: LogitsMetadata,
-    ) -> bool:
-        return self._can_softcap_gather(
-            logits,
-            local_hidden_states,
-            lm_head,
-            logits_metadata,
-            dtypes=(torch.float32, torch.bfloat16, torch.float16),
         )
 
     def _can_defer_plain_gather(
@@ -1421,7 +1395,7 @@ class LogitsProcessor(nn.Module):
             (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
         )
         group.all_gather_into_tensor(gathered.view(-1, 2), local)
-        if gathered.is_cuda:
+        if is_hip():
             return merge_row_argmax_shards(gathered)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
