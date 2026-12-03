@@ -801,10 +801,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
 
+    def _norm_q_lora(self, q_lora: torch.Tensor) -> torch.Tensor:
+        return q_lora if self.q_input_norm is None else self.q_input_norm(q_lora)
+
     def _project_q(self, q_lora: torch.Tensor) -> torch.Tensor:
-        if self.q_input_norm is not None:
-            q_lora = self.q_input_norm(q_lora)
-        return self.wq_b(q_lora)[0]
+        return self.wq_b(self._norm_q_lora(q_lora))[0]
 
     def _fused_k_weights(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         # [key | head gate] output of a merged wk / weights_proj GEMM
@@ -2676,12 +2677,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # nothing -- whenever any part of its gate is false, so the standard path
         # below is reached completely unchanged.
         if self.use_gfx950_fused_indexer:
-            q_lora_normed = (
-                self.q_input_norm(q_lora) if self.q_input_norm is not None else q_lora
-            )
             fused_topk = self._gfx950_fused_decode(
                 x,
-                q_lora_normed,
+                self._norm_q_lora(q_lora),
                 positions,
                 forward_batch,
                 layer_id,
@@ -2731,11 +2729,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         elif self.rocm_nope_prologue is not None and self.rocm_nope_prologue.applies(
             x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora
         ):
-            q_lora_normed = (
-                self.q_input_norm(q_lora) if self.q_input_norm is not None else q_lora
-            )
             q_fp8, weights = self.rocm_nope_prologue.forward(
-                self, x, q_lora_normed, forward_batch, layer_id, act_quant
+                self, x, self._norm_q_lora(q_lora), forward_batch, layer_id, act_quant
             )
         elif is_graph_dsa_split_op_surface(forward_batch):
             # Prefill under PCG/BCG (including CP) runs the whole indexer as one eager,
