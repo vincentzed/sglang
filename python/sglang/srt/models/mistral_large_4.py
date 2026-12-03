@@ -236,6 +236,9 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             q = self._project_q(positions, hidden_states, forward_batch)
             latent_cache, k_nope = self._project_kv_latent(hidden_states)
             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
+            # Allocated before the indexer, so the indexer and the bmm+attention
+            # split op stay adjacent in FX.
+            fusion_plan = self._make_mla_bmm_fusion_plan(q, q_nope)
             return MlaQLatent(
                 q,
                 latent_cache,
@@ -246,7 +249,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
                 q_nope=q_nope,
                 q_pe=q_pe,
                 k_pe=k_pe,
-                fusion_plan=self._make_mla_bmm_fusion_plan(q, q_nope),
+                fusion_plan=fusion_plan,
             )
         if (
             self.alt_stream is not None
