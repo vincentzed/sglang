@@ -1,0 +1,840 @@
+"""CPU unit tests for Mistral Large 4: SSMax sharding, the DSpark draft's TP gates,
+the scoping of ML4-only MoE/MLP paths, and KV-sharing-aware pipeline stages."""
+
+import contextlib
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import torch
+from torch import nn
+
+import sglang.srt.layers.linear as linear_mod
+import sglang.srt.layers.moe.moe_runner.flashinfer_trtllm as fi_trtllm_mod
+import sglang.srt.model_loader.weight_utils as weight_utils_mod
+import sglang.srt.models.deepseek_v2 as deepseek_v2_mod
+import sglang.srt.models.dspark as dspark_mod
+import sglang.srt.models.dspark_mla as dspark_mla_mod
+from sglang.srt.configs.model_config import is_mistral_large_4
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
+from sglang.srt.distributed.utils import (
+    _validate_pp_kv_sharing_partition,
+    get_pp_indices,
+)
+from sglang.srt.environ import envs
+from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.moe import topk as topk_mod
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import Nvfp4RoutedInputPreQuant
+from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8_utils import (
+    deepgemm_w8a8_block_fp8_linear_with_fallback,
+)
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
+from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
+from sglang.srt.models.dspark import RNNHead
+from sglang.srt.models.dspark_mla import MistralLarge4DSparkModel, MLADSparkModel
+from sglang.srt.models.mistral_large_4 import MistralLarge4AttentionMLA
+from sglang.srt.runtime_context import get_context, get_model
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+
+
+def _stub_rmsnorm() -> RMSNorm:
+    norm = object.__new__(RMSNorm)
+    nn.Module.__init__(norm)
+    return norm
+
+
+class _FakeColParallelLinear(nn.Module):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__()
+        self.args = args
+        self.kwargs = kwargs
+
+
+class TestMistralLarge4DPAttention(CustomTestCase):
+    def test_sharded_head_param_uses_attn_tp_group(self):
+        full_weights = torch.arange(32, dtype=torch.float32)
+        cases = [
+            # Full DP attention (TP4, DP4 -> attn_tp_size=1, attn_tp_rank=0)
+            (
+                SimpleNamespace(
+                    attn_tp_group=None,
+                    attn_tp_size=1,
+                    attn_tp_rank=0,
+                    tp_size=4,
+                    tp_rank=2,
+                ),
+                32,
+                full_weights,
+            ),
+            # Hybrid DP+TP (TP4, DP2 -> attn_tp_size=2, attn_tp_rank=1)
+            (
+                SimpleNamespace(
+                    attn_tp_group=None,
+                    attn_tp_size=2,
+                    attn_tp_rank=1,
+                    tp_size=4,
+                    tp_rank=3,
+                ),
+                16,
+                full_weights[16:32],
+            ),
+        ]
+        for parallel, num_local_heads, expected in cases:
+            for on_cpu in (False, True):
+                with (
+                    self.subTest(
+                        attn_tp_size=parallel.attn_tp_size,
+                        attn_tp_rank=parallel.attn_tp_rank,
+                        is_cpu=on_cpu,
+                    ),
+                    patch.object(linear_mod, "get_parallel", return_value=parallel),
+                    patch.object(weight_utils_mod, "is_cpu", return_value=on_cpu),
+                ):
+                    attn = SimpleNamespace(num_local_heads=num_local_heads)
+                    param = MistralLarge4AttentionMLA._sharded_head_param(attn)
+                    param.weight_loader(param, full_weights)
+                    self.assertTrue(torch.equal(param.data, expected))
+
+    def _build_draft_model(
+        self,
+        *,
+        parallel: SimpleNamespace,
+        dp_attention_enabled: bool,
+        ar_fusion_backend: str | None = "auto",
+    ) -> MistralLarge4DSparkModel:
+        config = SimpleNamespace(
+            hidden_size=64,
+            dspark_draft_input="position_specific",
+            dspark_block_size=4,
+            softmax_tanh_gating=30.0,
+        )
+        exec_cfg = SimpleNamespace(
+            comm=SimpleNamespace(flashinfer_allreduce_fusion_backend=ar_fusion_backend)
+        )
+
+        def _fake_parent_init(self_model, cfg, quant_config=None, prefix=""):
+            nn.Module.__init__(self_model)
+            self_model.config = cfg
+            self_model.num_context_features = 2
+            self_model.fc = nn.Linear(
+                2 * int(cfg.hidden_size), int(cfg.hidden_size), bias=False
+            )
+            self_model.norm = _stub_rmsnorm()
+            layer = SimpleNamespace(
+                attention_conv=None,
+                mlp_conv=None,
+                post_self_attn_layernorm=None,
+                post_feedforward_layernorm=None,
+                input_layernorm=_stub_rmsnorm(),
+                post_attention_layernorm=_stub_rmsnorm(),
+                self_attn=SimpleNamespace(
+                    rotary_emb=None,
+                    o_proj=SimpleNamespace(
+                        use_decode_attn_tp=False, reduce_results=True
+                    ),
+                ),
+                mlp=SimpleNamespace(
+                    down_proj=SimpleNamespace(
+                        use_decode_attn_tp=False, reduce_results=True
+                    ),
+                ),
+            )
+            self_model.layers = [layer]
+
+        with (
+            patch.object(MLADSparkModel, "__init__", _fake_parent_init),
+            patch.object(dspark_mla_mod, "get_parallel", return_value=parallel),
+            patch.object(dspark_mla_mod, "get_exec", return_value=exec_cfg),
+            patch.object(
+                dspark_mla_mod,
+                "is_dp_attention_enabled",
+                return_value=dp_attention_enabled,
+            ),
+            patch.object(dspark_mla_mod, "_plain_yarn_rope", return_value=object()),
+            patch.object(
+                dspark_mla_mod, "ColumnParallelLinear", _FakeColParallelLinear
+            ),
+            patch.object(
+                dspark_mla_mod,
+                "MultimemAllGatherer",
+                lambda **kwargs: SimpleNamespace(**kwargs),
+            ),
+            patch.object(dspark_mla_mod, "recommended_max_tokens", return_value=512),
+        ):
+            return MistralLarge4DSparkModel(config)
+
+    def test_dspark_disables_fc_gatherer_and_ar_fusion_under_hybrid_dp_draft_context(
+        self,
+    ):
+        # draft_tp_context at TP4/DP2 turns attn DP off and sets tp_size=2, while
+        # is_dp_attention_enabled() stays True.
+        draft_ctx_parallel = SimpleNamespace(
+            attn_dp_enabled=False,
+            attn_cp_size=1,
+            tp_size=2,
+            attn_tp_size=2,
+        )
+        model = self._build_draft_model(
+            parallel=draft_ctx_parallel,
+            dp_attention_enabled=True,
+            ar_fusion_backend="auto",
+        )
+        self.assertIsNone(model._fc_gatherer)
+        self.assertIsInstance(model.fc, nn.Linear)
+        self.assertFalse(model._use_fused_allreduce_norm)
+        self.assertTrue(model.layers[0].self_attn.o_proj.reduce_results)
+        self.assertTrue(model.layers[0].mlp.down_proj.reduce_results)
+
+    def test_dspark_keeps_fc_gatherer_and_ar_fusion_without_dp_attention(self):
+        plain_tp2_parallel = SimpleNamespace(
+            attn_dp_enabled=False,
+            attn_cp_size=1,
+            tp_size=2,
+            attn_tp_size=2,
+        )
+        model = self._build_draft_model(
+            parallel=plain_tp2_parallel,
+            dp_attention_enabled=False,
+            ar_fusion_backend="auto",
+        )
+        self.assertIsNotNone(model._fc_gatherer)
+        self.assertIsInstance(model.fc, _FakeColParallelLinear)
+        self.assertTrue(model._use_fused_allreduce_norm)
+        self.assertFalse(model.layers[0].self_attn.o_proj.reduce_results)
+        self.assertFalse(model.layers[0].mlp.down_proj.reduce_results)
+
+    def test_dspark_fc_tp_split_disabled_when_dp_cp_tp1_or_indivisible(self):
+        cases = [
+            (
+                "attn_dp_enabled",
+                SimpleNamespace(
+                    attn_dp_enabled=True, attn_cp_size=1, tp_size=4, attn_tp_size=1
+                ),
+            ),
+            (
+                "attn_cp_gt_1",
+                SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=2, tp_size=4, attn_tp_size=4
+                ),
+            ),
+            (
+                "tp_size_1",
+                SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=1, tp_size=1, attn_tp_size=1
+                ),
+            ),
+            (
+                "hidden_not_divisible_by_tp",
+                SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=1, tp_size=3, attn_tp_size=3
+                ),
+            ),
+        ]
+        for label, parallel in cases:
+            with self.subTest(case=label):
+                model = self._build_draft_model(
+                    parallel=parallel,
+                    dp_attention_enabled=False,
+                    ar_fusion_backend="auto",
+                )
+                self.assertIsNone(model._fc_gatherer)
+                self.assertIsInstance(model.fc, nn.Linear)
+
+    def test_dspark_attach_shared_modules_vocab_sharded_logits_gating(self):
+        def _make_model():
+            model = self._build_draft_model(
+                parallel=SimpleNamespace(
+                    attn_dp_enabled=False, attn_cp_size=1, tp_size=1, attn_tp_size=1
+                ),
+                dp_attention_enabled=False,
+                ar_fusion_backend=None,
+            )
+            model.is_nemotron_35_draft = False
+            model.logits_mup_width_multiplier = None
+            model._base_logits_gatherer = None
+            mh = object.__new__(RNNHead)
+            nn.Module.__init__(mh)
+            mh.vocab_shard = None
+            shard_calls = []
+            mh.configure_tp_shard = lambda **kwargs: shard_calls.append(kwargs)
+            model.markov_head = mh
+            return model, shard_calls
+
+        embed = SimpleNamespace(weight=torch.zeros(4, 64, dtype=torch.bfloat16))
+        lm_head = SimpleNamespace(tp_size=4, use_attn_tp_group=False, org_vocab_size=32)
+
+        with get_context().override_server_args():
+            # 1) TP>1 + W2 TP shard enabled: shards RNNHead on lm_head, no gatherer.
+            model, shard_calls = _make_model()
+            with (
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
+                envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.override(False),
+                patch.object(
+                    dspark_mod,
+                    "MultimemAllGatherer",
+                    lambda **kwargs: SimpleNamespace(**kwargs),
+                ),
+                patch.object(dspark_mod, "recommended_max_tokens", return_value=256),
+            ):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
+            self.assertEqual(len(shard_calls), 1)
+            self.assertIs(shard_calls[0]["lm_head"], lm_head)
+            self.assertIsNone(model._base_logits_gatherer)
+            self.assertEqual(model.mask_embedding.dtype, torch.bfloat16)
+
+            # Vocab-sharded compute_base_logits returns local softcapped shard without gather.
+            model.markov_head.vocab_shard = (0, 8)
+            local_raw = torch.randn(2, 8, dtype=torch.float32) * 10
+            with (
+                patch.object(
+                    dspark_mod, "project_through_lm_head", return_value=local_raw
+                ),
+                patch.object(
+                    dspark_mod,
+                    "gather_and_crop_vocab",
+                    side_effect=AssertionError(
+                        "must not gather when vocab_shard is set"
+                    ),
+                ),
+            ):
+                base_logits, conf = model.compute_base_logits(torch.zeros(2, 64))
+            torch.testing.assert_close(
+                base_logits, torch.tanh(local_raw / 30.0) * 30.0, rtol=0, atol=0
+            )
+            self.assertEqual(conf.shape, (2, 64))
+
+            # 2) TP>1 + W2 TP shard off + regular TP lm_head: allocates _base_logits_gatherer.
+            model, shard_calls = _make_model()
+            with (
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
+                patch.object(
+                    dspark_mod,
+                    "MultimemAllGatherer",
+                    lambda **kwargs: SimpleNamespace(**kwargs),
+                ),
+                patch.object(dspark_mod, "recommended_max_tokens", return_value=256),
+            ):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
+            self.assertEqual(shard_calls, [])
+            self.assertIsNotNone(model._base_logits_gatherer)
+
+            # 3) TP>1 + W2 TP shard off + DP-attn lm_head: no gatherer.
+            model, shard_calls = _make_model()
+            dp_lm_head = SimpleNamespace(
+                tp_size=4, use_attn_tp_group=True, org_vocab_size=32
+            )
+            with (
+                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
+                patch.object(
+                    dspark_mod,
+                    "MultimemAllGatherer",
+                    lambda **kwargs: SimpleNamespace(**kwargs),
+                ),
+            ):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=dp_lm_head)
+            self.assertEqual(shard_calls, [])
+            self.assertIsNone(model._base_logits_gatherer)
+
+            # 4) Replicated / DP4 draft_tp_context lm_head (tp_size=1): skips both paths.
+            model, shard_calls = _make_model()
+            tp1_lm_head = SimpleNamespace(
+                tp_size=1, use_attn_tp_group=False, org_vocab_size=32
+            )
+            with envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True):
+                model.attach_shared_modules(embed_tokens=embed, lm_head=tp1_lm_head)
+            self.assertEqual(shard_calls, [])
+            self.assertIsNone(model._base_logits_gatherer)
+
+
+class _FakeFp8Weight:
+    ndim = 2
+    dtype = torch.float8_e4m3fn
+    is_cuda = True
+
+    def __init__(self, n: int, k: int) -> None:
+        self.shape = (n, k)
+
+    def is_contiguous(self) -> bool:
+        return True
+
+    def data_ptr(self) -> int:
+        return 16
+
+
+def _make_mlp(*, n: int = 64, k: int = 512):
+    mlp = object.__new__(DeepseekV2MLP)
+    nn.Module.__init__(mlp)
+    mlp.is_replicated = False
+    mlp.swiglu_limit = None
+    mlp.allow_fused_down = False
+    mlp.use_fused_clamp_act_mul = False
+    mlp._fused_clamp_fp8_checked = False
+    mlp._fused_clamp_use_fp8 = False
+    mlp._can_fuse_silu_fp8_down = None
+
+    qm = object.__new__(Fp8LinearMethod)
+    qm.block_quant = True
+    qm.use_mxfp8 = False
+    qm.use_marlin = False
+    qm.block_fp8_as_mxfp8 = False
+    qm.weight_block_size = [128, 128]
+    qm.quant_config = SimpleNamespace(scale_fmt=None)
+    qm.w8a8_block_fp8_linear = deepgemm_w8a8_block_fp8_linear_with_fallback
+
+    gate_up = torch.randn(4, 2 * k, dtype=torch.bfloat16)
+    mlp.gate_up_proj = lambda x: (gate_up, None)
+    act_mock = MagicMock(return_value=torch.zeros(4, k, dtype=torch.bfloat16))
+    mlp.act_fn = act_mock
+
+    down_calls = []
+
+    def _down_proj(inp, forward_batch=None):
+        down_calls.append(inp)
+        return torch.zeros(4, n, dtype=torch.bfloat16), None
+
+    down = SimpleNamespace(
+        quant_method=qm,
+        input_is_parallel=True,
+        weight=_FakeFp8Weight(n, k),
+        bias=None,
+    )
+    mlp.down_proj = MagicMock(side_effect=_down_proj)
+    mlp.down_proj.quant_method = down.quant_method
+    mlp.down_proj.input_is_parallel = down.input_is_parallel
+    mlp.down_proj.weight = down.weight
+    mlp.down_proj.bias = down.bias
+    return mlp, act_mock, down_calls
+
+
+_ML4_TEXT = {
+    "architectures": ["MistralLarge4ForCausalLM"],
+    "model_type": "mistral_large_4",
+}
+_ML3_TEXT = {"architectures": ["MistralLarge3ForCausalLM"], "model_type": "deepseek_v3"}
+_ML4_SCOPING_CASES = {
+    "Mistral Large 4": (_ML4_TEXT, True),
+    "Pixtral Mistral Large 4": (
+        {
+            "architectures": ["PixtralForConditionalGeneration"],
+            "text_config": _ML4_TEXT,
+        },
+        True,
+    ),
+    "Mistral Large 3": (_ML3_TEXT, False),
+    "Pixtral Mistral Large 3": (
+        {
+            "architectures": ["PixtralForConditionalGeneration"],
+            "text_config": _ML3_TEXT,
+        },
+        False,
+    ),
+    "DeepSeek V3": (
+        {"architectures": ["DeepseekV3ForCausalLM"], "model_type": "deepseek_v3"},
+        False,
+    ),
+    "DeepSeek V3.2": (
+        {"architectures": ["DeepseekV32ForCausalLM"], "model_type": "deepseek_v32"},
+        False,
+    ),
+    "DeepSeek V2 Lite": (
+        {"architectures": ["DeepseekV2ForCausalLM"], "model_type": "deepseek_v2"},
+        False,
+    ),
+    "GLM-5": (
+        {"architectures": ["GlmMoeDsaForCausalLM"], "model_type": "glm_moe_dsa"},
+        False,
+    ),
+    "Kimi K2": (
+        {"architectures": ["DeepseekV3ForCausalLM"], "model_type": "kimi_k2"},
+        False,
+    ),
+    "Kimi K3.1": (
+        {"architectures": ["KimiK31ForConditionalGeneration"], "model_type": "kimi_k3"},
+        False,
+    ),
+}
+
+
+def _build_single_group_moe(arch_fields: dict):
+    """A DeepseekV2MoE with ML4's routing shape: one group, no bias, no fused shared."""
+    config = SimpleNamespace(
+        routed_scaling_factor=1.0,
+        n_shared_experts=None,
+        n_routed_experts=16,
+        num_experts_per_tok=2,
+        hidden_act="silu",
+        hidden_size=8,
+        moe_intermediate_size=8,
+        norm_topk_prob=True,
+        n_group=1,
+        topk_group=1,
+        scoring_func="sigmoid",
+        num_hash_layers=0,
+        vocab_size=4,
+        **arch_fields,
+    )
+    experts_kwargs = {}
+    experts = SimpleNamespace(
+        should_fuse_routed_scaling_factor_in_topk=False,
+        runner_backend=None,
+        routing_method_type=None,
+    )
+
+    def _experts_cls(**kwargs):
+        experts_kwargs.update(kwargs)
+        return experts
+
+    exec_config = SimpleNamespace(
+        moe=SimpleNamespace(enable_waterfill=False, ep_num_redundant_experts=0)
+    )
+    with (
+        get_context().override_server_args(),
+        envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.override(True),
+        patch.object(
+            deepseek_v2_mod,
+            "get_parallel",
+            return_value=SimpleNamespace(tp_size=1, moe_ep_size=1),
+        ),
+        patch.object(deepseek_v2_mod, "get_exec", return_value=exec_config),
+        patch.object(topk_mod, "get_exec", return_value=exec_config),
+        get_model().override(
+            shared_experts=SharedExpertsConfig(num_fused_shared_experts=0)
+        ),
+        patch.object(
+            deepseek_v2_mod,
+            "MoEGate",
+            return_value=SimpleNamespace(e_score_correction_bias=None),
+        ),
+        patch.object(deepseek_v2_mod, "get_moe_impl_class", return_value=_experts_cls),
+        patch.object(
+            deepseek_v2_mod,
+            "SboFlags",
+            SimpleNamespace(fuse_shared_experts_inside_sbo=lambda: False),
+        ),
+    ):
+        moe = DeepseekV2MoE(config=config, layer_id=0)
+    return moe, experts_kwargs
+
+
+class TestMistralLarge4MoEScoping(CustomTestCase):
+    def test_ml4_only_moe_behaviors_stay_off_for_other_deepseek_family_models(self):
+        for name, (fields, is_ml4) in _ML4_SCOPING_CASES.items():
+            with self.subTest(model=name):
+                self.assertEqual(is_mistral_large_4(fields), is_ml4)
+                if "text_config" in fields:
+                    continue
+                moe, experts_kwargs = _build_single_group_moe(fields)
+                # Plain top-k and block-FP8 deferred finalize are ML4-only.
+                self.assertEqual(moe.topk.topk_config.use_grouped_topk, not is_ml4)
+                self.assertEqual(
+                    experts_kwargs["enable_block_fp8_deferred_finalize"], is_ml4
+                )
+
+    def test_silu_fp8_down_fusion_enforces_kernel_bounds(self):
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        fused_mock = MagicMock()
+        scale_mock = MagicMock(return_value=torch.ones(4, 4, dtype=torch.float32))
+
+        with (
+            get_context().override_server_args(),
+            patch.object(deepseek_v2_mod, "_is_cuda", True),
+            patch.object(deepseek_v2_mod, "silu_and_mul_contig_post_quant", fused_mock),
+            patch.object(
+                deepseek_v2_mod,
+                "create_per_token_group_quant_fp8_output_scale",
+                scale_mock,
+            ),
+            patch.object(
+                deepseek_v2_mod.deep_gemm_wrapper, "DEEPGEMM_SCALE_UE8M0", True
+            ),
+        ):
+            # A valid k=512 takes fused silu+FP8 -> down_proj.
+            mlp_ml4, act_ml4, down_ml4 = _make_mlp(k=512)
+            mlp_ml4.forward(x)
+            fused_mock.assert_called_once()
+            act_ml4.assert_not_called()
+            self.assertIsInstance(down_ml4[0], tuple)
+
+            # Kernel bounds: k > 8192 or UE8M0 k % 512 != 0 falls back to unfused.
+            for bad_k in (8448, 256):
+                with self.subTest(bad_k=bad_k):
+                    fused_mock.reset_mock()
+                    mlp_bad, act_bad, _ = _make_mlp(k=bad_k)
+                    mlp_bad.forward(x)
+                    fused_mock.assert_not_called()
+                    act_bad.assert_called_once()
+
+    def test_routed_nvfp4_prequant_scoped_to_ml4(self):
+        for is_ml4 in (False, True):
+            with self.subTest(is_ml4=is_ml4):
+                moe = object.__new__(DeepseekV2MoE)
+                nn.Module.__init__(moe)
+                moe._is_mistral_large_4 = is_ml4
+                moe._enable_a2a_moe = False
+                moe._fuse_shared_experts_inside_sbo = False
+                moe._shared_expert_tp1 = False
+                moe._deferred_finalize_max_tokens = 0
+                moe.num_fused_shared_experts = 0
+                moe.routed_scaling_factor = 1.0
+                moe._maybe_quant_moe_input_once = lambda h: None
+                moe.gate = lambda h, alloc: torch.zeros(h.shape[0], 2)
+                moe.topk = lambda h, r: SimpleNamespace(
+                    format=deepseek_v2_mod.TopKOutputFormat.STANDARD
+                )
+                moe._forward_shared_experts = lambda h, *args, **kwargs: h * 2.0
+
+                alt_stream = SimpleNamespace(wait_stream=MagicMock())
+                ready_event = object()
+                routed_quant_stream = SimpleNamespace(
+                    wait_stream=MagicMock(),
+                    record_event=MagicMock(return_value=ready_event),
+                )
+                main_stream = SimpleNamespace(wait_stream=MagicMock())
+                moe.alt_stream = alt_stream
+                moe.routed_quant_stream = routed_quant_stream
+
+                backend = SimpleNamespace(
+                    is_flashinfer_mxfp4=lambda: False,
+                    is_flashinfer_trtllm=lambda: True,
+                )
+                qm = object.__new__(ModelOptNvFp4FusedMoEMethod)
+                qm._moe_runner_backend = backend
+                qm.quant_config = SimpleNamespace(use_per_token_activation=False)
+
+                experts = object.__new__(FusedMoE)
+                nn.Module.__init__(experts)
+                experts.quant_method = qm
+                experts.trtllm_padded_hidden_size = None
+                experts._mega_moe_nvfp4 = False
+                experts.w13_input_scale_quant = torch.ones(1)
+                experts.dispatcher = object.__new__(StandardDispatcher)
+                experts.supports_deferred_finalize = False
+                experts.supports_routed_deferred_finalize = False
+
+                seen_pre_quant = []
+
+                def _experts_forward(h, topk_out, pre_quant_input=None):
+                    seen_pre_quant.append(pre_quant_input)
+                    return h + 1.0
+
+                experts.forward = _experts_forward
+                moe.experts = experts
+
+                cur_stream = [main_stream]
+                quant_streams = []
+
+                @contextlib.contextmanager
+                def _fake_stream_ctx(s):
+                    prev = cur_stream[0]
+                    cur_stream[0] = s
+                    try:
+                        yield
+                    finally:
+                        cur_stream[0] = prev
+
+                def _fake_quant_fp4(h, scale, *, enable_pdl=None):
+                    quant_streams.append(cur_stream[0])
+                    return (
+                        torch.zeros(h.shape[0], h.shape[1] // 2, dtype=torch.uint8),
+                        torch.ones(h.shape[0], 1, dtype=torch.uint8),
+                    )
+
+                with (
+                    get_context().override_server_args(),
+                    patch.object(deepseek_v2_mod, "_is_cuda", True),
+                    patch.object(deepseek_v2_mod, "_is_hip", False),
+                    patch.object(
+                        deepseek_v2_mod, "get_moe_runner_backend", return_value=backend
+                    ),
+                    patch.object(
+                        deepseek_v2_mod,
+                        "should_use_flashinfer_cutlass_moe_fp4_allgather",
+                        return_value=False,
+                    ),
+                    patch.object(
+                        deepseek_v2_mod,
+                        "is_in_tc_piecewise_cuda_graph",
+                        return_value=False,
+                    ),
+                    patch.object(
+                        fi_trtllm_mod, "quantize_hidden_states_fp4", _fake_quant_fp4
+                    ),
+                    patch.object(
+                        torch.cuda, "current_stream", return_value=main_stream
+                    ),
+                    patch.object(
+                        torch.cuda, "is_current_stream_capturing", return_value=True
+                    ),
+                    patch.object(torch.cuda, "stream", _fake_stream_ctx),
+                ):
+                    moe.forward_normal_dual_stream(
+                        torch.ones(4, 8, dtype=torch.bfloat16), return_moe_output=True
+                    )
+
+                if is_ml4:
+                    self.assertEqual(quant_streams, [routed_quant_stream])
+                    routed_quant_stream.wait_stream.assert_called_once_with(main_stream)
+                    self.assertIsInstance(seen_pre_quant[0], Nvfp4RoutedInputPreQuant)
+                    self.assertIs(seen_pre_quant[0].ready, ready_event)
+                else:
+                    self.assertEqual(quant_streams, [])
+                    routed_quant_stream.wait_stream.assert_not_called()
+                    self.assertEqual(seen_pre_quant, [None])
+
+    def test_eager_shared_expert_overlap_scoped_to_ml4(self):
+        for is_ml4 in (False, True):
+            with self.subTest(is_ml4=is_ml4):
+                moe = object.__new__(DeepseekV2MoE)
+                nn.Module.__init__(moe)
+                moe._is_mistral_large_4 = is_ml4
+                moe.shared_experts = None
+                moe.num_fused_shared_experts = 0
+                moe._fuse_shared_experts_inside_sbo = False
+                moe.routed_scaling_factor = 1.0
+                moe._shared_expert_tp1 = False
+                moe._maybe_quant_moe_input_once = lambda h: None
+                moe._gate_and_topk = lambda *args: object()
+
+                alt_stream = SimpleNamespace(wait_stream=MagicMock())
+                main_stream = SimpleNamespace(wait_stream=MagicMock())
+                moe.alt_stream = alt_stream
+
+                in_alt = [False]
+                shared_ran_in_alt = []
+
+                @contextlib.contextmanager
+                def _fake_stream_ctx(s):
+                    prev = in_alt[0]
+                    in_alt[0] = s is alt_stream
+                    try:
+                        yield
+                    finally:
+                        in_alt[0] = prev
+
+                def _forward_shared(h, *args, **kwargs):
+                    shared_ran_in_alt.append(in_alt[0])
+                    return h * 2.0
+
+                moe._forward_shared_experts = _forward_shared
+                experts = MagicMock(side_effect=lambda h, topk: h + 1.0)
+                experts.moe_runner_config = SimpleNamespace(inplace=False)
+                experts.quant_method = object()
+                moe.experts = experts
+
+                with (
+                    patch.object(deepseek_v2_mod, "_is_cuda", True),
+                    patch.object(deepseek_v2_mod, "_use_aiter_gfx95", False),
+                    patch.object(
+                        deepseek_v2_mod,
+                        "is_in_breakable_cuda_graph",
+                        return_value=False,
+                    ),
+                    patch.object(
+                        deepseek_v2_mod,
+                        "is_in_tc_piecewise_cuda_graph",
+                        return_value=False,
+                    ),
+                    patch.object(torch.compiler, "is_compiling", return_value=False),
+                    patch.object(
+                        torch.cuda, "current_stream", return_value=main_stream
+                    ),
+                    patch.object(
+                        torch.cuda, "is_current_stream_capturing", return_value=True
+                    ),
+                    patch.object(torch.cuda, "stream", _fake_stream_ctx),
+                ):
+                    out = moe.forward_normal(torch.ones(4, 8), return_moe_output=True)
+
+                self.assertEqual(shared_ran_in_alt, [is_ml4])
+                self.assertEqual(alt_stream.wait_stream.called, is_ml4)
+                self.assertEqual(main_stream.wait_stream.called, is_ml4)
+                self.assertIsNotNone(out.shared)
+
+
+_ML4_NUM_LAYERS = 72
+_ML4_KV_SOURCES = list(range(_ML4_NUM_LAYERS))
+for _consumer in range(39, _ML4_NUM_LAYERS, 4):
+    _ML4_KV_SOURCES[_consumer] = 35
+
+
+class TestMistralLarge4PipelineParallel(CustomTestCase):
+    def test_default_partitions_keep_provider_with_consumers(self):
+        expected = {
+            1: [(0, 72)],
+            2: [(0, 35), (35, 72)],
+            3: [(0, 17), (17, 35), (35, 72)],
+            4: [(0, 11), (11, 23), (23, 35), (35, 72)],
+        }
+        for pp_size, ranges in expected.items():
+            with self.subTest(pp_size=pp_size):
+                got = [
+                    get_pp_indices(
+                        _ML4_NUM_LAYERS,
+                        rank,
+                        pp_size,
+                        kv_source_layers=_ML4_KV_SOURCES,
+                    )
+                    for rank in range(pp_size)
+                ]
+                self.assertEqual(got, ranges)
+
+    def test_non_sharing_matches_legacy_even_split(self):
+        identity = list(range(10))
+        for pp_size in (1, 2, 3, 4):
+            for rank in range(pp_size):
+                self.assertEqual(
+                    get_pp_indices(10, rank, pp_size, kv_source_layers=identity),
+                    get_pp_indices(10, rank, pp_size),
+                )
+
+    def test_multiple_disjoint_kv_sharing_groups(self):
+        # 16 layers: provider 2 -> {4, 6}, provider 10 -> {12, 14}
+        sources = list(range(16))
+        sources[4] = sources[6] = 2
+        sources[12] = sources[14] = 10
+        got = [
+            get_pp_indices(16, rank, 2, kv_source_layers=sources) for rank in range(2)
+        ]
+        self.assertEqual(got, [(0, 8), (8, 16)])
+
+    def test_custom_valid_partition_accepted(self):
+        for partitions in ([35, 37], [34, 38], [16, 19, 37]):
+            with self.subTest(partitions=partitions):
+                _validate_pp_kv_sharing_partition(
+                    partitions,
+                    _ML4_KV_SOURCES,
+                    ",".join(map(str, partitions)),
+                )
+
+    def test_custom_invalid_partition_names_provider_and_consumers(self):
+        for partitions, expected_consumer in (
+            ([36, 36], 39),
+            ([24, 24, 24], 51),
+            ([18, 18, 18, 18], 39),
+        ):
+            part = ",".join(map(str, partitions))
+            with (
+                self.subTest(partition=part),
+                self.assertRaisesRegex(
+                    ValueError,
+                    rf"SGLANG_PP_LAYER_PARTITION=.*{expected_consumer}.*provider layer 35",
+                ),
+            ):
+                _validate_pp_kv_sharing_partition(partitions, _ML4_KV_SOURCES, part)
+
+    def test_pp_size_exceeding_atomic_spans_raises_clear_error(self):
+        # ML4 has 36 indivisible spans ([0]..[34], [35..71]).
+        with self.assertRaisesRegex(
+            ValueError, r"at most 36 stages.*provider layer 35"
+        ):
+            get_pp_indices(_ML4_NUM_LAYERS, 0, 37, kv_source_layers=_ML4_KV_SOURCES)
+
+
+if __name__ == "__main__":
+    unittest.main()
