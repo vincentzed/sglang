@@ -34,7 +34,11 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
 from sglang.srt.models.dspark import RNNHead
-from sglang.srt.models.dspark_mla import MistralLarge4DSparkModel, MLADSparkModel
+from sglang.srt.models.dspark_mla import (
+    MistralLarge4DSparkModel,
+    MistralLarge4RNNHead,
+    MLADSparkModel,
+)
 from sglang.srt.models.mistral_large_4 import MistralLarge4AttentionMLA
 from sglang.srt.runtime_context import get_context, get_model
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -258,7 +262,7 @@ class TestMistralLarge4DPAttention(CustomTestCase):
             model.is_nemotron_35_draft = False
             model.logits_mup_width_multiplier = None
             model._base_logits_gatherer = None
-            mh = object.__new__(RNNHead)
+            mh = object.__new__(MistralLarge4RNNHead)
             nn.Module.__init__(mh)
             mh.vocab_shard = None
             shard_calls = []
@@ -270,7 +274,7 @@ class TestMistralLarge4DPAttention(CustomTestCase):
         lm_head = SimpleNamespace(tp_size=4, use_attn_tp_group=False, org_vocab_size=32)
 
         with get_context().override_server_args():
-            # 1) TP>1 + W2 TP shard enabled: shards RNNHead on lm_head, no gatherer.
+            # 1) TP>1 + W2 TP shard enabled: shards the RNN head on lm_head, no gatherer.
             model, shard_calls = _make_model()
             with (
                 envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
@@ -350,6 +354,33 @@ class TestMistralLarge4DPAttention(CustomTestCase):
                 model.attach_shared_modules(embed_tokens=embed, lm_head=tp1_lm_head)
             self.assertEqual(shard_calls, [])
             self.assertIsNone(model._base_logits_gatherer)
+
+
+class TestMistralLarge4DSparkRNNHead(CustomTestCase):
+    def test_block_projected_steps_match_the_rnn_head(self):
+        """Projecting the block's hidden states once in init_state keeps every step's
+        bias and state equal to RNNHead's per-step joint projection."""
+        torch.manual_seed(0)
+        bs, steps, rank, hidden, vocab = 3, 4, 8, 16, 32
+        ref_head = RNNHead(vocab_size=vocab, markov_rank=rank, hidden_size=hidden)
+        head = MistralLarge4RNNHead(
+            vocab_size=vocab, markov_rank=rank, hidden_size=hidden
+        )
+        head.load_state_dict(ref_head.state_dict())
+        hidden_states = torch.randn(bs, steps, hidden)
+        tokens = torch.randint(0, vocab, (bs, steps))
+        ref_state = ref_head.init_state(hidden_states)
+        state = head.init_state(hidden_states)
+        for step in range(steps):
+            step_hidden = hidden_states[:, step]
+            ref_bias, ref_state = ref_head.step_bias(
+                tokens[:, step], hidden_states=step_hidden, state=ref_state
+            )
+            bias, state = head.step_bias(
+                tokens[:, step], hidden_states=step_hidden, state=state
+            )
+            torch.testing.assert_close(bias, ref_bias)
+            torch.testing.assert_close(state.state, ref_state)
 
 
 class _FakeFp8Weight:

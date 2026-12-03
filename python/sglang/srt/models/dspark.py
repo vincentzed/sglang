@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
 
 import msgspec
 import torch
@@ -10,7 +10,6 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
-from sglang.kernels.ops.speculative.inkling2_mtp import rnn_gates
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -419,50 +418,32 @@ class GatedMarkovHead(VanillaMarkov):
         return self.project_bias(gate * prev_embeddings), state
 
 
-class RNNHeadState(NamedTuple):
-    # [bs, markov_rank]; None before the block's first step.
-    state: Optional[torch.Tensor]
-    # [bs, steps, 3 * markov_rank]: joint_proj of each step's hidden, bias included.
-    hidden_proj: torch.Tensor
-    step: int
-
-
 class RNNHead(VanillaMarkov):
     def __init__(self, *, vocab_size: int, markov_rank: int, hidden_size: int) -> None:
         super().__init__(vocab_size=vocab_size, markov_rank=markov_rank)
         self.hidden_size = int(hidden_size)
         self.state_size = markov_rank
         self.joint_proj = nn.Linear(2 * markov_rank + self.hidden_size, 3 * markov_rank)
-        self._split_joint_weights: Optional[
-            Tuple[Tuple[int, int], torch.Tensor, torch.Tensor, torch.Tensor]
-        ] = None
 
-    def _get_split_joint_weights(
+    def _rnn_step(
         self,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        w = self.joint_proj.weight
-        key = (w.data_ptr(), w._version)
-        cached = self._split_joint_weights
-        if cached is not None and cached[0] == key:
-            return cached[1], cached[2], cached[3]
-        r = self.markov_rank
-        w_sp = w[:, : 2 * r].contiguous()
-        w_prev = w_sp[:, r : 2 * r].contiguous()
-        w_hidden = w[:, 2 * r :].contiguous()
-        if not (w.is_cuda and torch.cuda.is_current_stream_capturing()):
-            self._split_joint_weights = (key, w_sp, w_prev, w_hidden)
-        return w_sp, w_prev, w_hidden
+        state: torch.Tensor,
+        prev_embeddings: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        z = torch.cat([state, prev_embeddings, hidden_states], dim=-1)
+        gate_raw, candidate_raw, output_raw = self.joint_proj(z).chunk(3, dim=-1)
+        gate = torch.sigmoid(gate_raw)
+        candidate = torch.tanh(candidate_raw)
+        new_state = gate * state + (1.0 - gate) * candidate
+        bias = self.project_bias(torch.tanh(output_raw))
+        return new_state, bias
 
     def init_state(
         self, hidden_states: Optional[torch.Tensor]
-    ) -> Union[torch.Tensor, RNNHeadState]:
+    ) -> Optional[torch.Tensor]:
         if hidden_states is None:
             raise ValueError("RNNHead requires hidden_states.")
-        if hidden_states.ndim == 3:
-            # A whole block's hidden states: project them once for every step.
-            _, _, w_hidden = self._get_split_joint_weights()
-            hidden_proj = F.linear(hidden_states, w_hidden, self.joint_proj.bias)
-            return RNNHeadState(state=None, hidden_proj=hidden_proj, step=0)
         return torch.zeros(
             hidden_states.shape[0],
             self.markov_rank,
@@ -470,60 +451,21 @@ class RNNHead(VanillaMarkov):
             dtype=hidden_states.dtype,
         )
 
-    @staticmethod
-    def _gates(
-        proj: torch.Tensor, state: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # rnn_gates rounds each op to BF16 like the eager BF16 ops below.
-        if (
-            proj.is_cuda
-            and proj.dtype == torch.bfloat16
-            and not torch.compiler.is_compiling()
-        ):
-            return rnn_gates(proj, state)
-        gate_raw, candidate_raw, output_raw = proj.chunk(3, dim=-1)
-        gate = torch.sigmoid(gate_raw)
-        candidate = torch.tanh(candidate_raw)
-        return gate * state + (1.0 - gate) * candidate, torch.tanh(output_raw)
-
-    def _rnn_step_latent(
-        self,
-        prev_tokens: torch.Tensor,
-        *,
-        hidden_states: Optional[torch.Tensor],
-        state: Union[torch.Tensor, RNNHeadState],
-    ) -> Tuple[torch.Tensor, Union[torch.Tensor, RNNHeadState]]:
-        prev_emb = self.get_prev_embeddings(prev_tokens)
-        if not isinstance(state, RNNHeadState):
-            z = torch.cat([state, prev_emb, hidden_states], dim=-1)
-            new_state, latent = self._gates(self.joint_proj(z), state)
-            return latent, new_state
-        w_sp, w_prev, _ = self._get_split_joint_weights()
-        hidden_proj = state.hidden_proj[:, state.step]
-        if state.state is None:
-            proj = torch.addmm(hidden_proj, prev_emb, w_prev.t())
-            rnn_state = proj.new_zeros(proj.shape[0], self.markov_rank)
-        else:
-            rnn_in = torch.cat([state.state, prev_emb], dim=-1)
-            proj = torch.addmm(hidden_proj, rnn_in, w_sp.t())
-            rnn_state = state.state
-        new_state, latent = self._gates(proj, rnn_state)
-        return latent, state._replace(state=new_state, step=state.step + 1)
-
     def step_bias(
         self,
         prev_tokens: torch.Tensor,
         *,
         hidden_states: Optional[torch.Tensor],
-        state: Union[torch.Tensor, RNNHeadState],
-    ) -> Tuple[torch.Tensor, Union[torch.Tensor, RNNHeadState]]:
-        latent, next_state = self._rnn_step_latent(
-            prev_tokens, hidden_states=hidden_states, state=state
-        )
-        return self.project_bias(latent), next_state
+        state: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        prev_emb = self.get_prev_embeddings(prev_tokens)
+        state, bias = self._rnn_step(state, prev_emb, hidden_states)
+        return bias, state
 
 
-def build_markov_head(config) -> Optional[nn.Module]:
+def build_markov_head(
+    config, *, rnn_head_cls: type[RNNHead] = RNNHead
+) -> Optional[nn.Module]:
     markov_rank = int(getattr(config, "markov_rank", 0))
     if markov_rank <= 0:
         raise ValueError(
@@ -540,7 +482,7 @@ def build_markov_head(config) -> Optional[nn.Module]:
             vocab_size=vocab_size, markov_rank=markov_rank, hidden_size=hidden_size
         )
     if markov_head_type == "rnn":
-        return RNNHead(
+        return rnn_head_cls(
             vocab_size=vocab_size, markov_rank=markov_rank, hidden_size=hidden_size
         )
     raise ValueError(f"Unsupported DSpark markov_head_type={markov_head_type!r}.")
@@ -663,6 +605,7 @@ class DSparkDraftMixin:
     vocab_sharded_markov_heads: Tuple[type, ...] = (VanillaMarkov,)
     # --speculative-dspark-lm-head-dtype also quantizes the markov_w2 bias projection.
     quantize_markov_bias = False
+    rnn_head_cls: type[RNNHead] = RNNHead
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
@@ -682,7 +625,7 @@ class DSparkDraftMixin:
                 config, quant_config, prefix
             )
         else:
-            self.markov_head = build_markov_head(config)
+            self.markov_head = build_markov_head(config, rnn_head_cls=self.rnn_head_cls)
         self.confidence_head = build_confidence_head(config)
         self.lm_head: Optional[nn.Module] = None
         self._glm_dspark_quarot_config = None

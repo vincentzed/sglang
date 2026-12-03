@@ -4,13 +4,14 @@ the K head dim) because the draft pool indexed by target ids is an MHA pool."""
 from __future__ import annotations
 
 import re
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
+from sglang.kernels.ops.speculative.inkling2_mtp import rnn_gates
 from sglang.srt.configs.model_config import compute_mla_mscale_scaling
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
@@ -545,6 +546,88 @@ class _MistralLarge4DSparkMLADecoderLayer(MistralDSparkMLADecoderLayer):
     attention_cls = _MistralLarge4DSparkMLAAttention
 
 
+class RNNHeadState(NamedTuple):
+    # [bs, markov_rank]; None before the block's first step.
+    state: Optional[torch.Tensor]
+    # [bs, steps, 3 * markov_rank]: joint_proj of each step's hidden, bias included.
+    hidden_proj: torch.Tensor
+    step: int
+
+
+class MistralLarge4RNNHead(RNNHead):
+    """RNNHead that projects a whole block's hidden states once in init_state."""
+
+    _split_joint_weights: Optional[
+        Tuple[Tuple[int, int], torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = None
+
+    def _get_split_joint_weights(
+        self,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        w = self.joint_proj.weight
+        key = (w.data_ptr(), w._version)
+        cached = self._split_joint_weights
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2], cached[3]
+        r = self.markov_rank
+        w_sp = w[:, : 2 * r].contiguous()
+        w_prev = w_sp[:, r : 2 * r].contiguous()
+        w_hidden = w[:, 2 * r :].contiguous()
+        if not (w.is_cuda and torch.cuda.is_current_stream_capturing()):
+            self._split_joint_weights = (key, w_sp, w_prev, w_hidden)
+        return w_sp, w_prev, w_hidden
+
+    def init_state(
+        self, hidden_states: Optional[torch.Tensor]
+    ) -> Union[torch.Tensor, RNNHeadState]:
+        if hidden_states is None or hidden_states.ndim != 3:
+            return super().init_state(hidden_states)
+        _, _, w_hidden = self._get_split_joint_weights()
+        hidden_proj = F.linear(hidden_states, w_hidden, self.joint_proj.bias)
+        return RNNHeadState(state=None, hidden_proj=hidden_proj, step=0)
+
+    @staticmethod
+    def _gates(
+        proj: torch.Tensor, state: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # rnn_gates rounds each op to BF16 like the eager BF16 ops below.
+        if (
+            proj.is_cuda
+            and proj.dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+        ):
+            return rnn_gates(proj, state)
+        gate_raw, candidate_raw, output_raw = proj.chunk(3, dim=-1)
+        gate = torch.sigmoid(gate_raw)
+        candidate = torch.tanh(candidate_raw)
+        return gate * state + (1.0 - gate) * candidate, torch.tanh(output_raw)
+
+    def step_bias(
+        self,
+        prev_tokens: torch.Tensor,
+        *,
+        hidden_states: Optional[torch.Tensor],
+        state: Union[torch.Tensor, RNNHeadState],
+    ) -> Tuple[torch.Tensor, Union[torch.Tensor, RNNHeadState]]:
+        if not isinstance(state, RNNHeadState):
+            return super().step_bias(
+                prev_tokens, hidden_states=hidden_states, state=state
+            )
+        prev_emb = self.get_prev_embeddings(prev_tokens)
+        w_sp, w_prev, _ = self._get_split_joint_weights()
+        hidden_proj = state.hidden_proj[:, state.step]
+        if state.state is None:
+            proj = torch.addmm(hidden_proj, prev_emb, w_prev.t())
+            rnn_state = proj.new_zeros(proj.shape[0], self.markov_rank)
+        else:
+            rnn_in = torch.cat([state.state, prev_emb], dim=-1)
+            proj = torch.addmm(hidden_proj, rnn_in, w_sp.t())
+            rnn_state = state.state
+        new_state, latent = self._gates(proj, rnn_state)
+        next_state = state._replace(state=new_state, step=state.step + 1)
+        return self.project_bias(latent), next_state
+
+
 class MistralLarge4DSparkModel(MLADSparkModel):
     """The DSpark draft bundled in a Mistral Large 4 checkpoint (``mtp_dspark.*``).
 
@@ -555,8 +638,9 @@ class MistralLarge4DSparkModel(MLADSparkModel):
 
     decoder_layer_cls = _MistralLarge4DSparkMLADecoderLayer
     supports_vocab_parallel_draft_logits = True
-    vocab_sharded_markov_heads = (VanillaMarkov, GatedMarkovHead, RNNHead)
+    vocab_sharded_markov_heads = (VanillaMarkov, GatedMarkovHead, MistralLarge4RNNHead)
     quantize_markov_bias = True
+    rnn_head_cls = MistralLarge4RNNHead
     supports_pre_gather_target_hidden_projection = False
     owns_block_embedding = True
 
