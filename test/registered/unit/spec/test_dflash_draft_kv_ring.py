@@ -266,8 +266,18 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
             self.assertEqual(
                 self._resolve(_dspark_args(ml4), ml4), (True, "trtllm_mha")
             )
-            fa3 = _dspark_args(ml4, speculative_draft_attention_backend="fa3")
-            self.assertEqual(self._resolve(fa3, ml4, sm100=False), (True, "fa3"))
+        # Asked for, it also runs under PD and on the other paged-ring backends.
+        cases = {
+            "pd decode": (_dspark_args(ml4, disaggregation_mode="decode"), True),
+            "fa3": (
+                _dspark_args(ml4, speculative_draft_attention_backend="fa3"),
+                False,
+            ),
+        }
+        for name, (args, sm100) in cases.items():
+            backend = args.speculative_draft_attention_backend or "trtllm_mha"
+            with self.subTest(name), _switch(True):
+                self.assertEqual(self._resolve(args, ml4, sm100=sm100), (True, backend))
 
     def test_off_where_it_does_not_fit_with_the_draft_backend_kept(self):
         """Unrequested, a ring that does not fit leaves the launch as it was."""
@@ -280,6 +290,17 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
             "flashinfer": (
                 None,
                 _dspark_args(ml4, speculative_draft_attention_backend="flashinfer"),
+                True,
+            ),
+            "fa3 unasked": (
+                None,
+                _dspark_args(ml4, speculative_draft_attention_backend="fa3"),
+                False,
+            ),
+            # Each PD server resolves the ring alone; both must ask for it.
+            "pd unasked": (
+                None,
+                _dspark_args(ml4, disaggregation_mode="prefill"),
                 True,
             ),
         }

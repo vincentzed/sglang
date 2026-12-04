@@ -1229,7 +1229,7 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
 
 def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
     """Mistral Large 4's all-sliding-window DSpark draft keeps its KV in the DFLASH
-    ring unless SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0; other DSpark drafts never do."""
+    ring where it fits; other DSpark drafts never do."""
     from sglang.srt.configs.model_config import is_mistral_large_4
     from sglang.srt.speculative.dspark_components.dspark_config import (
         normalize_dspark_draft_hf_config,
@@ -1245,6 +1245,18 @@ def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
     # Left unnamed, the draft runs on flashinfer, which reads no ring.
     if draft_backend is None and get_platform().is_sm100:
         draft_backend = "trtllm_mha"
+    # Unrequested, only a trtllm_mha draft outside PD takes it: PD peers resolve
+    # the ring on their own flags, so a pair must ask for it on both.
+    if switch is None and (
+        draft_backend != "trtllm_mha" or cfg.disaggregation_mode != "null"
+    ):
+        logger.info(
+            "DSpark draft KV ring: off; SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 asks "
+            "for it on draft backend %s, disaggregation mode %s.",
+            draft_backend,
+            cfg.disaggregation_mode,
+        )
+        return
     reason = (
         "no --speculative-draft-attention-backend that reads the ring is named"
         if draft_backend is None

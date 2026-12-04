@@ -1988,8 +1988,8 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
-    # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
-    # startup to off where it does not fit. Unset: on only for Mistral Large 4 DSpark.
+    # The DFLASH draft KV ring (speculative/dflash_draft_ring.py), off where it does
+    # not fit; unset, on only for Mistral Large 4 DSpark on trtllm_mha outside PD.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(None)
     # DFLASH sampled verify on each row's top-k support, all-gathered from the
     # target's vocab shards instead of the full logits; batches the support
