@@ -139,6 +139,7 @@ def gdn_prefill_qkv_prepare_kernel(
     v_stride_t,
     v_stride_h,
     v_stride_d,
+    eps,
     T,
     H_QK: tl.constexpr,
     H_V: tl.constexpr,
@@ -146,7 +147,7 @@ def gdn_prefill_qkv_prepare_kernel(
     BT: tl.constexpr,
     BD: tl.constexpr,
 ):
-    """Materialize strided Q/K/V into token-major tensors in one launch."""
+    """Materialize strided Q/K/V and L2-normalize Q/K in one launch."""
     token_block = tl.program_id(0).to(tl.int64)
     head_idx = tl.program_id(1)
 
@@ -170,6 +171,10 @@ def gdn_prefill_qkv_prepare_kernel(
         )
         q_values = tl.load(q_block, mask=m_x, other=0.0).to(tl.float32)
         k_values = tl.load(k_block, mask=m_x, other=0.0).to(tl.float32)
+        q_var = tl.sum(q_values * q_values, axis=1)
+        q_values = q_values / tl.sqrt(q_var + eps)[:, None]
+        k_var = tl.sum(k_values * k_values, axis=1)
+        k_values = k_values / tl.sqrt(k_var + eps)[:, None]
         q_output_block = q_out + head_idx * D + o_t[:, None] * (H_QK * D) + o_d[None, :]
         k_output_block = k_out + head_idx * D + o_t[:, None] * (H_QK * D) + o_d[None, :]
         tl.store(
@@ -257,16 +262,17 @@ def gdn_prefill_qkv_prepare_fwd(
         v.stride(0),
         v.stride(1),
         v.stride(2),
+        eps,
         T=T,
         H_QK=H_QK,
         H_V=H_V,
         D=D,
         BT=BT,
         BD=BD,
-        num_warps=4,
-        num_stages=2,
+        num_warps=8,
+        num_stages=3,
     )
-    return l2norm_fwd(q_out, eps), l2norm_fwd(k_out, eps), v_out
+    return q_out, k_out, v_out
 
 
 class L2NormFunction(torch.autograd.Function):

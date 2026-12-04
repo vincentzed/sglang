@@ -137,9 +137,13 @@ def _layer_norm_fwd_1pass_kernel(
     IS_RMS_NORM: tl.constexpr,
     ACTIVATION: tl.constexpr,
     USE_GDC: tl.constexpr = False,
+    STORE_RSTD: tl.constexpr = True,
     Q=None,
     S=None,
     QUANT: tl.constexpr = False,
+    QUANT_UE8M0: tl.constexpr = False,
+    QUANT_HEADS: tl.constexpr = 1,
+    QUANT_STRIDE_M: tl.constexpr = 1,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
@@ -158,7 +162,6 @@ def _layer_norm_fwd_1pass_kernel(
 
     # Base pointers
     X_base = X + row_offsets + col_offsets
-    Y_base = Y + rows[:, None] * stride_y_row + col_offsets
 
     # Create mask for valid rows and columns
     row_mask = rows[:, None] < M
@@ -199,10 +202,11 @@ def _layer_norm_fwd_1pass_kernel(
 
     rstd = tl.rsqrt(var + eps)  # Shape: [ROWS_PER_BLOCK]
 
-    # Store rstd for each row
-    rstd_offsets = group * M + rows
-    rstd_mask = rows < M
-    tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
+    if STORE_RSTD:
+        # Store rstd for each row
+        rstd_offsets = group * M + rows
+        rstd_mask = rows < M
+        tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
 
     # Load weights and biases (broadcast across rows)
     w_offsets = cols + group * N
@@ -235,13 +239,29 @@ def _layer_norm_fwd_1pass_kernel(
             y *= tl.sigmoid(z)
 
     if QUANT:  # the block is one token: per-token FP8 as _per_token_group_quant_8bit
-        y = tl.where(mask, y.to(Y.dtype.element_ty).to(tl.float32), 0.0)
+        y = tl.where(mask, y.to(X.dtype.element_ty).to(tl.float32), 0.0)
         y_s = tl.maximum(tl.max(tl.abs(y)), 1e-10) / 448.0
         y_q = tl.clamp(y * (1.0 / y_s), -448.0, 448.0).to(Q.dtype.element_ty)
         tl.store(Q + rows[:, None] * N + col_offsets, y_q, mask=mask)
         tl.store(S + tl.program_id(0), y_s)
+    elif QUANT_UE8M0:  # each row (128 dims) is one DeepGEMM [1, 128] UE8M0 group
+        y = tl.where(mask, y.to(X.dtype.element_ty).to(tl.float32), 0.0)
+        _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), 1e-10)
+        raw_scale = tl.maximum(_absmax / 448.0, 1e-10)
+        raw_u32 = raw_scale.to(tl.uint32, bitcast=True)
+        exp_u32 = ((raw_u32 + 0x007FFFFF) >> 23) & 0xFF
+        y_s = (exp_u32 << 23).to(tl.float32, bitcast=True)
+        y_q = tl.clamp(y / y_s[:, None], -448.0, 448.0).to(Q.dtype.element_ty)
+        tl.store(Q + rows[:, None] * N + cols[None, :], y_q, mask=mask)
+        exp_u8 = exp_u32.to(tl.uint8)
+        rows_i64 = rows.to(tl.int64)
+        tok = rows_i64 // QUANT_HEADS
+        grp = rows_i64 % QUANT_HEADS
+        s_off = ((grp >> 2) * QUANT_STRIDE_M + tok) * 4 + (grp & 3)
+        tl.store(S + s_off, exp_u8, mask=rows < M)
     else:
         # Write output
+        Y_base = Y + rows[:, None] * stride_y_row + col_offsets
         tl.store(Y_base, y, mask=mask)
 
     if USE_GDC:
@@ -284,6 +304,8 @@ def _layer_norm_fwd(
     is_rms_norm=False,
     activation: str = "swish",
     quant_heads: int = 0,
+    store_rstd: bool = True,
+    quant_ue8m0_packed: bool = False,
 ):
     M, N = x.shape
     if group_size is None:
@@ -304,18 +326,25 @@ def _layer_norm_fwd(
     if bias is not None:
         assert bias.stride(-1) == 1
         assert bias.shape == (N,)
-    # allocate output
-    if out is not None:
+    skip_out_alloc = bool(quant_heads and quant_ue8m0_packed)
+    if skip_out_alloc:
+        out = None
+    elif out is not None:
         assert out.shape == x.shape
+        assert out.stride(-1) == 1
     else:
         out = torch.empty_like(x)
-    assert out.stride(-1) == 1
+        assert out.stride(-1) == 1
     mean = (
         torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
         if not is_rms_norm
         else None
     )
-    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    rstd = (
+        torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+        if store_rstd
+        else None
+    )
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
@@ -327,19 +356,46 @@ def _layer_norm_fwd(
     rows_per_block = calc_rows_per_block(M, x.device)
     num_warps = max(num_warps, rows_per_block // MAX_ROWS_PER_BLOCK)
     quant = {}
-    # quant_heads: one block per token, same per-warp row split (rows round identically), FP8 (q, scale) out
+    # quant_heads: FP8 (q, scale) output. With quant_ue8m0_packed, emit [1, 128]
+    # packed int32 column-major TMA-aligned UE8M0 scales for DeepGEMM Blackwell.
     if quant_heads:
         assert ngroups == 1 and M % quant_heads == 0
-        # at most 1024 threads (16 wave64s) per block; each row still reduces inside one warp
-        num_warps = min(num_warps * quant_heads // rows_per_block, 16)
-        rows_per_block = quant_heads
-        q = torch.empty(
-            (M // quant_heads, quant_heads * N),
-            dtype=torch.float8_e4m3fn,
-            device=x.device,
-        )
-        s = torch.empty((M // quant_heads, 1), dtype=torch.float32, device=x.device)
-        quant = {"Q": q, "S": s, "QUANT": True}
+        if quant_ue8m0_packed:
+            assert N == 128 and quant_heads % 4 == 0
+            num_tokens = M // quant_heads
+            aligned_m = ((num_tokens + 3) // 4) * 4
+            packed_groups = quant_heads // 4
+            q = torch.empty(
+                (num_tokens, quant_heads * N),
+                dtype=torch.float8_e4m3fn,
+                device=x.device,
+            )
+            s_raw = torch.empty(
+                (packed_groups, aligned_m),
+                dtype=torch.int32,
+                device=x.device,
+            )
+            s = s_raw.transpose(-1, -2)[:num_tokens, :]
+            quant = {
+                "Q": q,
+                "S": s_raw.view(torch.uint8),
+                "QUANT_UE8M0": True,
+                "QUANT_HEADS": quant_heads,
+                "QUANT_STRIDE_M": aligned_m,
+            }
+        else:
+            # at most 1024 threads (16 wave64s) per block; each row still reduces inside one warp
+            num_warps = min(num_warps * quant_heads // rows_per_block, 16)
+            rows_per_block = quant_heads
+            q = torch.empty(
+                (M // quant_heads, quant_heads * N),
+                dtype=torch.float8_e4m3fn,
+                device=x.device,
+            )
+            s = torch.empty(
+                (M // quant_heads, 1), dtype=torch.float32, device=x.device
+            )
+            quant = {"Q": q, "S": s, "QUANT": True}
     # Update grid to use rows_per_block
     grid = (cdiv(M, rows_per_block), ngroups)
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
@@ -367,7 +423,7 @@ def _layer_norm_fwd(
             mean,
             rstd,
             x.stride(0),
-            out.stride(0),
+            out.stride(0) if out is not None else 0,
             z.stride(0) if z is not None and not z_is_3d else 0,
             z.stride(0) if z_is_3d else 0,
             z.stride(1) if z_is_3d else 0,
@@ -382,6 +438,7 @@ def _layer_norm_fwd(
             Z_HEADS=z.shape[1] if z_is_3d else 1,
             NORM_BEFORE_GATE=norm_before_gate,
             IS_RMS_NORM=is_rms_norm,
+            STORE_RSTD=store_rstd,
             num_warps=num_warps,
             ACTIVATION=activation,
             **pdl_kwargs,
@@ -488,6 +545,7 @@ def rms_norm_gated(
         norm_before_gate=norm_before_gate,
         is_rms_norm=is_rms_norm,
         activation=activation,
+        store_rstd=False,
     )
     return y.reshape(x_shape_og)
 

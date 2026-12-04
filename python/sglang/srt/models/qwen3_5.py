@@ -310,6 +310,50 @@ def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
     )
 
 
+def _deepgemm_block_ue8m0_tuple_input(
+    linear: nn.Module, num_tokens: int, nv: int, head_v_dim: int
+) -> bool:
+    """Whether GDN norm can emit (fp8, packed UE8M0 scale) directly for DeepGEMM block-128 out_proj."""
+    if (
+        num_tokens <= 0
+        or head_v_dim != 128
+        or nv % 4 != 0
+        or not envs.SGLANG_OPT_GDN_NORM_FP8_UE8M0.get()
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    qm = getattr(linear, "quant_method", None)
+    weight = getattr(linear, "weight", None)
+    if (
+        type(qm).__name__ != "Fp8LinearMethod"
+        or getattr(qm, "block_fp8_as_mxfp8", False)
+        or getattr(qm, "use_marlin", False)
+        or list(getattr(qm, "weight_block_size", ())) != [128, 128]
+        or weight is None
+        or weight.ndim != 2
+        or weight.dtype != torch.float8_e4m3fn
+        or not weight.is_contiguous()
+        or weight.shape[0] % 64 != 0
+        or weight.shape[1] != nv * head_v_dim
+    ):
+        return False
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.layers.quantization.fp8_utils import (
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+    from sglang.srt.utils.device import get_platform
+
+    return bool(
+        get_platform().is_blackwell
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        and getattr(qm, "w8a8_block_fp8_linear", None)
+        is deepgemm_w8a8_block_fp8_linear_with_fallback
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
 def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
     """Whether the producer hands ``linear`` a per-token FP8 (q, scale) pair for the gfx950 small-M FP8 GEMM."""
     scheme = getattr(linear, "scheme", None)
@@ -1107,6 +1151,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out = core_attn_out_pad
 
         nv = self.num_v_heads // self.attn_tp_size
+        num_gdn_tokens = core_attn_out.shape[0] // nv
         if not use_strided_prefill_z and _fp8_tuple_input(self.out_proj, len(z) // nv):
             fp8, _, _ = _layer_norm_fwd(
                 core_attn_out,
@@ -1117,8 +1162,33 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 is_rms_norm=True,
                 activation=self.norm.activation,
                 quant_heads=nv,
+                store_rstd=False,
             )
             return self.out_proj(fp8)[0]
+        if (
+            self.norm.norm_before_gate
+            and core_attn_out.is_cuda
+            and core_attn_out.shape[1] == self.head_v_dim
+            and len(z_shape_og) >= 2
+            and _deepgemm_block_ue8m0_tuple_input(
+                self.out_proj, num_gdn_tokens, nv, self.head_v_dim
+            )
+        ):
+            fp8, _, _ = _layer_norm_fwd(
+                core_attn_out,
+                self.norm.weight,
+                None,
+                self.norm.eps,
+                z=z,
+                norm_before_gate=self.norm.norm_before_gate,
+                is_rms_norm=True,
+                activation=self.norm.activation,
+                quant_heads=nv,
+                store_rstd=False,
+                quant_ue8m0_packed=True,
+            )
+            out, _ = self.out_proj(fp8)
+            return out.reshape(*z_shape_og[:-2], out.shape[-1])
 
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
