@@ -12,6 +12,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from packaging.version import Version
+
 from sglang.kernels.jit.cute_aot_cache import (
     JITCache,
     JITPersistentCache,
@@ -76,6 +78,10 @@ class _PersistentCompileDict(dict):
         cache, disk_key = disk
         try:
             cache[disk_key] = fn
+        except AttributeError:
+            # FlashInfer TVM-FFI callables (e.g. tvm_ffi.core.Function) do not
+            # expose CuTe DSL's export_to_c; keep them in the in-memory dict only.
+            return
         except Exception as error:
             logger.warning("FlashInfer GDN compile cache export failed: %s", error)
 
@@ -87,8 +93,17 @@ def install_flashinfer_gdn_disk_cache() -> bool:
         from flashinfer.gdn_kernels.delta_rule_dsl import custom_compile_cache
     except ImportError:
         return False
-    if isinstance(custom_compile_cache._in_mem_compile_cache, _PersistentCompileDict):
+    # FlashInfer >= 0.7.5 compiles GDN kernels as tvm_ffi.core.Function (no export_to_c).
+    if Version(flashinfer.__version__) >= Version("0.7.5"):
+        return False
+    try:
+        existing = custom_compile_cache._in_mem_compile_cache
+    except AttributeError:
+        return False
+    if isinstance(existing, _PersistentCompileDict):
         return True
+    if not isinstance(existing, dict):
+        return False
     root = Path(flashinfer.__file__).resolve().parent
     sources = [root / "gdn_kernels", root / "experimental" / "gdn_sm120_cute"]
     sources = [str(path) for path in sources if path.is_dir()]
@@ -103,6 +118,6 @@ def install_flashinfer_gdn_disk_cache() -> bool:
     if not all(isinstance(cache, JITPersistentCache) for cache in caches.values()):
         return False
     custom_compile_cache._in_mem_compile_cache = _PersistentCompileDict(
-        custom_compile_cache._in_mem_compile_cache, caches
+        existing, caches
     )
     return True
