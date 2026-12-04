@@ -177,10 +177,16 @@ if TYPE_CHECKING:
         FlashinferDispatchOutput,
     )
 
-if is_flashinfer_available():
-    from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
-else:
-    fp4_quantize = None
+_fp4_quantize_fn = None
+
+
+def _get_fp4_quantize():
+    global _fp4_quantize_fn
+    if _fp4_quantize_fn is None and is_flashinfer_available():
+        from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
+
+        _fp4_quantize_fn = fp4_quantize
+    return _fp4_quantize_fn
 
 _flashinfer_trtllm_shuffle_row_indices_cache_mxfp8: dict[
     tuple, dict[str, torch.Tensor]
@@ -2031,7 +2037,8 @@ def quantize_hidden_states_fp4(
 
     # flashinfer.fp4_quantize returns (packed_uint8, scale_fp8)
     # Only the block scales are computed at runtime
-    hs_fp4_bytes, hs_sf_bytes = fp4_quantize(
+    fp4_q = _get_fp4_quantize()
+    hs_fp4_bytes, hs_sf_bytes = fp4_q(
         hidden_states,
         input_scale_quant,
         16,  # sf_vec_size
