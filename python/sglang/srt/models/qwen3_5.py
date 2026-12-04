@@ -186,6 +186,7 @@ _qknorm_use_alt_stream = _is_cuda or (
 _gdn_decode_fused_proj_conv = (
     _is_cuda and envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
 )
+_gdn_verify_proj_views = _is_cuda and envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get()
 _gdn_online_mxfp4 = (
     ("in_proj_qkvz", "out_proj")
     if envs.SGLANG_ROCM_GDN_ONLINE_MXFP4.get() and _use_aiter and _is_gfx95
@@ -268,6 +269,7 @@ def _qwen3_5_stage_facts(
 
 if _is_cuda:
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
+        fused_kv_fp4_supported,
         fused_qk_gemma_rmsnorm_rope_gate,
     )
 
@@ -1004,12 +1006,16 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         use_strided_prefill_z = False
         packed_verify = False
+        strided_verify_qkv = False
         if forward_batch.forward_mode.is_target_verify():
             from sglang.srt.model_executor.forward_context import get_attn_backend
 
             backend = get_attn_backend()
             backend = getattr(backend, "linear_attn_backend", backend)
             packed_verify = getattr(backend, "supports_packed_verify", False)
+            strided_verify_qkv = getattr(
+                backend, "_use_strided_target_verify_qkv", True
+            )
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv
             and (forward_batch.forward_mode.is_decode() or packed_verify)
@@ -1033,11 +1039,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             else:
                 num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
-            # The strided views feed only prefill GDN; DP-relabeled decode rows
-            # run the decode kernels, so pick the layout from the logical mode.
-            use_strided_prefill_z = (
-                _is_cuda or _is_hip
-            ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            # Strided views feed prefill GDN and, opted in, target verify when
+            # the verify backend supports strided QKV; pick the layout from the
+            # logical mode (DP-relabeled decode runs decode kernels).
+            use_strided_prefill_z = (_is_cuda or _is_hip) and (
+                forward_batch.logical_forward_mode.is_extend_without_speculative()
+                or (
+                    _gdn_verify_proj_views
+                    and forward_batch.forward_mode.is_target_verify()
+                    and strided_verify_qkv
+                )
+            )
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
                 if use_strided_prefill_z
@@ -1466,6 +1478,15 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         k = k_by_head.view(k.shape)
         return q, k
 
+    def _can_fuse_kv_fp4_prepare(self, device: torch.device) -> bool:
+        return (
+            _is_cuda
+            and self.attn_output_gate
+            and getattr(self, "kv_fp4_quant", False)
+            and fused_kv_fp4_supported(self.head_dim, self.rotary_emb.rotary_dim)
+            and torch.cuda.get_device_capability(device) >= (8, 9)
+        )
+
     def forward_prepare_cuda_fused(self, positions, hidden_states):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
         qkv, _ = self.qkv_proj(hidden_states)
@@ -1475,21 +1496,46 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             )
         else:
             q_gate, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_rope_gate(
-            q_gate,
-            k,
-            self.q_norm.weight.data,
-            self.k_norm.weight.data,
-            self.rotary_emb.cos_sin_cache,
-            positions,
-            self.q_norm.variance_epsilon,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            self.rotary_emb.rotary_dim,
-            has_gate=self.attn_output_gate,
-            mrope_axis_map=(self.rotary_emb.axis_map if positions.dim() == 2 else None),
+        fuse_kv_fp4 = (
+            self._can_fuse_kv_fp4_prepare(hidden_states.device)
+            and v.stride(-1) == 1
+            and v.dtype == k.dtype
         )
+        mrope_axis_map = self.rotary_emb.axis_map if positions.dim() == 2 else None
+        if fuse_kv_fp4:
+            q_out, k_out, gate_out, v = fused_qk_gemma_rmsnorm_rope_gate(
+                q_gate,
+                k,
+                self.q_norm.weight.data,
+                self.k_norm.weight.data,
+                self.rotary_emb.cos_sin_cache,
+                positions,
+                self.q_norm.variance_epsilon,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.rotary_emb.rotary_dim,
+                has_gate=self.attn_output_gate,
+                mrope_axis_map=mrope_axis_map,
+                v=v,
+                kv_fp4_quant=True,
+            )
+        else:
+            q_out, k_out, gate_out = fused_qk_gemma_rmsnorm_rope_gate(
+                q_gate,
+                k,
+                self.q_norm.weight.data,
+                self.k_norm.weight.data,
+                self.rotary_emb.cos_sin_cache,
+                positions,
+                self.q_norm.variance_epsilon,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.rotary_emb.rotary_dim,
+                has_gate=self.attn_output_gate,
+                mrope_axis_map=mrope_axis_map,
+            )
         seq_len = hidden_states.shape[0]
         q = q_out.view(seq_len, -1)
         k = k_out.view(seq_len, -1)

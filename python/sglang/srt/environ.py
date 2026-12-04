@@ -1836,6 +1836,23 @@ class Envs:
     # Score QSA (Qwen4-Exp) indexer logits for decode and target-verify rows with a
     # tcgen05 kernel instead of TileLang (fp8_e4m3 indexer cache, SM100 / SM103).
     SGLANG_ENABLE_QSA_INDEX_SCORE_DECODE_CUDA = EnvBool(False)
+    # QSA prefill attention: reuse batch-level prefill offsets/row ranges across layers
+    # and upload host sequence lengths once per forward without a stream sync.
+    SGLANG_OPT_QSA_PREFILL_SHARED_METADATA = EnvBool(False)
+    # Penalty count rows and PLE state slots of new requests are cleared with
+    # index_fill_ instead of a Python-scalar index_put_, whose host value copy
+    # synchronizes the stream.
+    SGLANG_OPT_SCALAR_FILL_NO_SYNC = EnvBool(False)
+    # Qwen4-Exp QSA MTP draft extend after a verify (graphed, one window per request):
+    # index scoring and sparse attention run only on each request's selected row;
+    # every row still writes its K/V and index key.
+    SGLANG_OPT_QSA_DRAFT_EXTEND_SELECTED_ROWS = EnvBool(False)
+    # With SGLANG_OPT_QSA_DRAFT_EXTEND_SELECTED_ROWS: the whole layer (HC, MoE, mixer,
+    # LM head) runs on the selected rows after a K/V and index-key pass over every row.
+    SGLANG_OPT_QSA_DRAFT_EXTEND_SELECTED_LAYER = EnvBool(False)
+    # Qwen4-Exp MTP prefill draft extend: write draft K/V and index keys of all tokens
+    # except each request's last without attention/MoE, then run the full layer on last.
+    SGLANG_OPT_QSA_DRAFT_PREFILL_KV_ONLY = EnvBool(False)
     # MiniCPM sparse attention developer switches
     SGLANG_MINICPM_FUSE_TOPK = EnvBool(False)
     SGLANG_MINICPM_DENSE_AS_SPARSE = EnvBool(False)
@@ -2824,9 +2841,25 @@ class Envs:
 
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
+    # Norms on multi-row tiles: gated RMSNorm 16 rows on 4 warps (from 64 rows per SM),
+    # QSA q/k GemmaRMSNorm + RoPE + gate 16 tokens of one head per program.
+    SGLANG_OPT_NORM_ROW_TILES = EnvBool(False)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100;
     # other GPUs and layouts keep the Triton kernel.
+    # GDN ReplaySSM target verify: read prologue inputs before PDL wait.
+    SGLANG_OPT_GDN_REPLAYSSM_VERIFY_OVERLAP = EnvBool(False)
+    # GDN ReplaySSM tiled compact commit (bit-identical to stock commit for bf16/fp16).
+    SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT = EnvBool(False)
+    # GDN ReplaySSM tiled commit: list the rows that fold or track, then run the tiled
+    # commit over the listed rows only (same fold bits).
+    SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS = EnvBool(False)
+    # GDN target verify: the draft-window causal conv in a CUDA kernel instead of the
+    # Triton kernel (same output, conv window and state bits).
+    SGLANG_OPT_GDN_VERIFY_CONV_CUDA = EnvBool(False)
+    # MTP/DFlash verify cycle of hybrid GDN models: GDN verify reads projection views,
+    # one-pass Qwen4 PLE verify conv, wider conv-window scatter, greedy draft top-1 on BF16 logits.
+    SGLANG_OPT_SPEC_VERIFY_FUSION = EnvBool(False)
     SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
     # With the FlashInfer GDN prefill, the conv writes separate q, k and v planes.
     # A tracked prefill on the native kernel stores only the checkpoints it reads.

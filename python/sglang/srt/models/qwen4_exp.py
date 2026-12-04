@@ -169,6 +169,7 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         hidden_states=hidden_states,
         positions=positions,
         forward_batch=forward_batch,
+        out=output,
     )
     if output is None:
         # Separate buffers cost up to buckets * max_tokens * block_topk * 4B * QSA
@@ -188,8 +189,11 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         with alloc_ctx:
             output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
         layer._qsa_prefill_topk_bridges.insert(0, output)
-    output.fill_(0)
-    output[: topk.shape[0]].copy_(topk)
+        output[: topk.shape[0]].copy_(topk)
+    elif topk.data_ptr() != output.data_ptr():
+        output[: topk.shape[0]].copy_(topk)
+    if topk.shape[0] < output.shape[0]:
+        output[topk.shape[0] :].zero_()
 
 
 def _get_ple_forward_mode(forward_batch: ForwardBatch) -> ForwardMode:
@@ -1877,7 +1881,7 @@ class Qwen4ExpLayerExtensionMixin:
             params_dtype=torch.bfloat16,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
-            hc_per_branch_norm=True,
+            hc_per_branch_norm=getattr(config, "hc_per_branch_norm", True),
         )
         self.attn_hyper_connection = GatedResidual(
             hc_config,
@@ -2194,6 +2198,7 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import (
             get_qsa_indexer_metadata,
@@ -2213,6 +2218,10 @@ class Qwen4ExpAttentionDecoderLayer(
             backend, self.layer_id, forward_batch
         )
         indexer_kwargs = {}
+        select_rows = getattr(sparse_backend, "selected_draft_extend_rows", None)
+        selected_rows = None if select_rows is None else select_rows(forward_batch)
+        if selected_rows is not None:
+            indexer_kwargs["selected_rows"] = selected_rows
         if _shards_rows_over_cp(forward_batch):
             # Prefill CP: this rank's rows select against the index keys of the
             # whole sequence, gathered in token order with the RoPE positions
@@ -2222,6 +2231,8 @@ class Qwen4ExpAttentionDecoderLayer(
                 if positions.ndim == 2
                 else forward_batch.positions
             )
+        elif out is not None and _is_cuda:
+            indexer_kwargs["out"] = out
         topk_indices = self.indexer(
             hidden_states,
             positions,
@@ -2264,7 +2275,7 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
-        if self.kv_fp4_quant:
+        if self.kv_fp4_quant and not self._can_fuse_kv_fp4_prepare(k.device):
             k = _kv_fp4_round_trip(k, self.head_dim)
             v = _kv_fp4_round_trip(v, self.head_dim)
 
@@ -2307,6 +2318,45 @@ class Qwen4ExpAttentionDecoderLayer(
                 attn_output = attn_output * torch.sigmoid(gate)
         output, _ = self.o_proj(attn_output)
         return output
+
+    def forward_kv_only(
+        self,
+        *,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        """Write this layer's K/V and index keys for the batch's tokens; no attention or MLP."""
+        hidden_states = self._prepare_attn_stage(
+            hidden_states, forward_batch, ple_batch=None
+        )
+        try:
+            if not forward_batch.forward_mode.is_idle():
+                from sglang.srt.layers.attention.qsa.glue import (
+                    get_qsa_indexer_metadata,
+                    resolve_qsa_sparse_backend,
+                )
+
+                _, k, v, _ = self._prepare_qkv_gate(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+                if self.kv_fp4_quant and not self._can_fuse_kv_fp4_prepare(k.device):
+                    k = _kv_fp4_round_trip(k, self.head_dim)
+                    v = _kv_fp4_round_trip(v, self.head_dim)
+                backend = get_attn_backend()
+                sparse_backend = resolve_qsa_sparse_backend(backend)
+                if self.is_qsa:
+                    indexer_metadata = get_qsa_indexer_metadata(
+                        backend, self.layer_id, forward_batch
+                    )
+                    self.indexer.store_keys_only(
+                        hidden_states, positions, forward_batch, indexer_metadata
+                    )
+                sparse_backend.forward_kv_only(k, v, self.attn, forward_batch)
+        finally:
+            get_attn_tp_context().clear_attn_inputs()
 
     def forward(
         self,
@@ -2392,7 +2442,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             params_dtype=torch.bfloat16,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
-            hc_per_branch_norm=True,
+            hc_per_branch_norm=getattr(config, "hc_per_branch_norm", True),
         )
         self.hyper_connection_mixer = (
             GatedResidual(hc_config, use_combine=False)
@@ -2415,6 +2465,24 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 "where Qwen4-Exp captures aux hidden states."
             )
         self.dflash_layer_ids = tuple(layer_ids)
+
+    def forward_kv_only(
+        self,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        hidden_states: torch.Tensor,
+    ) -> None:
+        """Write draft K/V and index keys of these tokens without attention or MLP."""
+        residual_batch.start(forward_batch)
+        try:
+            for i in range(self.start_layer, self.end_layer):
+                self.layers[i].forward_kv_only(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+        finally:
+            residual_batch.clear(forward_batch)
 
     def forward(
         self,
