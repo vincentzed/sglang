@@ -38,23 +38,33 @@ def fp4_quant_blocks(
 
 
 @triton.jit
-def _store_fp4_row(x_ptr, codes_ptr, scales_ptr, src, dst, D: tl.constexpr):
-    v = tl.load(x_ptr + src + tl.arange(0, D))
-    q, scale = fp4_quant_blocks(v.to(tl.float32), D, 16, 0.0, True)
+def _store_fp4_chunk(
+    x_ptr,
+    codes_ptr,
+    scales_ptr,
+    src,
+    dst,
+    chunk_d_off,
+    D: tl.constexpr,
+    CHUNK_D: tl.constexpr,
+):
+    v = tl.load(x_ptr + src + chunk_d_off + tl.arange(0, CHUNK_D))
+    q, scale = fp4_quant_blocks(v.to(tl.float32), CHUNK_D, 16, 0.0, True)
     a = tl.abs(q)
     mag = tl.where(a < 2.0, a * 2.0, tl.where(a < 4.0, a + 2.0, a * 0.5 + 4.0))
     code = mag.to(tl.int32) | tl.where(q < 0, 8, 0)
-    lo, hi = tl.split(tl.reshape(code, (D // 2, 2)))
+    lo, hi = tl.split(tl.reshape(code, (CHUNK_D // 2, 2)))
     tl.store(
-        codes_ptr + dst * (D // 2) + tl.arange(0, D // 2), (lo | (hi << 4)).to(tl.uint8)
+        codes_ptr + dst * (D // 2) + (chunk_d_off // 2) + tl.arange(0, CHUNK_D // 2),
+        (lo | (hi << 4)).to(tl.uint8),
     )
     tl.store(
-        scales_ptr + dst * (D // 16) + tl.arange(0, D // 16),
+        scales_ptr + dst * (D // 16) + (chunk_d_off // 16) + tl.arange(0, CHUNK_D // 16),
         scale.to(tl.float8e4nv).to(tl.uint8, bitcast=True),
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["k_stride_t", "k_stride_h", "v_stride_t", "v_stride_h"])
 def _store_compressed_kv_fp4_kernel(
     k_ptr,
     v_ptr,
@@ -69,18 +79,44 @@ def _store_compressed_kv_fp4_kernel(
     v_stride_h,
     H: tl.constexpr,
     D: tl.constexpr,
+    CHUNK_D: tl.constexpr,
     HAS_V: tl.constexpr,
 ):
-    r = tl.program_id(0)
+    NUM_CHUNKS: tl.constexpr = D // CHUNK_D
+    pid = tl.program_id(0)
+    chunk_idx = pid % NUM_CHUNKS
+    rem = pid // NUM_CHUNKS
+    if HAS_V:
+        is_v = rem & 1
+        r = rem >> 1
+    else:
+        is_v = 0
+        r = rem
     t = (r // H).to(tl.int64)
     h = r % H
     dst = tl.load(loc_ptr + t).to(tl.int64) * H + h
-    _store_fp4_row(
-        k_ptr, k_codes_ptr, k_scales_ptr, t * k_stride_t + h * k_stride_h, dst, D
-    )
-    if HAS_V:
-        _store_fp4_row(
-            v_ptr, v_codes_ptr, v_scales_ptr, t * v_stride_t + h * v_stride_h, dst, D
+    chunk_d_off = chunk_idx * CHUNK_D
+    if is_v == 0:
+        _store_fp4_chunk(
+            k_ptr,
+            k_codes_ptr,
+            k_scales_ptr,
+            t * k_stride_t + h * k_stride_h,
+            dst,
+            chunk_d_off,
+            D,
+            CHUNK_D,
+        )
+    else:
+        _store_fp4_chunk(
+            v_ptr,
+            v_codes_ptr,
+            v_scales_ptr,
+            t * v_stride_t + h * v_stride_h,
+            dst,
+            chunk_d_off,
+            D,
+            CHUNK_D,
         )
 
 
@@ -92,6 +128,16 @@ def _check_store(x, loc, codes, scales):
     assert codes.shape[1:] == (h, d // 2) and scales.shape[1:] == (h, d // 16)
 
 
+def _store_launch_params(t: int, h: int, d: int, has_v: bool) -> tuple[int, int, int]:
+    # Split along D=256 for small decode/verify batches so B=1..32 saturate SMs;
+    # keep full-D per CTA for large prefills with 2 warps/CTA.
+    chunk_d = min(d, 32) if t * h <= 64 else d
+    num_chunks = d // chunk_d
+    grid = t * h * (2 if has_v else 1) * num_chunks
+    num_warps = 1 if chunk_d <= 32 else 2
+    return grid, chunk_d, num_warps
+
+
 def store_compressed_kv_fp4(
     x: torch.Tensor, loc: torch.Tensor, codes: torch.Tensor, scales: torch.Tensor
 ) -> None:
@@ -99,7 +145,8 @@ def store_compressed_kv_fp4(
     t, h, d = x.shape
     if t == 0:
         return
-    _store_compressed_kv_fp4_kernel[(t * h,)](
+    grid, chunk_d, num_warps = _store_launch_params(t, h, d, has_v=False)
+    _store_compressed_kv_fp4_kernel[(grid,)](
         x,
         x,
         loc,
@@ -113,8 +160,9 @@ def store_compressed_kv_fp4(
         x.stride(1),
         H=h,
         D=d,
+        CHUNK_D=chunk_d,
         HAS_V=False,
-        num_warps=4,
+        num_warps=num_warps,
     )
 
 
@@ -133,7 +181,8 @@ def store_compressed_kv_fp4_pair(
     t, h, d = k.shape
     if t == 0:
         return
-    _store_compressed_kv_fp4_kernel[(t * h,)](
+    grid, chunk_d, num_warps = _store_launch_params(t, h, d, has_v=True)
+    _store_compressed_kv_fp4_kernel[(grid,)](
         k,
         v,
         loc,
@@ -147,8 +196,9 @@ def store_compressed_kv_fp4_pair(
         v.stride(1),
         H=h,
         D=d,
+        CHUNK_D=chunk_d,
         HAS_V=True,
-        num_warps=4,
+        num_warps=num_warps,
     )
 
 
