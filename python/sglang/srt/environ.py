@@ -2841,6 +2841,9 @@ class Envs:
 
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
+    # Norms on multi-row tiles: gated RMSNorm 16 rows on 4 warps (from 64 rows per SM),
+    # QSA q/k GemmaRMSNorm + RoPE + gate 16 tokens of one head per program.
+    SGLANG_OPT_NORM_ROW_TILES = EnvBool(False)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100;
     # other GPUs and layouts keep the Triton kernel.

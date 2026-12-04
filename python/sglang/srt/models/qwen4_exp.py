@@ -1881,7 +1881,7 @@ class Qwen4ExpLayerExtensionMixin:
             params_dtype=torch.bfloat16,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
-            hc_per_branch_norm=True,
+            hc_per_branch_norm=getattr(config, "hc_per_branch_norm", True),
         )
         self.attn_hyper_connection = GatedResidual(
             hc_config,
@@ -2275,7 +2275,7 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
-        if self.kv_fp4_quant:
+        if self.kv_fp4_quant and not self._can_fuse_kv_fp4_prepare(k.device):
             k = _kv_fp4_round_trip(k, self.head_dim)
             v = _kv_fp4_round_trip(v, self.head_dim)
 
@@ -2342,7 +2342,7 @@ class Qwen4ExpAttentionDecoderLayer(
                     hidden_states=hidden_states,
                     forward_batch=forward_batch,
                 )
-                if self.kv_fp4_quant:
+                if self.kv_fp4_quant and not self._can_fuse_kv_fp4_prepare(k.device):
                     k = _kv_fp4_round_trip(k, self.head_dim)
                     v = _kv_fp4_round_trip(v, self.head_dim)
                 backend = get_attn_backend()
@@ -2442,7 +2442,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             params_dtype=torch.bfloat16,
             hc_lowrank=config.hc_lowrank,
             rms_norm_eps=config.rms_norm_eps,
-            hc_per_branch_norm=True,
+            hc_per_branch_norm=getattr(config, "hc_per_branch_norm", True),
         )
         self.hyper_connection_mixer = (
             GatedResidual(hc_config, use_combine=False)
