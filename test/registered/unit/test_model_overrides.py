@@ -1483,11 +1483,11 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
         )
         self.assertIsNone(kv_dtype(speculative_draft_kv_cache_dtype="bfloat16"))
+        self.assertEqual(kv_dtype(enable_hierarchical_cache=True), "fp4_e4m3_block16")
         for feature in (
             dict(attn_cp_size=2),
             dict(enable_nvidia_megakernel=True),
             dict(disaggregation_mode="prefill"),
-            dict(enable_hierarchical_cache=True),
             dict(enable_lmcache=True),
             dict(prefill_only_disable_kv_cache=True),
             dict(dcp_size=2),
