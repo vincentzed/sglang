@@ -54,6 +54,45 @@ _GRANITE_42_TEMPLATE = (
 )
 
 
+# The lines of Qwen4-35B-A3B's tokenizer-compat/chat_template.jinja that set it
+# apart: the effort system line, its thinking kwargs, and the XML tool-call form.
+_QWEN4_COMPAT_TEMPLATE = (
+    "{%- set enable_thinking = enable_thinking | default(none) -%}\n"
+    "{%- set reasoning_effort = reasoning_effort | default(none) -%}\n"
+    "{%- if enable_thinking is none -%}\n"
+    "    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n"
+    "{%- elif enable_thinking -%}\n"
+    "    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n"
+    "{%- else -%}\n"
+    "    {%- set effort = 'off' -%}\n"
+    "{%- endif -%}\n"
+    "{%- set preserve_thinking = preserve_thinking | default(true) -%}\n"
+    "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}\n"
+    "{{- '<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n"
+    "{parameter-value}\\n</parameter>\\n</function>\\n</tool_call>' -}}\n"
+    "{{- '<think>' + reasoning + '</think>' + content -}}\n"
+    "{%- if add_generation_prompt -%}\n"
+    "    {{- '<|im_start|>assistant\\n' -}}{{- '<think>' -}}\n"
+    "    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}\n"
+    "{%- endif -%}\n"
+)
+# Neighbours sharing its tool-call form or its think tags.
+_QWEN3_CODER_TEMPLATE = (
+    "{{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}"
+    "{{- '<parameter=' + args_name + '>\\n' }}{{- '</parameter>\\n' }}"
+)
+_QWEN35_TEMPLATE = (
+    "{%- if enable_thinking is defined and enable_thinking is false %}"
+    "{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}\n"
+    "{%- set preserve_thinking = preserve_thinking | default(false) %}\n"
+    + _QWEN3_CODER_TEMPLATE
+)
+_DEEPSEEK_R1_TEMPLATE = (
+    "{{'<｜Assistant｜><think>\\n'}}{{ content.split('</think>')[-1] }}"
+)
+
+
+
 class TestTemplateManagerReasoningDetection(CustomTestCase):
     def _detect(self, template, vocab):
         force, config = detect_reasoning_pattern(template)
