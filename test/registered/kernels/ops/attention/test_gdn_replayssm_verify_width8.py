@@ -140,11 +140,11 @@ def test_width8_matches_triton_verify(overlap):
         )
 
     d_cuda = cuda_case["d_cache"].float() + cuda_case["d_residual_cache"].float()
-    d_ref = ref_case["d_cache"].float() + ref_case["rawv_cache"].float()
+    d_ref = ref_case["d_cache"].float() + ref_rawv.float()
     torch.testing.assert_close(d_cuda, d_ref, rtol=2e-3, atol=2e-3)
 
     k_cuda = cuda_case["k_cache"].float() + cuda_case["k_residual_cache"].float()
-    k_ref = ref_case["k_cache"].float() + ref_case["rawk_cache"].float()
+    k_ref = ref_case["k_cache"].float() + ref_rawk.float()
     torch.testing.assert_close(k_cuda, k_ref, rtol=1e-5, atol=1e-5)
 
     torch.testing.assert_close(

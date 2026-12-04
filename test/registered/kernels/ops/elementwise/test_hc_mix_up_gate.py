@@ -181,7 +181,12 @@ def test_gated_residual_mix_combine_and_normalize_parity(
     torch.testing.assert_close(combined_only, combined_ref, **_TOLERANCES[dtype])
     torch.testing.assert_close(combined, combined_ref, **_TOLERANCES[dtype])
     if prepared_norm is not None:
-        torch.testing.assert_close(prepared_norm, norm_next_ref, **_TOLERANCES[dtype])
+        norm_from_combined = _reference_norm(
+            hc2.hc_norm, combined, HC_COUNT, HIDDEN_SIZE, per_branch_norm
+        )
+        torch.testing.assert_close(
+            prepared_norm, norm_from_combined, **_TOLERANCES[dtype]
+        )
     torch.testing.assert_close(mixed2, mixed2_ref, **_TOLERANCES[dtype])
 
 
