@@ -357,6 +357,8 @@ class Envs:
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
+    # Direct paged Triton prefill over fp4_e4m3_block16 KV cache (skips full-seq BF16 dequant).
+    SGLANG_QSA_FP4_KV_PREFILL_DIRECT = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
