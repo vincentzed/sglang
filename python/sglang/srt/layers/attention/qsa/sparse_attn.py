@@ -1,5 +1,6 @@
 """Validated sparse GQA operators migrated from the QSA reference branch."""
 
+import functools
 from typing import Optional
 
 import torch
@@ -24,12 +25,36 @@ _L20_CONFIGS = [
     (512, (32, 4, 2)),
     (float("inf"), (16, 1, 2)),
 ]
+# SM100+ (Blackwell): for 1-byte FP8 / sub-byte FP4 K/V caches on large prefill
+# batches, 3 pipeline stages fit in shared memory at high occupancy and hide HBM
+# gather latency. Smaller buckets keep _L20_CONFIGS verbatim; 2-byte BF16/FP16
+# K/V, pre-Blackwell GPUs, and packed decode keep their original tables.
+_SM100_FP8_PREFILL_CONFIGS = [
+    (32, (32, 8, 2)),
+    (64, (64, 8, 2)),
+    (128, (64, 4, 2)),
+    (512, (32, 4, 2)),
+    (float("inf"), (16, 1, 3)),
+]
 
 
-def _get_best_config(total_q: int):
+@functools.lru_cache(maxsize=2)
+def _prefill_config_table(is_fp8: bool = False):
+    if not torch.cuda.is_available():
+        return _L20_CONFIGS
+    if (
+        is_fp8
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(0) >= (10, 0)
+    ):
+        return _SM100_FP8_PREFILL_CONFIGS
+    return _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
+
+
+def _get_best_config(total_q: int, *, is_fp8: bool = False):
     if is_batch_invariant_mode_enabled():
         return (32, 4, 2)
-    table = _H20_CONFIGS if "H20" in torch.cuda.get_device_name(0) else _L20_CONFIGS
+    table = _prefill_config_table(is_fp8=is_fp8)
     return next(cfg for limit, cfg in table if total_q <= limit)
 
 
@@ -134,7 +159,7 @@ def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens, 
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q)
+    block_n, warps, stages = _get_best_config(total_q, is_fp8=k.element_size() == 1)
     out = torch.empty_like(q)
     _sparse_gqa_prefill[(max_seqlen_k, (cu_seqlens.shape[0] - 1) * num_kv_heads)](
         q,
@@ -432,7 +457,7 @@ def sparse_gqa_fwd_interface_triton_ck(
         # Host sync; callers that know the longest entry pass it instead.
         max_q = int((cu_q[1:] - cu_q[:-1]).max().item())
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q)
+    block_n, warps, stages = _get_best_config(total_q, is_fp8=k.element_size() == 1)
     out = torch.empty_like(q)
     _sparse_gqa_chunk_prefill[(max_q, (cu_q.shape[0] - 1) * num_kv_heads)](
         q,
@@ -525,7 +550,7 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["slot_rows", "st_m"])
 def _resolve_prefill_slots(
     indices,
     slots,
@@ -572,6 +597,12 @@ def sparse_gqa_paged_prefill_triton(
     The slots are resolved in a pass of their own: looking them up inside the
     attention loop puts a second dependent load in front of every K/V load and
     made the kernel 1.5x slower."""
+    if k_cache.ndim != 3 or v_cache.ndim != 3:
+        raise ValueError(
+            "sparse_gqa_paged_prefill_triton requires a 3D NHD KV cache "
+            f"(slots, kv_heads, head_dim); got k={tuple(k_cache.shape)}, "
+            f"v={tuple(v_cache.shape)} (HND layout is not supported)."
+        )
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -598,7 +629,9 @@ def sparse_gqa_paged_prefill_triton(
         num_warps=4,
     )
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q)
+    block_n, warps, stages = _get_best_config(
+        total_q, is_fp8=k_cache.element_size() == 1
+    )
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
@@ -631,6 +664,264 @@ def sparse_gqa_paged_prefill_triton(
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
         SLOT_INDICES=True,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    return out
+
+
+@triton.jit
+def _e2m1_nib_to_f32(nib):
+    nib_i = nib.to(tl.int32)
+    e = (nib_i >> 1) & 3
+    man = (nib_i & 1).to(tl.float32)
+    mag = tl.where(
+        e == 0,
+        man * 0.5,
+        (1.0 + man * 0.5) * tl.exp2((e - 1).to(tl.float32)),
+    )
+    return tl.where((nib_i & 8) != 0, -mag, mag)
+
+
+@triton.jit
+def _sparse_gqa_chunk_prefill_fp4(
+    q,
+    k_codes,
+    v_codes,
+    k_scales,
+    v_scales,
+    out,
+    slots,
+    cu_q,
+    kv_lens,
+    scale,
+    topk,
+    sq_m: tl.constexpr,
+    sq_h: tl.constexpr,
+    sq_d: tl.constexpr,
+    sk_n: tl.constexpr,
+    sk_h: tl.constexpr,
+    sks_n: tl.constexpr,
+    sks_h: tl.constexpr,
+    sv_n: tl.constexpr,
+    sv_h: tl.constexpr,
+    svs_n: tl.constexpr,
+    svs_h: tl.constexpr,
+    so_m: tl.constexpr,
+    so_h: tl.constexpr,
+    so_d: tl.constexpr,
+    si_m: tl.constexpr,
+    si_n: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    """One query row x one KV head group over its ``topk`` selected FP4 slots.
+
+    Dequantizes packed E2M1 nibbles + per-16 E4M3 scales on-the-fly in registers
+    directly from the KV pool, avoiding full-sequence BF16 dequant buffers."""
+    HALF_D: tl.constexpr = HEAD_DIM // 2
+    NUM_SCALES: tl.constexpr = HEAD_DIM // 16
+    query_relative = tl.program_id(0).to(tl.int64)
+    batch_group = tl.program_id(1)
+    group = batch_group % NUM_KV_HEADS
+    batch = batch_group // NUM_KV_HEADS
+    q_start = tl.load(cu_q + batch)
+    q_end = tl.load(cu_q + batch + 1)
+    query = (q_start + query_relative).to(tl.int64)
+    if query >= q_end:
+        return
+    kv_len = tl.load(kv_lens + batch).to(tl.int64)
+    visible = query_relative + kv_len - (q_end - q_start) + 1
+    row_topk = tl.minimum(topk, visible)
+    row_limit = tl.minimum(topk, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_dh = tl.arange(0, HALF_D)
+    offs_s = tl.arange(0, NUM_SCALES)
+    q_values = tl.load(
+        q
+        + query * sq_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * sq_h
+        + offs_d[None, :] * sq_d,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+        other=0.0,
+    )
+    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    k_base = k_codes + group * sk_h
+    ks_base = k_scales + group * sks_h
+    v_base = v_codes + group * sv_h
+    vs_base = v_scales + group * svs_h
+    idx_row = slots + query * si_m
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    accumulator = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    for start in range(0, row_limit, BLOCK_N):
+        current = start + offs_n
+        slot = tl.load(idx_row + current * si_n, mask=current < topk, other=-1)
+        valid = slot >= 0
+        slot_i64 = tl.where(valid, slot, 0).to(tl.int64)
+
+        k_b = tl.load(
+            k_base + slot_i64[:, None] * sk_n + offs_dh[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
+        k_sc = tl.load(
+            ks_base + slot_i64[:, None] * sks_n + offs_s[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
+        k_sc_f32 = k_sc.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        k_sc_b = tl.reshape(
+            tl.broadcast_to(k_sc_f32[:, :, None], (BLOCK_N, NUM_SCALES, 8)),
+            (BLOCK_N, HALF_D),
+        )
+        k_lo = (_e2m1_nib_to_f32(k_b & 15) * k_sc_b).to(q_values.dtype)
+        k_hi = (_e2m1_nib_to_f32(k_b >> 4) * k_sc_b).to(q_values.dtype)
+        keys = tl.trans(tl.interleave(k_lo, k_hi))
+
+        v_b = tl.load(
+            v_base + slot_i64[:, None] * sv_n + offs_dh[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
+        v_sc = tl.load(
+            vs_base + slot_i64[:, None] * svs_n + offs_s[None, :],
+            mask=valid[:, None],
+            other=0,
+        )
+        v_sc_f32 = v_sc.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        v_sc_b = tl.reshape(
+            tl.broadcast_to(v_sc_f32[:, :, None], (BLOCK_N, NUM_SCALES, 8)),
+            (BLOCK_N, HALF_D),
+        )
+        v_lo = (_e2m1_nib_to_f32(v_b & 15) * v_sc_b).to(q_values.dtype)
+        v_hi = (_e2m1_nib_to_f32(v_b >> 4) * v_sc_b).to(q_values.dtype)
+        values = tl.interleave(v_lo, v_hi)
+
+        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probabilities = tl.math.exp2(scores - next_max[:, None])
+        accumulator = tl.dot(
+            probabilities.to(values.dtype), values, accumulator * alpha[:, None]
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    output = accumulator / normalizer[:, None]
+    tl.store(
+        out
+        + query * so_m
+        + (group * GROUP_SIZE + offs_h[:, None]) * so_h
+        + offs_d[None, :] * so_d,
+        output,
+        mask=(offs_h < GROUP_SIZE)[:, None],
+    )
+
+
+def sparse_gqa_paged_prefill_fp4_triton(
+    q,
+    k_cache,
+    v_cache,
+    k_scales,
+    v_scales,
+    slot_table,
+    indices,
+    cu_q,
+    kv_lens,
+    scale,
+    *,
+    max_q,
+):
+    """Direct paged sparse prefill over ``fp4_e4m3_block16`` KV buffers.
+
+    Reads only the ``indices`` selected slots from ``(k_cache, k_scales,
+    v_cache, v_scales)`` via ``slot_table`` and dequantizes E2M1 + E4M3 scales
+    on the fly in registers, allocating zero full-sequence BF16 KV scratch.
+    """
+    if (
+        k_cache.ndim != 3
+        or v_cache.ndim != 3
+        or k_scales.ndim != 3
+        or v_scales.ndim != 3
+    ):
+        raise ValueError(
+            "sparse_gqa_paged_prefill_fp4_triton requires 3D NHD KV buffers "
+            f"(slots, kv_heads, dim); got k={tuple(k_cache.shape)}, "
+            f"v={tuple(v_cache.shape)}, ks={tuple(k_scales.shape)}, "
+            f"vs={tuple(v_scales.shape)}."
+        )
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = k_cache.shape[1]
+    group_size = num_q_heads // num_kv_heads
+    num_entries = cu_q.shape[0] - 1
+    assert head_dim >= 16 and head_dim % 16 == 0 and head_dim & (head_dim - 1) == 0
+    assert k_cache.shape[2] == head_dim // 2 and v_cache.shape[2] == head_dim // 2
+    assert k_scales.shape[2] == head_dim // 16 and v_scales.shape[2] == head_dim // 16
+    assert k_cache.stride(2) == 1 and v_cache.stride(2) == 1
+    assert k_scales.stride(2) == 1 and v_scales.stride(2) == 1
+    out = torch.empty_like(q)
+    if total_q == 0 or num_entries == 0:
+        return out
+    k_scales_u8 = k_scales.view(torch.uint8)
+    v_scales_u8 = v_scales.view(torch.uint8)
+    indices = indices[:total_q]
+    topk = indices.shape[-1]
+    assert indices.ndim == 2 and indices.stride(-1) == 1
+    assert slot_table.stride(-1) == 1
+    slots = torch.empty((total_q, topk), dtype=slot_table.dtype, device=indices.device)
+    _resolve_prefill_slots[(max_q, num_entries)](
+        indices,
+        slots,
+        cu_q,
+        slot_table,
+        slot_table.shape[0],
+        topk,
+        indices.stride(0),
+        slots.stride(0),
+        slot_table.stride(0),
+        BLOCK=triton.next_power_of_2(topk),
+        num_warps=4,
+    )
+    block_m = max(16, triton.next_power_of_2(group_size))
+    block_n, warps, stages = _get_best_config(total_q, is_fp8=True)
+    _sparse_gqa_chunk_prefill_fp4[(max_q, num_entries * num_kv_heads)](
+        q,
+        k_cache,
+        v_cache,
+        k_scales_u8,
+        v_scales_u8,
+        out,
+        slots,
+        cu_q,
+        kv_lens,
+        scale,
+        topk,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        k_scales_u8.stride(0),
+        k_scales_u8.stride(1),
+        v_cache.stride(0),
+        v_cache.stride(1),
+        v_scales_u8.stride(0),
+        v_scales_u8.stride(1),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        slots.stride(0),
+        slots.stride(1),
+        NUM_KV_HEADS=num_kv_heads,
+        GROUP_SIZE=group_size,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        HEAD_DIM=head_dim,
         num_warps=warps,
         num_stages=stages,
     )
@@ -856,7 +1147,7 @@ def qwen_sparse_kv_extraction_compact_triton(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["q_stride_b", "q_stride_h", "req_stride", "idx_stride"])
 def _gather_fp4_kv_paged(
     k,
     v,
@@ -987,7 +1278,7 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
     assert q.shape[0] == batch and counts.shape[0] >= batch
     for t in (k, v, k_scales, v_scales, out_k, out_v, out_k_scales, out_v_scales):
         assert t.is_contiguous() and t.dtype == torch.uint8
-    block_topk = 16
+    block_topk = 32 if batch >= 32 else 16
     _gather_fp4_kv_paged[(batch, heads, triton.cdiv(stride, block_topk))](
         k,
         v,
@@ -1015,7 +1306,7 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
         indices.stride(0),
         group,
         BLOCK_TOPK=block_topk,
-        BLOCK_COUNT=min(triton.next_power_of_2(topk), 1024),
+        BLOCK_COUNT=min(triton.next_power_of_2(topk), 4096),
         BLOCK_GROUP=max(triton.next_power_of_2(group), 2),
         num_warps=4,
     )
@@ -1030,5 +1321,6 @@ __all__ = [
     "sparse_gqa_fwd_interface_triton",
     "sparse_gqa_fwd_interface_triton_ck",
     "sparse_gqa_packed_decode_triton",
+    "sparse_gqa_paged_prefill_fp4_triton",
     "sparse_gqa_paged_prefill_triton",
 ]
