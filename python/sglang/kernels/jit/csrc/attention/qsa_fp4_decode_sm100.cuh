@@ -84,16 +84,10 @@ __global__ void __launch_bounds__(kUnionThreads) union_kernel(const __grid_const
   uint32_t* const s_slot = s_map + p.map_words;
   uint8_t* const s_mask = reinterpret_cast<uint8_t*>(s_slot + p.cap);
   uint32_t* const s_aux = s_slot + union_stage_words(p.cap, p.map_words, threads);  // [32] sums, twice, count, seqlen, row_req
-  uint32_t* const s_row[kRows] = {
-      s_aux + 44 + 2 * kRows,
-      kRows > 1 ? s_aux + 44 + 2 * kRows + p.topk : nullptr,
-      kRows > 2 ? s_aux + 44 + 2 * kRows + 2 * p.topk : nullptr,
-      kRows > 3 ? s_aux + 44 + 2 * kRows + 3 * p.topk : nullptr,
-      kRows > 4 ? s_aux + 44 + 2 * kRows + 4 * p.topk : nullptr,
-      kRows > 5 ? s_aux + 44 + 2 * kRows + 5 * p.topk : nullptr,
-      kRows > 6 ? s_aux + 44 + 2 * kRows + 6 * p.topk : nullptr,
-      kRows > 7 ? s_aux + 44 + 2 * kRows + 7 * p.topk : nullptr,
-  };
+  uint32_t* s_row[kRows];
+#pragma unroll
+  for (int j = 0; j < kRows; ++j)
+    s_row[j] = s_aux + 44 + 2 * kRows + j * p.topk;
 
   device::PDLWaitPrimary<kUsePDL>();
   if (tid < kRows) {

@@ -42,9 +42,9 @@ constexpr int kPairRow[16] = {1, 2, 2, 3, 3, 3, 0, 0, 0, 0, 1, 1, 1, 2, 2, 3};
 constexpr int kPairCol[16] = {0, 0, 1, 0, 1, 2, 0, 1, 2, 3, 1, 2, 3, 2, 3, 3};
 constexpr uint32_t kPairRows = pack_pairs(kPairRow);
 constexpr uint32_t kPairCols = pack_pairs(kPairCol);
-constexpr int kPairRow8[28] = {
+__device__ constexpr int kPairRow8[28] = {
     1, 2, 2, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7};
-constexpr int kPairCol8[28] = {
+__device__ constexpr int kPairCol8[28] = {
     0, 0, 1, 0, 1, 2, 0, 1, 2, 3, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6};
 
 struct Params {
