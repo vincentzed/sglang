@@ -130,7 +130,7 @@ def test_width8_matches_triton_verify(overlap):
     max_diff = (cuda_out_f - ref_out_f).abs().max().item()
     assert max_diff <= out_bound, f"cuda_out max_diff={max_diff} > 1e-2*max={out_bound}"
 
-    null_mask = cuda_case["state_indices"] == -1
+    null_mask = (cuda_case["ssm_state_indices"] == -1).repeat_interleave(spec_len)
     if null_mask.any():
         torch.testing.assert_close(
             cuda_out[null_mask],

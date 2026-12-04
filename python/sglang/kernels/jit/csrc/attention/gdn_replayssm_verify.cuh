@@ -90,7 +90,8 @@ struct Layout {
   static constexpr int a = b + 2 * kColPlane;         // checkpoint [2 K halves][128 rows][128 B]
   static constexpr int bar = a + 2 * kPlane;          // mbarriers: checkpoint in, product done, small products done
   static constexpr int tmem = bar + 24;
-  static constexpr int bytes = tmem + 8;
+  static constexpr int lo = (tmem + 8 + 15) & ~15;    // 16B-aligned staging for width-8 Gram quadrant 1 (2048 B)
+  static constexpr int bytes = (kS == 8 ? lo + 2048 : tmem + 8);
   static constexpr int per_sm = kSmemPerSM / (bytes + 1024);  // 1 KB reserved per CTA
 };
 
@@ -212,7 +213,7 @@ SGL_DEVICE float sum8(float x) {
 }
 
 // Named barriers: 1 operands staged, 2 tables of head j written, 3 and 4 table buffer of an even or odd head free,
-// 5 checkpoint product read from TMEM.
+// 5 checkpoint product read from TMEM, 6 width-8 Gram quadrant-1 lo staged from warp 1 to issuer.
 template <bool kUsePDL, bool kOverlap, int kS>
 __global__ void __launch_bounds__(kThreads, Layout<kS>::per_sm) verify_kernel(const __grid_constant__ Params p) {
   using Lay = Layout<kS>;
@@ -363,13 +364,13 @@ __global__ void __launch_bounds__(kThreads, Layout<kS>::per_sm) verify_kernel(co
           tcgen05::wait_ld();
           if constexpr (kS == 8) {
             // M=64 uses Layout F: rows 0..15 live in quadrant 0, rows 16..31 (lo) live in quadrant 1.
+            // Warp 1 owns quadrant 1 and stages t_lo sum into s_lo behind barrier 6; issuer (warp 4) reads quadrant 0.
             if (block == 3) {
-              float t_lo[Lay::kCols];
-              tcgen05::ld_32x32b<Lay::kCols>(t_d + (32u << 16) + block * Lay::kCols, t_lo);
-              tcgen05::wait_ld();
+              device::ptx::bar_sync(6, 64);
+              const float* const s_lo = reinterpret_cast<const float*>(smem + Lay::lo);
 #pragma unroll
               for (int m = 0; m < 2 * kS; ++m)
-                kx[m] = (t[m] + t[2 * kS + m]) + (t_lo[m] + t_lo[2 * kS + m]);
+                kx[m] = (t[m] + t[2 * kS + m]) + s_lo[lane * (2 * kS) + m];
               continue;
             }
           }
@@ -515,6 +516,21 @@ __global__ void __launch_bounds__(kThreads, Layout<kS>::per_sm) verify_kernel(co
       issue_product<64, Lay::kCols, Lay::kColPlane>(t_d + 2 * Lay::kCols, kdesc.advance_bytes(2 * kKeyPlane), kKeyPlane, bdesc);
     }
     tcgen05::commit(s_bar + 2);
+  }
+  if constexpr (kS == 8) {
+    if (warp == 1) {
+      device::ptx::mbar_wait_parity(s_bar + 2, 0);
+      tcgen05::fence_after_thread_sync();
+      float t_lo[Lay::kCols];
+      tcgen05::ld_32x32b<Lay::kCols>(t_d + 3 * Lay::kCols, t_lo);
+      tcgen05::wait_ld();
+      float* const s_lo = reinterpret_cast<float*>(smem + Lay::lo);
+#pragma unroll
+      for (int m = 0; m < 2 * kS; ++m) {
+        s_lo[lane * (2 * kS) + m] = t_lo[m] + t_lo[2 * kS + m];
+      }
+      device::ptx::bar_arrive(6, 64);
+    }
   }
 
 #pragma unroll 1
