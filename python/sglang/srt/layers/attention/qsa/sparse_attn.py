@@ -889,6 +889,10 @@ def sparse_gqa_paged_prefill_fp4_triton(
     )
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q, is_fp8=True)
+    # On Blackwell Triton 3.8+, _sparse_gqa_chunk_prefill_fp4 uses tl.interleave +
+    # tl.dot over FP4-unpacked registers, which requires >=4 warps (BLOCK_N>=32, stages=2).
+    if warps < 4:
+        block_n, warps, stages = 32, 4, 2
     _sparse_gqa_chunk_prefill_fp4[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
@@ -1171,8 +1175,8 @@ def _gather_fp4_kv_paged(
     dim: tl.constexpr,
     page: tl.constexpr,
     stride: tl.constexpr,
-    req_stride: tl.constexpr,
-    idx_stride: tl.constexpr,
+    req_stride,
+    idx_stride,
     group: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
     BLOCK_COUNT: tl.constexpr,

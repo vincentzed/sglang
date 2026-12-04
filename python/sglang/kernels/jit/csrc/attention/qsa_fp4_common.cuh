@@ -1,7 +1,11 @@
 // Shared SM100 / SM103 FP4 (fp4_e4m3_block16) + F16 tcgen05 primitives for QSA prefill and decode kernels.
 #pragma once
 
+#include <sgl_kernel/tensor.h>
+#include <sgl_kernel/utils.h>
+
 #include <sgl_kernel/runtime.cuh>
+#include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
 
 #include <sgl_kernel/ptx/async.cuh>

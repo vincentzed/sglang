@@ -99,10 +99,12 @@ def test_width8_matches_triton_verify(overlap):
     )
 
     ref_out = torch.empty_like(ref_case["v"])
+    ref_rawv = ref_case.pop("d_residual_cache")
+    ref_rawk = ref_case.pop("k_residual_cache")
     gdn_replayssm_spec_decode(
         **ref_case,
-        rawv_cache=ref_case.pop("d_residual_cache"),
-        rawk_cache=ref_case.pop("k_residual_cache"),
+        rawv_cache=ref_rawv,
+        rawk_cache=ref_rawk,
         beta_cache=None,
         out=ref_out,
         max_cache_len=RING,

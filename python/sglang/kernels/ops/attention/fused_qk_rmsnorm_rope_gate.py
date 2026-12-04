@@ -16,8 +16,12 @@ from triton.language.extra.cuda import libdevice
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.quantization.fp4_compressed_kv import fp4_quant_blocks
-from sglang.kernels.ops.quantization.fp4_fake_quant import FP4_AMAX_FLOOR
+from sglang.kernels.ops.quantization.fp4_fake_quant import (
+    FP4_AMAX_FLOOR as _FP4_AMAX_FLOOR,
+)
 from sglang.srt.environ import envs
+
+FP4_AMAX_FLOOR = tl.constexpr(_FP4_AMAX_FLOOR)
 
 QK_NORM_ROWS_BLOCK_T = 16
 _qk_norm_rows = envs.SGLANG_OPT_NORM_ROW_TILES.get()
