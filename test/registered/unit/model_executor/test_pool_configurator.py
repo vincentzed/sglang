@@ -1174,6 +1174,20 @@ class TestDflashDraftKvBudget(CustomTestCase):
             charged, (rows + page_size) * config.dflash_draft_cell_size_per_token
         )
 
+    def test_draft_kv_ring_is_charged_only_on_the_stage_with_the_draft(self):
+        """Only the last PP stage builds the draft, so only it pays for the ring."""
+        with mock_cpu_env(tp_size=4):
+            config = self._ring_target_configurator(
+                page_size=64, mha=True, max_running_requests=32
+            )
+            with get_spec().override(speculative_dflash_draft_kv_ring=True):
+                charged = config._dflash_draft_kv_ring_bytes()
+                config.pp_size = 2
+                for is_last_rank, expected in ((True, charged), (False, 0)):
+                    config.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
+                    self.assertEqual(config._dflash_draft_kv_ring_bytes(), expected)
+        self.assertGreater(charged, 0)
+
     def test_mistral_large_4_dspark_draft_is_charged_as_a_ring(self):
         """Mistral Large 4's DSpark draft (12,288 B per token at TP4) costs the target
         one ring pool of 65 request rows of window + verify block, not a per-token pool."""
