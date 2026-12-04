@@ -223,12 +223,12 @@ def _jit_module(
     weight_dtype: torch.dtype,
     out_dtype: torch.dtype,
     schedule: Schedule,
+    pdl: bool,
 ) -> Module:
     if weight_dtype not in _WEIGHT_DTYPES:
         raise ValueError("tiny_gemm requires BF16 or FP32 weights")
     # Template arguments: N, K, [Weight,] Out, the schedule's fields in order, kUsePDL;
     # the MMA kernel is BF16-only.
-    pdl = is_arch_support_pdl()
     if isinstance(schedule, MMASchedule):
         name, kernel = "mma", "TinyMMAKernel"
         args = make_cpp_args(n, k, out_dtype, *schedule, pdl)
@@ -251,17 +251,28 @@ def _get_module(
     weight_dtype: torch.dtype,
     out_dtype: torch.dtype,
     use_mma: bool,
+    enable_pdl: Optional[bool] = None,
 ) -> Module:
+    pdl = (
+        is_arch_support_pdl()
+        if enable_pdl is None
+        else bool(enable_pdl and is_arch_support_pdl())
+    )
     schedule = _mma_schedule(n, k) if use_mma else _simt_schedule(n, k)
-    return _jit_module(n, k, weight_dtype, out_dtype, schedule)
+    return _jit_module(n, k, weight_dtype, out_dtype, schedule, pdl)
 
 
-def _run(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> None:
+def _run(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    out: torch.Tensor,
+    enable_pdl: Optional[bool] = None,
+) -> None:
     if x.shape[0] == 0:
         return
     n, k = w.shape
     use_mma = x.shape[0] >= _mma_min_m(n, k, w.dtype)
-    _get_module(n, k, w.dtype, out.dtype, use_mma).run(x, w, out)
+    _get_module(n, k, w.dtype, out.dtype, use_mma, enable_pdl).run(x, w, out)
 
 
 @register_custom_op(op_name="tiny_gemm_bf16", mutates_args=["out"])
@@ -269,8 +280,9 @@ def _tiny_gemm_custom_op(
     x: torch.Tensor,
     w: torch.Tensor,
     out: torch.Tensor,
+    enable_pdl: bool = True,
 ) -> None:
-    _run(x, w, out)
+    _run(x, w, out, enable_pdl=enable_pdl)
 
 
 @cache_once
@@ -287,6 +299,7 @@ def tiny_gemm_bf16(
     out: Optional[torch.Tensor] = None,
     *,
     out_dtype: Optional[torch.dtype] = None,
+    enable_pdl: Optional[bool] = None,
 ) -> torch.Tensor:
     """
     Equal to `torch.nn.functional.linear(x, w)`, accumulated in FP32.
@@ -302,5 +315,10 @@ def tiny_gemm_bf16(
         out = torch.empty((x.shape[0], n), dtype=out_dtype, device=x.device)
     else:
         assert out_dtype is None or out_dtype == out.dtype
-    _tiny_gemm_custom_op(x, w, out)
+    use_pdl = (
+        is_arch_support_pdl()
+        if enable_pdl is None
+        else bool(enable_pdl and is_arch_support_pdl())
+    )
+    _tiny_gemm_custom_op(x, w, out, use_pdl)
     return out

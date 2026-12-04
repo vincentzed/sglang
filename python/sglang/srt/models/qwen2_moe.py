@@ -880,8 +880,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         ):
             from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 
+            # tiny_gemm triggers PDL dependents before its store epilogue; without an
+            # intervening on-stream quant kernel, trtllm_moe can read stale logits.
             router_logits = tiny_gemm_bf16(
-                hidden_states, self.gate.weight, out_dtype=torch.bfloat16
+                hidden_states,
+                self.gate.weight,
+                out_dtype=torch.bfloat16,
+                enable_pdl=pre_quant is None,
             )
         else:
             router_logits, _ = self.gate(hidden_states)

@@ -1808,7 +1808,7 @@ class Envs:
     # Qwen MoE (qwen2_moe.py): overlap the routed-input FP8/NVFP4 activation quant
     # with the router GEMM / shared expert across dual streams under graph capture
     # on Blackwell when running FlashInfer TRT-LLM MoE.
-    SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP = EnvBool(True)
+    SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP = EnvBool(False)
 
     # ===================================================================
     # DeepGEMM Mega MoE
