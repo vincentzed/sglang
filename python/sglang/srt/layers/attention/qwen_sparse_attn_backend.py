@@ -16,6 +16,10 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.qsa_fp4_decode import (
+    _MAX_HEADS_PER_KV_HEAD as _FP4_DECODE_MAX_HEADS,
+    qsa_fp4_decode_sm100,
+)
 from sglang.kernels.ops.attention.qsa_fp4_prefill import (
     MAX_HEADS_PER_KV_HEAD as _FP4_PREFILL_MAX_HEADS,
     MAX_KV_LEN as _FP4_PREFILL_MAX_KV_LEN,
@@ -1718,6 +1722,24 @@ class QwenSparseAttnBackend(AttentionBackend):
             and layer.tp_q_head_num <= _FP4_PREFILL_MAX_HEADS * layer.tp_k_head_num
         )
 
+    @staticmethod
+    def _routes_fp4_decode_to_sm100(layer, q, k_buffer, kv_scales) -> bool:
+        if (
+            kv_scales is None
+            or not envs.SGLANG_ENABLE_QSA_FP4_DECODE_SM100.get()
+            or not is_sm100_supported()
+            or not q.is_cuda
+            or q.dtype != torch.bfloat16
+            or layer.head_dim != 256
+        ):
+            return False
+        kv_heads = k_buffer.shape[1]
+        heads = q.shape[1] // kv_heads
+        return (
+            1 <= heads <= _FP4_DECODE_MAX_HEADS
+            and q.shape[1] == heads * kv_heads
+        )
+
     def _can_defer_block_expansion(self, forward_mode):
         return (
             self._fused_kv_pool_eligible
@@ -2654,6 +2676,28 @@ class QwenSparseAttnBackend(AttentionBackend):
             return output.reshape(q.shape[0], -1)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
+        if self._routes_fp4_decode_to_sm100(layer, q, k_buffer, kv_scales):
+            verify = forward_batch.forward_mode.is_target_verify()
+            rows_per_request = (
+                int(forward_batch.spec_info.draft_token_num) if verify else 1
+            )
+            row_requests = metadata.row_req_pool_indices
+            if row_requests is None:
+                row_requests = forward_batch.req_pool_indices
+            output = qsa_fp4_decode_sm100(
+                q=q.contiguous(),
+                k_codes=k_buffer,
+                v_codes=v_buffer,
+                k_scales=kv_scales[0],
+                v_scales=kv_scales[1],
+                req_to_token=self.req_to_token_pool.req_to_token,
+                row_req_pool_indices=row_requests[: q.shape[0]],
+                indices=topk_indices,
+                seq_lens=metadata.sequence_lengths[: q.shape[0]].to(torch.int32),
+                sm_scale=layer.scaling,
+                rows_per_request=rows_per_request,
+            )
+            return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is not None:
             return self._forward_trtllm_sparse(
