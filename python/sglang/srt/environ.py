@@ -358,8 +358,9 @@ class Envs:
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
-    # Direct paged Triton prefill over fp4_e4m3_block16 KV cache (skips full-seq BF16 dequant).
-    SGLANG_QSA_FP4_KV_PREFILL_DIRECT = EnvBool(True)
+    # Direct paged Triton prefill over fp4_e4m3_block16 KV cache (opt-in; software E2M1 unpack
+    # in the inner loop is 2x slower than pack_qsa_prefill_kv or SM100 tcgen05 on long prefills).
+    SGLANG_QSA_FP4_KV_PREFILL_DIRECT = EnvBool(False)
     # Opt-in SM100/SM103 tcgen05 union-block FP4 sparse prefill kernel (direct-pool).
     SGLANG_ENABLE_QSA_FP4_PREFILL_SM100 = EnvBool(False)
     # Opt-in SM100/SM103 direct-pool request-union tcgen05 FP4 sparse decode kernel.
