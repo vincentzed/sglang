@@ -13,19 +13,23 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.utils import is_sm100_supported
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _DIM = 128
 _RING = 16
-_MAX_SPEC_LEN = 4
+_MAX_SPEC_LEN = 8
 _INDEX_DTYPES = (torch.int32, torch.int64)
 
 
 @cache_once
-def _jit_gdn_replayssm_verify_module() -> Module:
-    args = make_cpp_args(is_arch_support_pdl())
+def _jit_gdn_replayssm_verify_module(
+    overlap: bool = False, max_spec_len: int = 4
+) -> Module:
+    spec_bucket = 4 if max_spec_len <= 4 else 8
+    args = make_cpp_args(is_arch_support_pdl(), overlap, spec_bucket)
     return load_jit(
         "gdn_replayssm_verify",
         *args,
@@ -35,8 +39,11 @@ def _jit_gdn_replayssm_verify_module() -> Module:
     )
 
 
-def prewarm_gdn_replayssm_verify_cuda() -> None:
-    _jit_gdn_replayssm_verify_module()
+def prewarm_gdn_replayssm_verify_cuda(
+    overlap: bool = False, max_spec_len: int = 4
+) -> None:
+    if is_sm100_supported():
+        _jit_gdn_replayssm_verify_module(overlap, max_spec_len)
 
 
 def _rows_16_byte_aligned(t: torch.Tensor) -> bool:
@@ -87,7 +94,7 @@ def gdn_replayssm_verify_cuda_supported(
         k_residual_cache,
     )
     return (
-        max_spec_len <= _MAX_SPEC_LEN
+        1 <= max_spec_len <= _MAX_SPEC_LEN
         and v.shape[1] % q.shape[1] == 0
         and all(t.dtype == torch.bfloat16 for t in half)
         and g_cache.dtype == torch.float32
@@ -143,8 +150,12 @@ def gdn_replayssm_verify_cuda(
     is_flush: torch.Tensor,  # [rings] int8
     scale: float,
     null_block_id: int = -1,
+    overlap: bool = False,
+    max_spec_len: int = 4,
 ) -> torch.Tensor:
-    _jit_gdn_replayssm_verify_module().verify(
+    """``overlap``: read everything but q/k/v before the PDL wait; every kernel ahead in
+    the stream must wait on its own primary before it triggers its dependents."""
+    _jit_gdn_replayssm_verify_module(overlap, max_spec_len).verify(
         q,
         k,
         v,

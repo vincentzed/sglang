@@ -2844,6 +2844,19 @@ class Envs:
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100;
     # other GPUs and layouts keep the Triton kernel.
+    # GDN ReplaySSM target verify: read prologue inputs before PDL wait.
+    SGLANG_OPT_GDN_REPLAYSSM_VERIFY_OVERLAP = EnvBool(False)
+    # GDN ReplaySSM tiled compact commit (bit-identical to stock commit for bf16/fp16).
+    SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT = EnvBool(False)
+    # GDN ReplaySSM tiled commit: list the rows that fold or track, then run the tiled
+    # commit over the listed rows only (same fold bits).
+    SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS = EnvBool(False)
+    # GDN target verify: the draft-window causal conv in a CUDA kernel instead of the
+    # Triton kernel (same output, conv window and state bits).
+    SGLANG_OPT_GDN_VERIFY_CONV_CUDA = EnvBool(False)
+    # MTP/DFlash verify cycle of hybrid GDN models: GDN verify reads projection views,
+    # one-pass Qwen4 PLE verify conv, wider conv-window scatter, greedy draft top-1 on BF16 logits.
+    SGLANG_OPT_SPEC_VERIFY_FUSION = EnvBool(False)
     SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
     # With the FlashInfer GDN prefill, the conv writes separate q, k and v planes.
     # A tracked prefill on the native kernel stores only the checkpoints it reads.
