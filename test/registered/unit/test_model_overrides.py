@@ -1533,6 +1533,65 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertEqual(dflash_over.get("kv_cache_dtype"), "fp4_e4m3_block16")
         self.assertEqual(dflash_over.get("speculative_draft_kv_cache_dtype"), "bf16")
 
+    def test_qwen4_unclamps_mamba_concurrency_on_large_gpu(self):
+        from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
+            _qwen4_exp_overrides,
+        )
+
+        fields = dict(
+            disaggregation_mode="null",
+            disaggregation_transfer_backend="mooncake",
+            pp_size=1,
+            enable_unified_memory=False,
+            ple_offload_embedding=None,
+            enable_layernorm_sp=False,
+            moe_dense_tp_size=None,
+            attention_backend="triton",
+            qsa_indexer_dtype=None,
+            kv_cache_dtype="auto",
+            attn_cp_size=1,
+            enable_nvidia_megakernel=False,
+            enable_hierarchical_cache=False,
+            enable_lmcache=False,
+            prefill_only_disable_kv_cache=False,
+            dcp_size=1,
+            speculative_algorithm="DFLASH",
+            speculative_draft_kv_cache_dtype=None,
+            max_running_requests=None,
+            max_mamba_cache_size=None,
+            mamba_full_memory_ratio=None,
+            mamba_radix_cache_strategy="auto",
+            disable_overlap_schedule=False,
+        )
+        hf_config = SimpleNamespace(
+            quantization_config=None,
+            text_config=SimpleNamespace(
+                source_model_type="qwen4_moe",
+                num_experts=None,
+                hidden_size=2048,
+            ),
+        )
+        with (
+            override_platform(is_cuda=True, is_blackwell=True, is_sm100=False),
+            patch(
+                "sglang.srt.platforms.current_platform.get_device_total_memory",
+                return_value=268 * (1024**3),
+            ),
+            patch(
+                "sglang.srt.arg_groups.model_overrides.qwen4_exp.model_config_of",
+                return_value=SimpleNamespace(dtype="bfloat16"),
+            ),
+            patch(
+                "sglang.srt.layers.attention.qsa.config.parse_qsa_profile",
+                return_value=object(),
+            ),
+        ):
+            over = _qwen4_exp_overrides(SimpleNamespace(**fields), hf_config)
+        self.assertEqual(over.get("ple_offload_embedding"), False)
+        self.assertEqual(over.get("max_running_requests"), 256)
+        self.assertEqual(over.get("mamba_full_memory_ratio"), 0.4)
+        self.assertEqual(over.get("mamba_radix_cache_strategy"), "extra_buffer_lazy")
+
 class TestDeclarationValidation(CustomTestCase):
     def test_declarations_never_mutate_server_args(self):
         args = _FakeArgs()
