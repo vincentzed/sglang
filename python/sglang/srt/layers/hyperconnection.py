@@ -178,6 +178,7 @@ class GatedResidual(nn.Module):
             self._jit_mix_prefill_ok = (
                 not _is_npu
                 and not _is_hip
+                and not envs.SGLANG_DISABLE_HC_PREFILL_MIX.get()
                 and self.hc_count == 4
                 and self.hidden_size % 32 == 0
                 and lowrank > 0
@@ -217,6 +218,7 @@ class GatedResidual(nn.Module):
         self._direct_weight_update_error: Optional[str] = None
         self._has_run_forward = False
         self._jit_combine_logits_ok = False
+        self._fuse_down_gate_ok = False
         self._sm100_hc_weight_key = None
         self._sm100_w_down_packed = None
         self._sm100_w_up_interleaved = None
@@ -233,7 +235,15 @@ class GatedResidual(nn.Module):
                 and (self.hc_count * self.hidden_size) % 2048 == 0
             )
             self._jit_combine_logits_ok = (
-                not _is_npu and not _is_hip and use_mix and self.hidden_size % 8 == 0
+                not _is_npu
+                and not _is_hip
+                and not envs.SGLANG_DISABLE_HC_COMBINE_LOGITS.get()
+                and use_mix
+                and self.hidden_size % 8 == 0
+            )
+            self._fuse_down_gate_ok = (
+                self._jit_combine_logits_ok
+                and not envs.SGLANG_DISABLE_HC_FUSED_DOWN_GATE.get()
             )
             vecs = self.hc_count * self.hidden_size // 8
             self._split_combine_ok = (
@@ -351,7 +361,7 @@ class GatedResidual(nn.Module):
         if _is_deterministic_inference():
             return
         if (
-            self._jit_combine_logits_ok
+            self._fuse_down_gate_ok
             and hasattr(self, "input_mix_weight_down")
             and hasattr(self, "block_inject_weight")
             and self.input_mix_weight_down.weight.is_cuda
@@ -748,7 +758,7 @@ class GatedResidual(nn.Module):
 
             lowrank = self.input_mix_weight_down.weight.shape[0]
             if (
-                self._jit_combine_logits_ok
+                self._fuse_down_gate_ok
                 and self.block_inject_weight.weight.dtype == hyper_input_normed.dtype
             ):
                 # Fuse block_inject_weight into the down-projection GEMM, then
@@ -762,6 +772,13 @@ class GatedResidual(nn.Module):
                 down_proj = F.linear(
                     hyper_input_normed, self.input_mix_weight_down.weight
                 )
+                if (
+                    self._jit_combine_logits_ok
+                    and self.block_inject_weight.weight.dtype == hyper_input_normed.dtype
+                ):
+                    gate_state = F.linear(
+                        hyper_input_normed, self.block_inject_weight.weight
+                    )
             w_up_packed = (
                 self._get_packed_up_weight()
                 if hyper_input_normed.shape[0] <= 512
@@ -777,8 +794,11 @@ class GatedResidual(nn.Module):
                 w_up_packed=w_up_packed,
             ).to(self.params_dtype)
         elif (
-            self._jit_combine_logits_ok
-            and hyper_input_normed.shape[0] > 256
+            self._fuse_down_gate_ok
+            and (
+                hyper_input_normed.shape[0] > 256
+                or envs.SGLANG_DISABLE_HC_PREFILL_MIX.get()
+            )
             and hyper_input_normed.is_cuda
             and hyper_input_normed.ndim == 2
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)

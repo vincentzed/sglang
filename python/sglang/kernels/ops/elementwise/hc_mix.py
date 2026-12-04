@@ -40,9 +40,9 @@ def _hc_silu_kernel(
         1.0 / HC
     )
     y = x * tl.sigmoid(x)
+    tl.store(y_ptr + row * stride_y + offs, y, mask=mask)
     if LAUNCH_PDL:
         tl.extra.cuda.gdc_launch_dependents()
-    tl.store(y_ptr + row * stride_y + offs, y, mask=mask)
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
@@ -78,9 +78,9 @@ def _hc_gate_mix_kernel(
         acc += tl.sigmoid(g.to(tl.float32)) * x.to(tl.float32)
     acc *= 1.0 / HC
 
+    tl.store(y_ptr + row * stride_y + offs_inner, acc, mask=mask)
     if LAUNCH_PDL:
         tl.extra.cuda.gdc_launch_dependents()
-    tl.store(y_ptr + row * stride_y + offs_inner, acc, mask=mask)
 
 
 def pack_hc_up_weight(w_up: torch.Tensor, hc_count: int) -> torch.Tensor:
@@ -224,13 +224,13 @@ def _hc_mix_up_gate_kernel(
 
     mixed = tl.fma(g3, x3, tl.fma(g2, x2, tl.fma(g1, x1, g0 * x0))) * (1.0 / HC)
 
-    if LAUNCH_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
     tl.store(
         output_ptr + rows[:, None] * HIDDEN + out_cols[None, :],
         mixed.to(output_ptr.dtype.element_ty),
         mask=row_mask[:, None],
     )
+    if LAUNCH_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def hc_mix_up_gate(
@@ -277,6 +277,7 @@ def hc_mix_up_gate(
         return out_2d.reshape(*x.shape[:-1], hidden_size)
 
     launch_pdl = is_arch_support_pdl()
+    pdl_kwargs = {"launch_pdl": True} if launch_pdl else {}
     use_single_kernel = (
         fuse_silu if fuse_silu is not None else (num_tokens <= _FUSED_UP_MAX_TOKENS)
     )
@@ -329,6 +330,7 @@ def hc_mix_up_gate(
             LAUNCH_PDL=launch_pdl,
             num_warps=num_warps,
             num_stages=num_stages,
+            **pdl_kwargs,
         )
         return out_2d.reshape(*x.shape[:-1], hidden_size)
 
@@ -344,6 +346,7 @@ def hc_mix_up_gate(
         BLOCK_SIZE=triton.next_power_of_2(lowrank),
         LAUNCH_PDL=launch_pdl,
         num_warps=4,
+        **pdl_kwargs,
     )
     gate_2d = F.linear(act_2d, w_up)
     gate_block = 512 if hidden_size % 512 == 0 else 256
@@ -360,5 +363,6 @@ def hc_mix_up_gate(
         BLOCK_SIZE=gate_block,
         LAUNCH_PDL=launch_pdl,
         num_warps=4,
+        **pdl_kwargs,
     )
     return out_2d.reshape(*x.shape[:-1], hidden_size)

@@ -2953,6 +2953,10 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
     SGLANG_ENABLE_HC_MIX_SM100 = EnvBool(False)
+    # Diagnostic kill-switches for isolating the M>32 HyperConnection prefill paths.
+    SGLANG_DISABLE_HC_PREFILL_MIX = EnvBool(False)
+    SGLANG_DISABLE_HC_COMBINE_LOGITS = EnvBool(False)
+    SGLANG_DISABLE_HC_FUSED_DOWN_GATE = EnvBool(False)
     SGLANG_OPT_MOE_FINALIZE_GATE_CUDA = EnvBool(False)
     SGLANG_QWEN4_DISABLE_AUTO_PLE_OFFLOAD = EnvBool(False)
 
