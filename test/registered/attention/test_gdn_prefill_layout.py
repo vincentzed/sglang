@@ -240,6 +240,75 @@ class TestGdnPrefillLayout(unittest.TestCase):
                     native = norm.forward_native(x, z)
                     torch.testing.assert_close(native, actual, rtol=1e-2, atol=1e-2)
 
+    def test_rms_norm_gated_ue8m0_packed(self):
+        from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_group_quant_fp8,
+        )
+
+        d = self.HEAD_DIM
+        for nv in (self.NUM_V_HEADS, 32):
+            for num_tokens in (1, 17, 64, 256):
+                for strided_z in (False, True):
+                    with self.subTest(nv=nv, num_tokens=num_tokens, strided_z=strided_z):
+                        x = torch.randn(
+                            num_tokens * nv, d, dtype=torch.bfloat16, device="cuda"
+                        )
+                        weight = torch.randn(d, dtype=torch.bfloat16, device="cuda")
+                        if strided_z:
+                            buf = torch.randn(
+                                num_tokens,
+                                nv * d + 64,
+                                dtype=torch.bfloat16,
+                                device="cuda",
+                            )
+                            z = buf[:, : nv * d].view(num_tokens, nv, d)
+                        else:
+                            z = torch.randn(
+                                num_tokens * nv, d, dtype=torch.bfloat16, device="cuda"
+                            )
+                        ref_bf16 = rms_norm_gated(
+                            x=x,
+                            weight=weight,
+                            bias=None,
+                            z=z,
+                            norm_before_gate=True,
+                            is_rms_norm=True,
+                        )
+                        ref_q, ref_s = sglang_per_token_group_quant_fp8(
+                            ref_bf16.reshape(num_tokens, nv * d),
+                            d,
+                            column_major_scales=True,
+                            scale_tma_aligned=True,
+                            scale_ue8m0=True,
+                        )
+                        (q_out, s_out), mean, rstd = _layer_norm_fwd(
+                            x=x,
+                            weight=weight,
+                            bias=None,
+                            eps=1e-6,
+                            z=z,
+                            norm_before_gate=True,
+                            is_rms_norm=True,
+                            quant_heads=nv,
+                            store_rstd=False,
+                            quant_ue8m0_packed=True,
+                        )
+                        self.assertIsNone(mean)
+                        self.assertIsNone(rstd)
+                        self.assertEqual(s_out.shape, ref_s.shape)
+                        self.assertEqual(s_out.stride(), ref_s.stride())
+                        self.assertEqual(s_out.dtype, torch.int32)
+                        torch.testing.assert_close(
+                            s_out.transpose(0, 1).view(torch.uint8),
+                            ref_s.transpose(0, 1).view(torch.uint8),
+                            rtol=0,
+                            atol=0,
+                        )
+                        torch.testing.assert_close(
+                            q_out.float(), ref_q.float(), rtol=0, atol=0
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

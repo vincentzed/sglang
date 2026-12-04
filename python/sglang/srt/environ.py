@@ -1851,6 +1851,8 @@ class Envs:
     # Score QSA (Qwen4-Exp) indexer logits for decode and target-verify rows with a
     # tcgen05 kernel instead of TileLang (fp8_e4m3 indexer cache, SM100 / SM103).
     SGLANG_ENABLE_QSA_INDEX_SCORE_DECODE_CUDA = EnvBool(False)
+    # Fuse per-128 packed UE8M0 FP8 quantization into GDN RMSNormGated for Blackwell DeepGEMM out_proj.
+    SGLANG_OPT_GDN_NORM_FP8_UE8M0 = EnvBool(True)
     # QSA prefill attention: reuse batch-level prefill offsets/row ranges across layers
     # and upload host sequence lengths once per forward without a stream sync.
     SGLANG_OPT_QSA_PREFILL_SHARED_METADATA = EnvBool(False)

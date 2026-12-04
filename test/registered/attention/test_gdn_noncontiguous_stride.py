@@ -73,6 +73,18 @@ class TestFusedGdnGatingNonContiguous(unittest.TestCase):
     def test_single_batch(self):
         self._run_test(batch=1, num_heads=48)
 
+    def test_prefill_tiled_and_exp_g(self):
+        for batch in (64, 256, 512, 2048):
+            num_heads = 32
+            A_log = torch.randn(num_heads, dtype=torch.float32, device="cuda")
+            dt_bias = torch.randn(num_heads, dtype=torch.bfloat16, device="cuda")
+            b, a, b_contig, a_contig = _make_noncontiguous_ab(batch, num_heads)
+            g_ref, beta_ref = fused_gdn_gating(A_log, a_contig, b_contig, dt_bias)
+            g_exp_ref = torch.exp(g_ref)
+            g_test, beta_test = fused_gdn_gating(A_log, a, b, dt_bias, exp_g=True)
+            torch.testing.assert_close(g_test, g_exp_ref, rtol=1e-6, atol=1e-6)
+            torch.testing.assert_close(beta_test, beta_ref, rtol=0, atol=0)
+
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
 class TestFusedSigmoidGatingDeltaRuleUpdateNonContiguous(unittest.TestCase):

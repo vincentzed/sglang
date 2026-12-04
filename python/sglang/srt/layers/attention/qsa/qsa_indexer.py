@@ -298,16 +298,25 @@ class QSAIndexer(MultiPlatformOp):
         if source_rope is None:
             source_rope = pool.qsa_rope_position_buffer
         compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        src_2d = source_keys.reshape(source_keys.shape[0], -1)
+        if src_2d.dtype != pool.index_state_dtype:
+            src_2d = src_2d.to(pool.index_state_dtype)
+        if not src_2d.is_contiguous():
+            src_2d = src_2d.contiguous()
+        group_locs_i32 = (
+            group_locs if group_locs.dtype == torch.int32 else group_locs.to(torch.int32)
+        )
+        write_locs_i32 = (
+            write_locs if write_locs.dtype == torch.int32 else write_locs.to(torch.int32)
+        )
         qsa_index_k_compress_store(
-            source_keys.reshape(source_keys.shape[0], -1)
-            .contiguous()
-            .to(pool.index_state_dtype),
-            group_locs.to(torch.int32),
+            src_2d,
+            group_locs_i32,
             source_rope,
             self.rotary_emb.cos_sin_cache,
             self._rope_axis_map(source_keys.device),
             self.k_layernorm.weight.data,
-            write_locs.to(torch.int32),
+            write_locs_i32,
             compressed_buffer.view(compressed_buffer.shape[0], -1),
             self.compress_ratio,
             self.rotary_emb.rotary_dim,
@@ -413,19 +422,33 @@ class QSAIndexer(MultiPlatformOp):
             # so read its members from the packed chunk tensors.
             source_keys = token_k
             prefill_group_locs = getattr(metadata, "prefill_compress_group_locs", None)
+            cache_dict = getattr(metadata, "prefill_row_ranges", None)
             if prefill_group_locs is not None:
                 group_locs = prefill_group_locs
+            elif cache_dict is not None and ("compress_locs", source_keys.shape[0]) in cache_dict:
+                group_locs = cache_dict[("compress_locs", source_keys.shape[0])]
             else:
                 member_rows = metadata.compress_member_rows.long()
-                group_locs = member_rows[:, None] + torch.arange(
-                    self.compress_ratio, device=member_rows.device, dtype=torch.long
-                )
-                group_locs = group_locs.clamp_max(source_keys.shape[0] - 1)
+                group_locs = (
+                    member_rows[:, None]
+                    + torch.arange(
+                        self.compress_ratio,
+                        device=member_rows.device,
+                        dtype=torch.long,
+                    )
+                ).clamp_max(source_keys.shape[0] - 1).to(torch.int32)
+                if cache_dict is not None:
+                    cache_dict[("compress_locs", source_keys.shape[0])] = group_locs
             source_rope = metadata.extend_rope_matrix
             if source_rope is None:
-                source_rope = build_rope_position_matrix(
-                    rope_positions, token_k.shape[0]
-                )
+                if cache_dict is not None and ("rope_matrix", source_keys.shape[0]) in cache_dict:
+                    source_rope = cache_dict[("rope_matrix", source_keys.shape[0])]
+                else:
+                    source_rope = build_rope_position_matrix(
+                        rope_positions, token_k.shape[0]
+                    )
+                    if cache_dict is not None:
+                        cache_dict[("rope_matrix", source_keys.shape[0])] = source_rope
         else:
             # Paged eager rows (speculative fallback) complete at most one
             # group each; the pending ring still holds all of its members.
@@ -748,7 +771,11 @@ class QSAIndexer(MultiPlatformOp):
 
             block_indices = fast_topk(
                 logits,
-                compressed_lengths.to(torch.int32),
+                (
+                    compressed_lengths
+                    if compressed_lengths.dtype == torch.int32
+                    else compressed_lengths.to(torch.int32)
+                ),
                 topk=self.block_topk,
                 row_starts=None,
             )
@@ -1048,15 +1075,29 @@ class QSAIndexer(MultiPlatformOp):
                 indexer_metadata, "prefill_row_sequence_lengths", None
             )
             if row_sequence_lengths is None:
-                row_sequence_lengths = sequence_lengths.index_select(
-                    0, request_ids.long()
-                )
+                cache_dict = getattr(indexer_metadata, "prefill_row_ranges", None)
+                if cache_dict is not None and "row_sequence_lengths" in cache_dict:
+                    row_sequence_lengths = cache_dict["row_sequence_lengths"]
+                else:
+                    row_sequence_lengths = sequence_lengths.index_select(
+                        0, request_ids.long()
+                    )
+                    if cache_dict is not None:
+                        cache_dict["row_sequence_lengths"] = row_sequence_lengths
             prefill_out = (
                 out[:num_valid_tokens]
                 if out is not None and out.shape[0] >= num_valid_tokens
                 else None
             )
             prefill_row_lengths = getattr(indexer_metadata, "prefill_row_lengths", None)
+            if prefill_row_lengths is None and row_ends is not None and row_starts is not None:
+                cache_dict = getattr(indexer_metadata, "prefill_row_ranges", None)
+                if cache_dict is not None:
+                    if "prefill_row_lengths" not in cache_dict:
+                        cache_dict["prefill_row_lengths"] = (
+                            row_ends - row_starts
+                        ).to(device=q.device, dtype=torch.int32)
+                    prefill_row_lengths = cache_dict["prefill_row_lengths"]
         else:
             row_sequence_lengths = sequence_lengths.index_select(
                 0, query_sequence_ids.long()

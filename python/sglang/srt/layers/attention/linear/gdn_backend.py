@@ -980,12 +980,26 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # Graph replay must not reuse an eager batch's schedule.
         self.kernel_prefill_metadata = None
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+        if (
+            self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            self.forward_metadata.query_start_loc_i64 = (
+                self.forward_metadata.query_start_loc.to(torch.int64)
+            )
         self._init_target_verify_qkv_routing(forward_batch)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
+        if (
+            self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        ):
+            self.forward_metadata.query_start_loc_i64 = (
+                self.forward_metadata.query_start_loc.to(torch.int64)
+            )
         self._init_target_verify_qkv_routing(forward_batch)
         self.mis_metadata = None
         self.kernel_prefill_metadata = None
@@ -1448,11 +1462,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and layer.q_dim % CAUSAL_CONV1D_FWD_BLOCK_N == 0
         )
 
-    @staticmethod
     def _prefill_gates(
-        layer: RadixLinearAttention, a: torch.Tensor, b: torch.Tensor
+        self, layer: RadixLinearAttention, a: torch.Tensor, b: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+        return fused_gdn_gating(
+            layer.A_log,
+            a,
+            b,
+            layer.dt_bias,
+            exp_g=self.kernel_dispatcher.extend_kernel.expects_exp_prefill_g,
+        )
 
     @staticmethod
     def _split_prefill_qkv(
@@ -1818,10 +1837,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     g_states_buffer=g_tuple_cache,
                 )
         else:
+            g_is_exp = False
             if self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
                 g = beta = None
             else:
                 g, beta = self._prefill_gates(layer, a, b)
+                g_is_exp = self.kernel_dispatcher.extend_kernel.expects_exp_prefill_g
             h_track_buf = None
             if (
                 forward_metadata.has_mamba_track_mask
@@ -1858,6 +1879,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 A_log=layer.A_log,
                 dt_bias=layer.dt_bias,
                 output=kwargs.get("linear_attn_output"),
+                query_start_loc_i64=forward_metadata.query_start_loc_i64,
+                g_is_exp=g_is_exp,
                 prefill_metadata=self.kernel_prefill_metadata,
                 layer_id=layer.layer_id,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,

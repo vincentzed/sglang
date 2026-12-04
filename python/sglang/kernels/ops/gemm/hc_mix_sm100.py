@@ -22,7 +22,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-_VALID_SPLIT_KS = (20, 16, 10, 8, 5, 4, 2, 1)
+_VALID_SPLIT_KS = (64, 32, 20, 16, 10, 8, 5, 4, 2, 1)
 _DOWN_PAD_ROWS = 384
 _DOWN_CTA_M = 64
 _DOWN_SPLITK_MAX_M = 4096

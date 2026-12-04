@@ -307,7 +307,7 @@ def test_gated_residual_decode_combine_and_normalize(
 @pytest.mark.parametrize("hidden_size", [2048, 2560])
 @pytest.mark.parametrize("logit_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("per_branch_norm", [False, True])
-@pytest.mark.parametrize("num_tokens", [33, 256, 600])
+@pytest.mark.parametrize("num_tokens", [33, 64, 128, 256, 512, 600])
 def test_hc_combine_logits_and_norm(
     hidden_size, logit_dtype, per_branch_norm, num_tokens
 ):
@@ -366,7 +366,7 @@ def test_hc_combine_logits_and_norm(
 )
 @pytest.mark.parametrize("hidden_size", [2048, 2560])
 @pytest.mark.parametrize("per_branch_norm", [False, True])
-@pytest.mark.parametrize("num_tokens", [33, 256, 600])
+@pytest.mark.parametrize("num_tokens", [33, 64, 128, 256, 512, 600])
 def test_gated_residual_m_gt_32_combine_and_normalize(
     hidden_size, per_branch_norm, num_tokens
 ):

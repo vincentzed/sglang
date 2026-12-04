@@ -268,6 +268,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
     """
 
     uses_state_checkpoints = True
+    wants_int64_query_start_loc = True
+    expects_exp_prefill_g = True
     # extend() gathers each request's state by pool index and scatters the
     # final state back the same way, so any slot pitch works.
     extend_honors_slot_pitch = True
@@ -618,7 +620,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
                 raise ValueError("FlashInfer GDN prefill output must be contiguous")
 
         # g (alpha) and beta: [1, seq, HV] -> [seq, HV], float32 for FlashInfer
-        alpha_fi = torch.exp(g[0].to(torch.float32))
+        alpha_fi = (
+            g[0].to(torch.float32)
+            if kwargs.get("g_is_exp", False)
+            else torch.exp(g[0].to(torch.float32))
+        )
         beta_fi = beta[0].to(torch.float32)
 
         ssm_cache_indices, live_rows, initial_state_fi = gather_pool_states(
@@ -627,7 +633,12 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         initial_state_fi = initial_state_fi.to(
             self._prefill_state_dtype(initial_state_fi.dtype)
         )
-        cu_seqlens = query_start_loc.to(torch.int64)
+        query_start_loc_i64 = kwargs.get("query_start_loc_i64")
+        cu_seqlens = (
+            query_start_loc_i64
+            if query_start_loc_i64 is not None
+            else query_start_loc.to(torch.int64)
+        )
 
         # Keep final state and checkpoints in the same kernel state dtype.
         state_checkpoints = (

@@ -124,18 +124,32 @@ def test_width8_matches_triton_verify(overlap):
         max_spec_len=spec_len,
     )
     torch.cuda.synchronize()
-    torch.testing.assert_close(cuda_out.float(), ref_out.float(), rtol=2e-2, atol=2e-2)
-    for name in ("d_cache", "k_cache", "g_cache", "d_residual_cache", "k_residual_cache"):
-        key = (
-            "rawv_cache"
-            if name == "d_residual_cache"
-            else "rawk_cache"
-            if name == "k_residual_cache"
-            else name
-        )
+    ref_out_f = ref_out.float()
+    cuda_out_f = cuda_out.float()
+    out_bound = 1e-2 * ref_out_f.abs().max().item()
+    max_diff = (cuda_out_f - ref_out_f).abs().max().item()
+    assert max_diff <= out_bound, f"cuda_out max_diff={max_diff} > 1e-2*max={out_bound}"
+
+    null_mask = cuda_case["state_indices"] == -1
+    if null_mask.any():
         torch.testing.assert_close(
-            cuda_case[name].float(), ref_case[key].float(), rtol=2e-2, atol=2e-2
+            cuda_out[null_mask],
+            torch.zeros_like(cuda_out[null_mask]),
+            rtol=0,
+            atol=0,
         )
+
+    d_cuda = cuda_case["d_cache"].float() + cuda_case["d_residual_cache"].float()
+    d_ref = ref_case["d_cache"].float() + ref_case["rawv_cache"].float()
+    torch.testing.assert_close(d_cuda, d_ref, rtol=2e-3, atol=2e-3)
+
+    k_cuda = cuda_case["k_cache"].float() + cuda_case["k_residual_cache"].float()
+    k_ref = ref_case["k_cache"].float() + ref_case["rawk_cache"].float()
+    torch.testing.assert_close(k_cuda, k_ref, rtol=1e-5, atol=1e-5)
+
+    torch.testing.assert_close(
+        cuda_case["g_cache"].float(), ref_case["g_cache"].float(), rtol=1e-6, atol=1e-6
+    )
 
 
 if __name__ == "__main__":

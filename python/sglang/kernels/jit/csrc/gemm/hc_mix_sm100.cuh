@@ -1363,8 +1363,10 @@ struct HcUpGateMixSm100Kernel {
 
     const DLDevice dev = device.unwrap();
     constexpr uint32_t kCtaM = 64;
-    if (m_val > 192u && (h_val % 64u == 0u)) {
-      constexpr uint32_t kPrefillM = 128;
+    constexpr uint32_t kPrefillM = 128;
+    const bool prefill_fills_sms =
+        (h_val % 64u == 0u) && ((h_val / 64u) * host::div_ceil(m_val, kPrefillM) >= static_cast<uint32_t>(max_ctas));
+    if (m_val > 192u && prefill_fills_sms) {
       constexpr auto kPrefillKernel = hc_up_gate_mix_prefill_sm100_kernel<kKChunks, kUsePDL>;
       constexpr std::size_t kPrefillSmem = sizeof(HcUpPrefillSmem<kKChunks>);
       host::runtime::set_max_dynamic_smem_per_device<kPrefillKernel>(dev, kPrefillSmem);

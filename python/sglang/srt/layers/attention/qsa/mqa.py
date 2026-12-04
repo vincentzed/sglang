@@ -575,13 +575,47 @@ def tilelang_qsa_mqa_prefill(
     # doubling the dominant prefill buffer; allocate pre-padded instead.
     logits = torch.zeros((padded_rows, keys), dtype=torch.float32, device=q.device)
     scoring_dtype = _scoring_dtype(q, k)
-    q_padded = q.to(scoring_dtype).contiguous()
-    starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
-    ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
     if padding:
-        q_padded = torch.cat([q_padded, q_padded.new_zeros(padding, heads, head_dim)])
-        starts = torch.cat([starts, starts[-1:].expand(padding)])
-        ends = torch.cat([ends, ends[-1:].expand(padding)])
+        q_padded = torch.empty(
+            (padded_rows, heads, head_dim), dtype=scoring_dtype, device=q.device
+        )
+        q_padded[:rows].copy_(q)
+        q_padded[rows:].zero_()
+        starts = torch.empty((padded_rows,), dtype=torch.int32, device=q.device)
+        starts[:rows].copy_(row_starts)
+        starts[rows:].copy_(starts[rows - 1 : rows].expand(padding))
+        ends = torch.empty((padded_rows,), dtype=torch.int32, device=q.device)
+        ends[:rows].copy_(row_ends)
+        ends[rows:].copy_(ends[rows - 1 : rows].expand(padding))
+    else:
+        q_padded = (
+            q
+            if (q.dtype == scoring_dtype and q.is_contiguous())
+            else q.to(scoring_dtype).contiguous()
+        )
+        starts = (
+            row_starts
+            if (
+                row_starts.device == q.device
+                and row_starts.dtype == torch.int32
+                and row_starts.is_contiguous()
+            )
+            else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+        )
+        ends = (
+            row_ends
+            if (
+                row_ends.device == q.device
+                and row_ends.dtype == torch.int32
+                and row_ends.is_contiguous()
+            )
+            else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
+        )
+    k_2d = (
+        k.view(keys, head_dim)
+        if (k.dtype == scoring_dtype and k.is_contiguous())
+        else k[:, 0].to(scoring_dtype).contiguous()
+    )
 
     _tilelang_qsa_mqa_prefill_kernel(
         heads=heads,
@@ -591,7 +625,7 @@ def tilelang_qsa_mqa_prefill(
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_padded.reshape(-1, head_dim),
-        k[:, 0].to(scoring_dtype).contiguous(),
+        k_2d,
         logits,
         starts,
         ends,
@@ -679,13 +713,47 @@ def tilelang_qsa_mqa_prefill_relative(
     padded_rows = rows + padding
     logits = torch.empty((padded_rows, width), dtype=torch.float32, device=q.device)
     scoring_dtype = _scoring_dtype(q, k)
-    q_padded = q.to(scoring_dtype).contiguous()
-    starts = row_starts.to(device=q.device, dtype=torch.int32).contiguous()
-    ends = row_ends.to(device=q.device, dtype=torch.int32).contiguous()
     if padding:
-        q_padded = torch.cat([q_padded, q_padded.new_zeros(padding, heads, head_dim)])
-        starts = torch.cat([starts, starts[-1:].expand(padding)])
-        ends = torch.cat([ends, ends[-1:].expand(padding)])
+        q_padded = torch.empty(
+            (padded_rows, heads, head_dim), dtype=scoring_dtype, device=q.device
+        )
+        q_padded[:rows].copy_(q)
+        q_padded[rows:].zero_()
+        starts = torch.empty((padded_rows,), dtype=torch.int32, device=q.device)
+        starts[:rows].copy_(row_starts)
+        starts[rows:].copy_(starts[rows - 1 : rows].expand(padding))
+        ends = torch.empty((padded_rows,), dtype=torch.int32, device=q.device)
+        ends[:rows].copy_(row_ends)
+        ends[rows:].copy_(ends[rows - 1 : rows].expand(padding))
+    else:
+        q_padded = (
+            q
+            if (q.dtype == scoring_dtype and q.is_contiguous())
+            else q.to(scoring_dtype).contiguous()
+        )
+        starts = (
+            row_starts
+            if (
+                row_starts.device == q.device
+                and row_starts.dtype == torch.int32
+                and row_starts.is_contiguous()
+            )
+            else row_starts.to(device=q.device, dtype=torch.int32).contiguous()
+        )
+        ends = (
+            row_ends
+            if (
+                row_ends.device == q.device
+                and row_ends.dtype == torch.int32
+                and row_ends.is_contiguous()
+            )
+            else row_ends.to(device=q.device, dtype=torch.int32).contiguous()
+        )
+    k_2d = (
+        k.view(keys, head_dim)
+        if (k.dtype == scoring_dtype and k.is_contiguous())
+        else k[:, 0].to(scoring_dtype).contiguous()
+    )
 
     _tilelang_qsa_mqa_prefill_relative_kernel(
         heads=heads,
@@ -702,7 +770,7 @@ def tilelang_qsa_mqa_prefill_relative(
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_padded.reshape(-1, head_dim),
-        k[:, 0].to(scoring_dtype).contiguous(),
+        k_2d,
         logits,
         starts,
         ends,
@@ -841,9 +909,29 @@ def tilelang_qsa_mqa_decode(
         **gfx95_launch,
     )(
         q_kernel.unsqueeze(1).contiguous(),
-        k_cache.to(scoring_dtype).contiguous(),
-        page_table.to(device=q.device, dtype=torch.int32).contiguous(),
-        context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
+        (
+            k_cache
+            if (k_cache.dtype == scoring_dtype and k_cache.is_contiguous())
+            else k_cache.to(scoring_dtype).contiguous()
+        ),
+        (
+            page_table
+            if (
+                page_table.device == q.device
+                and page_table.dtype == torch.int32
+                and page_table.is_contiguous()
+            )
+            else page_table.to(device=q.device, dtype=torch.int32).contiguous()
+        ),
+        (
+            context_lens
+            if (
+                context_lens.device == q.device
+                and context_lens.dtype == torch.int32
+                and context_lens.is_contiguous()
+            )
+            else context_lens.to(device=q.device, dtype=torch.int32).contiguous()
+        ),
         logits,
         float(score_scale or math.sqrt(head_dim)),
     )
@@ -894,10 +982,26 @@ def cuda_qsa_mqa_decode(
     grouped = 1 <= rows_per_request <= 4 and q.shape[0] % rows_per_request == 0
     group_rows = rows_per_request if grouped else 1
     qsa_index_score_decode(
-        q.contiguous(),
-        k_cache.contiguous(),
-        page_table.to(device=q.device, dtype=torch.int32).contiguous(),
-        context_lens.to(device=q.device, dtype=torch.int32).contiguous(),
+        q if q.is_contiguous() else q.contiguous(),
+        k_cache if k_cache.is_contiguous() else k_cache.contiguous(),
+        (
+            page_table
+            if (
+                page_table.device == q.device
+                and page_table.dtype == torch.int32
+                and page_table.is_contiguous()
+            )
+            else page_table.to(device=q.device, dtype=torch.int32).contiguous()
+        ),
+        (
+            context_lens
+            if (
+                context_lens.device == q.device
+                and context_lens.dtype == torch.int32
+                and context_lens.is_contiguous()
+            )
+            else context_lens.to(device=q.device, dtype=torch.int32).contiguous()
+        ),
         logits,
         float(score_scale or math.sqrt(q.shape[-1])),
         group_rows=group_rows,

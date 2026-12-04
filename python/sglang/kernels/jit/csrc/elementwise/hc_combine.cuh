@@ -440,6 +440,7 @@ template <
     int64_t kHiddenSize,
     bool kFuseNorm,
     bool kPerBranchNorm,
+    bool kSplitBranch,
     bool kUsePDL,
     typename Float,
     typename LogitType>
@@ -475,25 +476,30 @@ __global__ __launch_bounds__(hc_combine_logits_detail::select_num_threads<kHidde
     }
   }
 
-  float gates[kHcCount];
   const int64_t logit_row_offset = static_cast<int64_t>(row) * params.gate_stride;
-#pragma unroll
-  for (uint32_t b = 0; b < static_cast<uint32_t>(kHcCount); ++b) {
-    const float logit = cast<float>(logits_ptr[logit_row_offset + b]);
-    gates[b] = 2.0f / (1.0f + math::exp(-logit / static_cast<float>(kHcCount)));
-  }
 
   __shared__ float warp_sums[kNumWarps];
   __shared__ float inv_rms_shared;
   const uint32_t warp_id = tid / kWarpThreads;
   const uint32_t lane = tid % kWarpThreads;
 
+  // Hoist shared norm weight into registers once when all branches share it.
+  Storage shared_w_reg[kFuseNorm && !kPerBranchNorm ? kIters : 1];
+  if constexpr (kFuseNorm && !kPerBranchNorm) {
+    const auto w_ptr = pointer::offset<Float>(params.norm_weight, 0);
 #pragma unroll
-  for (uint32_t branch = 0; branch < static_cast<uint32_t>(kHcCount); ++branch) {
+    for (uint32_t j = 0; j < kIters; ++j) {
+      const uint32_t vec_idx = tid + j * kNumThreads;
+      if (kVecsPerBranch % kNumThreads == 0 || vec_idx < kVecsPerBranch) {
+        shared_w_reg[j].load(w_ptr, vec_idx);
+      }
+    }
+  }
+
+  auto process_branch = [&](const uint32_t branch, const float gate) {
     const int64_t branch_offset = row_base + static_cast<int64_t>(branch) * kHiddenSize;
     const auto r_ptr = pointer::offset<Float>(params.residual, branch_offset);
     const auto out_ptr = pointer::offset<Float>(params.combined, branch_offset);
-    const float gate = gates[branch];
 
     if constexpr (!kFuseNorm) {
 #pragma unroll
@@ -512,8 +518,6 @@ __global__ __launch_bounds__(hc_combine_logits_detail::select_num_threads<kHidde
         }
       }
     } else {
-      const auto w_ptr = pointer::offset<Float>(
-          params.norm_weight, kPerBranchNorm ? static_cast<int64_t>(branch) * kHiddenSize : 0);
       const auto norm_ptr = pointer::offset<Float>(params.normalized, branch_offset);
       Storage combined_reg[kIters];
       float sum = 0.0f;
@@ -557,7 +561,13 @@ __global__ __launch_bounds__(hc_combine_logits_detail::select_num_threads<kHidde
         const uint32_t vec_idx = tid + j * kNumThreads;
         if (kVecsPerBranch % kNumThreads == 0 || vec_idx < kVecsPerBranch) {
           Storage w_vec, n_vec;
-          w_vec.load(w_ptr, vec_idx);
+          if constexpr (kPerBranchNorm) {
+            const auto w_ptr = pointer::offset<Float>(
+                params.norm_weight, static_cast<int64_t>(branch) * kHiddenSize);
+            w_vec.load(w_ptr, vec_idx);
+          } else {
+            w_vec = shared_w_reg[j];
+          }
 #pragma unroll
           for (uint32_t i = 0; i < kPairsPerVec; ++i) {
             const auto [cx, cy] = cast<fp32x2_t>(combined_reg[j][i]);
@@ -567,6 +577,24 @@ __global__ __launch_bounds__(hc_combine_logits_detail::select_num_threads<kHidde
           n_vec.store(norm_ptr, vec_idx);
         }
       }
+    }
+  };
+
+  if constexpr (kSplitBranch) {
+    const uint32_t branch = blockIdx.y;
+    const float logit = cast<float>(logits_ptr[logit_row_offset + branch]);
+    const float gate = 2.0f / (1.0f + math::exp(-logit / static_cast<float>(kHcCount)));
+    process_branch(branch, gate);
+  } else {
+    float gates[kHcCount];
+#pragma unroll
+    for (uint32_t b = 0; b < static_cast<uint32_t>(kHcCount); ++b) {
+      const float logit = cast<float>(logits_ptr[logit_row_offset + b]);
+      gates[b] = 2.0f / (1.0f + math::exp(-logit / static_cast<float>(kHcCount)));
+    }
+#pragma unroll
+    for (uint32_t branch = 0; branch < static_cast<uint32_t>(kHcCount); ++branch) {
+      process_branch(branch, gates[branch]);
     }
   }
 
@@ -625,9 +653,15 @@ struct HcCombineLogitsKernel {
         .normalized = nullptr,
         .eps = 0.0f,
     };
-    LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, device.unwrap())
-        .enable_pdl(kUsePDL)(
-            hc_combine_logits_kernel<kHcCount, kHiddenSize, false, false, kUsePDL, DType, LogitType>, params);
+    if (num_tokens <= 256u) {
+      LaunchKernel(dim3(num_tokens, static_cast<uint32_t>(kHcCount), 1), kNumThreads, device.unwrap())
+          .enable_pdl(kUsePDL)(
+              hc_combine_logits_kernel<kHcCount, kHiddenSize, false, false, true, kUsePDL, DType, LogitType>, params);
+    } else {
+      LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, device.unwrap())
+          .enable_pdl(kUsePDL)(
+              hc_combine_logits_kernel<kHcCount, kHiddenSize, false, false, false, kUsePDL, DType, LogitType>, params);
+    }
   }
 
   template <bool kPerBranchNorm>
@@ -684,9 +718,17 @@ struct HcCombineLogitsKernel {
         .normalized = normalized.data_ptr(),
         .eps = eps,
     };
-    LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, device.unwrap())
-        .enable_pdl(kUsePDL)(
-            hc_combine_logits_kernel<kHcCount, kHiddenSize, true, kPerBranchNorm, kUsePDL, DType, LogitType>, params);
+    if (num_tokens <= 256u) {
+      LaunchKernel(dim3(num_tokens, static_cast<uint32_t>(kHcCount), 1), kNumThreads, device.unwrap())
+          .enable_pdl(kUsePDL)(
+              hc_combine_logits_kernel<kHcCount, kHiddenSize, true, kPerBranchNorm, true, kUsePDL, DType, LogitType>,
+              params);
+    } else {
+      LaunchKernel(dim3(num_tokens, 1, 1), kNumThreads, device.unwrap())
+          .enable_pdl(kUsePDL)(
+              hc_combine_logits_kernel<kHcCount, kHiddenSize, true, kPerBranchNorm, false, kUsePDL, DType, LogitType>,
+              params);
+    }
   }
 };
 
