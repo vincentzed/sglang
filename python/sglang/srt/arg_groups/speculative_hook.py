@@ -1228,9 +1228,8 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
 
 
 def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
-    """Mistral Large 4's DSpark draft is all sliding-window, so its KV takes the
-    DFLASH draft ring unless SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0; no other
-    DSpark draft does."""
+    """Mistral Large 4's all-sliding-window DSpark draft keeps its KV in the DFLASH
+    ring unless SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0; other DSpark drafts never do."""
     from sglang.srt.configs.model_config import is_mistral_large_4
     from sglang.srt.speculative.dspark_components.dspark_config import (
         normalize_dspark_draft_hf_config,

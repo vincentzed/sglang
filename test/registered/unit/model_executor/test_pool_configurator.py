@@ -1175,9 +1175,8 @@ class TestDflashDraftKvBudget(CustomTestCase):
         )
 
     def test_mistral_large_4_dspark_draft_is_charged_as_a_ring(self):
-        """The Mistral Large 4 DSpark draft (3 FP8 layers of 16 KV heads, 128 + 128
-        wide, per TP4 rank) cost the target 12,288 B per token; resolved onto the
-        ring, it costs one pool of 65 request rows of its window + verify block."""
+        """Mistral Large 4's DSpark draft (12,288 B per token at TP4) costs the target
+        one ring pool of 65 request rows of window + verify block, not a per-token pool."""
         import torch
         from transformers import PretrainedConfig
 
