@@ -458,9 +458,11 @@ __global__ void __launch_bounds__(kBlock, 1) attn_kernel(const __grid_constant__
     }
     if (tid < 16) s_off[tid] = ninf;
     cp_async_wait<1>();
+    device::ptx::bar_sync(3, kWorkers);
     if (tiles > 0) {
       convert_fp4_tile_full(s_stgk, s_stgk + kPlane, s_opk);
       device::ptx::fence_proxy_async_shared();
+      device::ptx::bar_sync(3, kWorkers);
       gather_k(1);
       cp_async_commit();
     }
@@ -514,10 +516,12 @@ __global__ void __launch_bounds__(kBlock, 1) attn_kernel(const __grid_constant__
     }
     tcgen05::fence_before_thread_sync();
     cp_async_wait<0>();
+    device::ptx::bar_sync(3, kWorkers);
     if (t + 1 < tiles) {
       convert_fp4_tile_full(s_stgk, s_stgk + kPlane, s_opk);
       device::ptx::fence_proxy_async_shared();
       device::ptx::bar_arrive(1, kSync);
+      device::ptx::bar_sync(3, kWorkers);
       load_entries(t + 5);
       gather_k(t + 2);
       cp_async_commit();
@@ -562,7 +566,7 @@ __global__ void __launch_bounds__(kBlock, 1) attn_kernel(const __grid_constant__
         ls[i] *= s_fac[first + i];
         x[i] += s_ref[first + i];
       }
-      if ((state & 1u) != 0 && t > 0 && (warp & 3) == 0) {
+      if ((state & 1u) != 0 && t > 0 && (warp & 3) == wg) {
         wait_pv();
         tcgen05::fence_after_thread_sync();
         const float f = lane < kPer ? s_fac[first + lane] : 1.f;
@@ -577,6 +581,7 @@ __global__ void __launch_bounds__(kBlock, 1) attn_kernel(const __grid_constant__
           tcgen05::st_32x32b<16>(t_o + 16 * b, o);
         }
         tcgen05::wait_st();
+        tcgen05::fence_before_thread_sync();
       }
     }
     uint32_t pp[kPer / 2];
@@ -610,6 +615,7 @@ __global__ void __launch_bounds__(kBlock, 1) attn_kernel(const __grid_constant__
     device::ptx::bar_arrive(2, kSync);
 
     if (t + 1 < tiles) {
+      device::ptx::bar_sync(3, kWorkers);
       gather_v(t + 1);
       cp_async_commit();
     }

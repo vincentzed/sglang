@@ -361,6 +361,18 @@ __global__ void __launch_bounds__(kThreads, Layout<kS>::per_sm) verify_kernel(co
           float t[Lay::kCols];
           if (block == 3 || r > 0) tcgen05::ld_32x32b<Lay::kCols>(t_d + block * Lay::kCols, t);
           tcgen05::wait_ld();
+          if constexpr (kS == 8) {
+            // M=64 uses Layout F: rows 0..15 live in quadrant 0, rows 16..31 (lo) live in quadrant 1.
+            if (block == 3) {
+              float t_lo[Lay::kCols];
+              tcgen05::ld_32x32b<Lay::kCols>(t_d + (32u << 16) + block * Lay::kCols, t_lo);
+              tcgen05::wait_ld();
+#pragma unroll
+              for (int m = 0; m < 2 * kS; ++m)
+                kx[m] = (t[m] + t[2 * kS + m]) + (t_lo[m] + t_lo[2 * kS + m]);
+              continue;
+            }
+          }
 #pragma unroll
           for (int m = 0; m < 2 * kS; ++m) {
             const float sum = t[m] + t[2 * kS + m];

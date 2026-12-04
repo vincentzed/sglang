@@ -1804,6 +1804,10 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # Qwen MoE (qwen2_moe.py): overlap the routed-input FP8/NVFP4 activation quant
+    # with the router GEMM / shared expert across dual streams under graph capture
+    # on Blackwell when running FlashInfer TRT-LLM MoE.
+    SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP = EnvBool(True)
 
     # ===================================================================
     # DeepGEMM Mega MoE
