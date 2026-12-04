@@ -2894,6 +2894,7 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
     SGLANG_ENABLE_HC_MIX_SM100 = EnvBool(False)
+    SGLANG_OPT_MOE_FINALIZE_GATE_CUDA = EnvBool(False)
 
 
 envs = Envs()
