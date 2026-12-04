@@ -143,7 +143,7 @@ def _layer_norm_fwd_1pass_kernel(
     QUANT: tl.constexpr = False,
     QUANT_UE8M0: tl.constexpr = False,
     QUANT_HEADS: tl.constexpr = 1,
-    QUANT_STRIDE_M: tl.constexpr = 1,
+    QUANT_STRIDE_M=1,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()

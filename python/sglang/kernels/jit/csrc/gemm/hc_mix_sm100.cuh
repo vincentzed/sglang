@@ -55,20 +55,6 @@ struct HcTCGen05 : device::ptx::TCGen05<1> {
     desc.m_dim = M >> 4;
     return desc;
   }
-
-  /// D [+]= A x B (bf16/fp16) with A and B from smem; `idesc` is an InstrDesc.
-  SGL_DEVICE static void
-  mma_f16_ss(uint32_t taddr_d, uint64_t adesc, uint64_t bdesc, uint32_t idesc, uint32_t accumulate) {
-    asm volatile(
-        "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %4, 0;\n\t"
-        "tcgen05.mma.cta_group::%5.kind::f16 [%0], %1, %2, %3, p;\n\t}" ::"r"(taddr_d),
-        "l"(adesc),
-        "l"(bdesc),
-        "r"(idesc),
-        "r"(accumulate),
-        "n"(kCtaGroup)
-        : "memory");
-  }
 };
 
 using tcgen05 = HcTCGen05;
