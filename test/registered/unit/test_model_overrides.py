@@ -1497,6 +1497,42 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         with self.assertRaisesRegex(ValueError, "requires a Blackwell GPU"):
             kv_dtype(blackwell=False, kv_cache_dtype="fp4_e4m3_block16")
 
+        # DFlash uses a separate draft model and keeps BF16 draft KV while target uses fp4_e4m3_block16.
+        dflash_fields = dict(
+            disaggregation_mode="null",
+            disaggregation_transfer_backend="mooncake",
+            pp_size=1,
+            enable_unified_memory=False,
+            ple_offload_embedding=False,
+            enable_layernorm_sp=False,
+            moe_dense_tp_size=None,
+            attention_backend="triton",
+            qsa_indexer_dtype=None,
+            kv_cache_dtype="auto",
+            attn_cp_size=1,
+            enable_nvidia_megakernel=False,
+            enable_hierarchical_cache=False,
+            enable_lmcache=False,
+            prefill_only_disable_kv_cache=False,
+            dcp_size=1,
+            speculative_algorithm="DFLASH",
+            speculative_draft_kv_cache_dtype=None,
+        )
+        dflash_hf = SimpleNamespace(
+            quantization_config=None,
+            text_config=SimpleNamespace(source_model_type="qwen4_moe", num_experts=None),
+        )
+        with (
+            override_platform(is_cuda=True, is_blackwell=True, is_sm100=False),
+            patch(
+                "sglang.srt.layers.attention.qsa.config.parse_qsa_profile",
+                return_value=object(),
+            ),
+        ):
+            dflash_over = _qwen4_exp_overrides(SimpleNamespace(**dflash_fields), dflash_hf)
+        self.assertEqual(dflash_over.get("kv_cache_dtype"), "fp4_e4m3_block16")
+        self.assertEqual(dflash_over.get("speculative_draft_kv_cache_dtype"), "bf16")
+
 class TestDeclarationValidation(CustomTestCase):
     def test_declarations_never_mutate_server_args(self):
         args = _FakeArgs()

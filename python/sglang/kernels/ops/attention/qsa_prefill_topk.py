@@ -36,6 +36,7 @@ def _jit_qsa_prefill_topk_module() -> Module:
         *args,
         cuda_files=["attention/qsa_prefill_topk.cuh"],
         cuda_wrappers=[("select", f"QsaPrefillTopk<{args}>::run")],
+        cuda_arch_policy="specific",
     )
 
 

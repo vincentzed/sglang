@@ -117,6 +117,16 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     draft_kv_cache_dtype = cfg.speculative_draft_kv_cache_dtype
     if draft_kv_cache_dtype == "auto":
         draft_kv_cache_dtype = None
+    spec_algo = getattr(cfg, "speculative_algorithm", None)
+    is_dflash = False
+    if spec_algo is not None:
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        is_dflash = SpeculativeAlgorithm.from_string(spec_algo).is_dflash_family()
+    if is_dflash and draft_kv_cache_dtype is None:
+        # DFlash drafts use standard attention rather than QSA, so keep their
+        # KV cache in BF16 when the target uses fp4_e4m3_block16.
+        draft_kv_cache_dtype = overrides["speculative_draft_kv_cache_dtype"] = "bf16"
     kv_cache_dtype = cfg.kv_cache_dtype
     if (
         kv_cache_dtype == "auto"
@@ -128,7 +138,7 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         and not fp4_kv_unsupported_features
         and not cfg.prefill_only_disable_kv_cache
         and cfg.dcp_size <= 1
-        and draft_kv_cache_dtype in (None, "fp4_e4m3_block16")
+        and (is_dflash or draft_kv_cache_dtype in (None, "fp4_e4m3_block16"))
     ):
         kv_cache_dtype = overrides["kv_cache_dtype"] = "fp4_e4m3_block16"
         logger.info("Use fp4_e4m3_block16 KV cache by default for Qwen4 on Blackwell")
@@ -143,10 +153,11 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
                 "parallelism, --enable-nvidia-megakernel, PD disaggregation or host "
                 "KV tiers yet"
             )
-    if "fp4_e4m3_block16" in (
-        kv_cache_dtype,
-        draft_kv_cache_dtype,
-    ) and draft_kv_cache_dtype not in (None, kv_cache_dtype):
+    if (
+        not is_dflash
+        and "fp4_e4m3_block16" in (kv_cache_dtype, draft_kv_cache_dtype)
+        and draft_kv_cache_dtype not in (None, kv_cache_dtype)
+    ):
         raise ValueError(
             "--kv-cache-dtype fp4_e4m3_block16 needs the same "
             "--speculative-draft-kv-cache-dtype, since the shared layers pick K/V "

@@ -25,6 +25,7 @@ def _jit_qsa_index_score_module() -> Module:
         *args,
         cuda_files=["attention/qsa_index_score.cuh"],
         cuda_wrappers=[("decode", f"QsaIndexScoreDecode<{args}>::run")],
+        cuda_arch_policy="specific",
     )
 
 

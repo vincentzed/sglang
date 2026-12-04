@@ -110,6 +110,18 @@ def configure_kv_cache_dtype(
     else:
         raise ValueError(f"Unsupported kv_cache_dtype: {server_args_kv_cache_dtype}.")
 
+    # DFLASH: separate draft models use standard attention, which cannot read QSA's
+    # fp4_e4m3_block16 pool; keep the draft pool in compute dtype.
+    if is_draft_worker and is_dflash and kv_cache_dtype_str == "fp4_e4m3_block16":
+        logger.info(
+            "DFLASH draft: overriding KV cache dtype %s -> %s "
+            "(standard DFLASH attention cannot read target fp4_e4m3_block16 KV).",
+            kv_cache_dtype_str,
+            model_dtype,
+        )
+        kv_cache_dtype = model_dtype
+        kv_cache_dtype_str = "auto"
+
     # DFLASH: fa4 draft attention can't read the target's fp8 KV (needs K.dtype == Q.dtype),
     # so give the fa4 draft its own compute-dtype KV. fp8-capable backends keep the target dtype.
     if (
