@@ -101,6 +101,18 @@ def _select_recurrent_launch_config(
         return 4, 1
     if (
         _is_sm103
+        and target_verify
+        and not is_kda
+        and 0 < n <= 16
+        and k == 128
+        and v == 128
+    ):
+        # B300 (148 SMs), 32 value heads, low-batch verify: BV=8 increases CTAs 4x
+        # over BV=32 (512 vs 128 at n=1) while staying bit-identical to BV=32
+        # (unlike BV=4 on Blackwell).
+        return 8, 1
+    if (
+        _is_sm103
         and is_kda
         and target_verify
         and (n, h, hv, k, v, cache_steps) == (1, 8, 8, 128, 128, 8)
