@@ -616,8 +616,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_kernel(const __grid_constant
       gather_v(0);
       cp_async_commit();
       cp_async_wait<1>();
+      device::ptx::bar_sync(3, kWorkers);
       convert_fp4_tile_full(s_stgk, s_stgk + kPlane, s_opk);
       device::ptx::fence_proxy_async_shared();
+      device::ptx::bar_sync(3, kWorkers);
       gather_k(1);
       cp_async_commit();
     }
@@ -626,11 +628,14 @@ __global__ void __launch_bounds__(kThreads, 1) attn_kernel(const __grid_constant
     float nm[kPer];
     float ls[kPer];
     float zero[kPer];
+    bool has_ref[kPer];
+    uint32_t lack = heads > 0 ? 1u : 0u;
 #pragma unroll
     for (int i = 0; i < kPer; ++i) {
-      nm[i] = 1e30f;
+      nm[i] = 0.f;
       ls[i] = 0.f;
       zero[i] = 0.f;
+      has_ref[i] = false;
     }
 
 #pragma unroll 1
@@ -639,13 +644,15 @@ __global__ void __launch_bounds__(kThreads, 1) attn_kernel(const __grid_constant
       ++n_qk;
       tcgen05::fence_after_thread_sync();
       const uint32_t mine = s_msk[(t & 7) * kTile + tl] & rowmask;
-      float pv[kPer];
-      load_scores(pv, nm, mine);
+      float raw[kPer];
+      load_scores(raw, zero, mine);
       cp_async_wait<0>();
+      device::ptx::bar_sync(3, kWorkers);
       if (t + 1 < tiles) {
         convert_fp4_tile_full(s_stgk, s_stgk + kPlane, s_opk);
         device::ptx::fence_proxy_async_shared();
         device::ptx::bar_arrive(1, kThreads);
+        device::ptx::bar_sync(3, kWorkers);
         load_entries(t + 5);
         gather_k(t + 2);
         cp_async_commit();
@@ -655,42 +662,42 @@ __global__ void __launch_bounds__(kThreads, 1) attn_kernel(const __grid_constant
 
       float top = ninf;
 #pragma unroll
-      for (int i = 0; i < kPer; ++i) {
-        top = fmaxf(top, pv[i]);
-        pv[i] = ex2_approx(pv[i]);
-      }
+      for (int i = 0; i < kPer; ++i)
+        top = fmaxf(top, raw[i] + nm[i]);
       top = device::warp::reduce_max(top);
-      if (lane == 0) s_flag[warp] = top > kRescale ? 1 : 0;
+      if (lane == 0) s_flag[warp] = (top > kRescale || lack != 0u) ? 1 : 0;
       device::ptx::bar_sync(3, kWorkers);
 
       const uint2 flags = *reinterpret_cast<const uint2*>(s_flag);
       const uint2 flags2 = *reinterpret_cast<const uint2*>(s_flag + 8);
       if ((flags.x | flags.y | flags2.x | flags2.y) != 0) {
-        tcgen05::fence_after_thread_sync();
-        load_scores(pv, zero, mine);
 #pragma unroll
         for (int i = 0; i < kPer; ++i) {
-          const float m = device::warp::reduce_max(pv[i]);
+          const float m = device::warp::reduce_max(raw[i]);
           if (lane == 0 && i < heads) s_red[(first + i) * 4 + (warp & 3)] = m;
         }
         if (tid == 0) *s_any = 0;
         device::ptx::bar_sync(3, kWorkers);
         bool moved = false;
+        uint32_t lack_next = 0u;
 #pragma unroll
         for (int i = 0; i < kPer; ++i) {
           if (i < heads) {
             const float4 r4 = *reinterpret_cast<const float4*>(s_red + (first + i) * 4);
             const float m = fmaxf(fmaxf(r4.x, r4.y), fmaxf(r4.z, r4.w));
+            const bool had = has_ref[i];
             const float ref = -nm[i];
-            const bool move = m > ref + kRescale;
-            const float f = move ? ex2_approx(ref - m) : 1.f;
-            nm[i] = move ? -m : nm[i];
+            const bool move = had ? (m > ref + kRescale) : (m > ninf);
+            const float f = (move && had) ? ex2_approx(ref - m) : 1.f;
+            if (move) nm[i] = -m;
+            has_ref[i] = had || move;
+            if (!has_ref[i]) lack_next = 1u;
             ls[i] *= f;
-            pv[i] = ex2_approx(pv[i] + nm[i]);
-            moved |= move && ref > -1e29f;
+            moved |= move && had;
             if (lane == 0 && (warp & 3) == 0) s_fac[first + i] = f;
           }
         }
+        lack = lack_next;
         if (moved && lane == 0 && (warp & 3) == 0) *s_any = 1;
         device::ptx::bar_sync(3, kWorkers);
         if (*s_any != 0 && t > 0) {
@@ -713,9 +720,12 @@ __global__ void __launch_bounds__(kThreads, 1) attn_kernel(const __grid_constant
           tcgen05::fence_before_thread_sync();
         }
       }
+      float pv[kPer];
 #pragma unroll
-      for (int i = 0; i < kPer; ++i)
+      for (int i = 0; i < kPer; ++i) {
+        pv[i] = ex2_approx(raw[i] + nm[i]);
         ls[i] += pv[i];
+      }
 
       wait_pv();
       store_p(pv, mine);
@@ -724,6 +734,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_kernel(const __grid_constant
       ++n_pv;
       device::ptx::bar_arrive(2, kThreads);
       if (t + 1 < tiles) {
+        device::ptx::bar_sync(3, kWorkers);
         gather_v(t + 1);
         cp_async_commit();
       }
