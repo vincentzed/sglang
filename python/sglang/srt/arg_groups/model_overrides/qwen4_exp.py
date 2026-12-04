@@ -29,6 +29,18 @@ def _checkpoint_kv_cache_quant_algo(hf_config: Any):
     return None
 
 
+def _is_small_qwen4_on_large_gpu(text_config, platform) -> bool:
+    """Return True for H<=2048 Qwen4 checkpoints running on >=180 GiB GPUs."""
+    hidden_size = getattr(text_config, "hidden_size", None)
+    if hidden_size is None or hidden_size > 2048:
+        return False
+    try:
+        total_mem = platform.get_device_total_memory()
+    except Exception:
+        total_mem = 0
+    return total_mem >= 180 * (1024**3)
+
+
 @_register_for("Qwen4ExpForConditionalGeneration")
 def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     """Compressed QSA must own ``page_size`` here,
@@ -60,17 +72,10 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
             and model_config_of(server_args).dtype == torch.bfloat16
         )
         if auto_ple_offload and getattr(cfg, "ple_offload_backend", None) != "file":
-            if envs.SGLANG_QWEN4_DISABLE_AUTO_PLE_OFFLOAD.get():
+            if envs.SGLANG_QWEN4_DISABLE_AUTO_PLE_OFFLOAD.get() or _is_small_qwen4_on_large_gpu(
+                text_config, get_platform()
+            ):
                 auto_ple_offload = False
-            else:
-                hidden_size = getattr(text_config, "hidden_size", None)
-                if hidden_size is not None and hidden_size <= 2048:
-                    try:
-                        total_mem = get_platform().get_device_total_memory()
-                    except Exception:
-                        total_mem = 0
-                    if total_mem >= 180 * (1024**3):
-                        auto_ple_offload = False
         overrides["ple_offload_embedding"] = auto_ple_offload
     if cfg.enable_layernorm_sp and getattr(text_config, "num_experts", None) is None:
         raise ValueError("--enable-layernorm-sp does not support dense Qwen4-Exp yet")
@@ -124,7 +129,6 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         cfg.attn_cp_size > 1
         or cfg.enable_nvidia_megakernel
         or cfg.disaggregation_mode != "null"
-        or cfg.enable_hierarchical_cache
         or cfg.enable_lmcache
     )
     draft_kv_cache_dtype = cfg.speculative_draft_kv_cache_dtype
@@ -198,4 +202,21 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         logger.info(
             "Use fp8_e4m3 qsa_indexer_dtype by default for Qwen4-Exp on SM90/SM100"
         )
+    if _is_small_qwen4_on_large_gpu(text_config, platform):
+        # Avoid speculative_hook's max_running_requests=48 fallback and reserve a balanced
+        # Mamba fraction instead of the 0.9 fallback (47.4% of free VRAM).
+        if getattr(cfg, "max_running_requests", None) is None:
+            overrides["max_running_requests"] = 256
+        if (
+            getattr(cfg, "max_mamba_cache_size", None) is None
+            and getattr(cfg, "mamba_full_memory_ratio", None) is None
+        ):
+            overrides["mamba_full_memory_ratio"] = 0.4
+        if (
+            getattr(cfg, "mamba_radix_cache_strategy", None) in (None, "auto")
+            and getattr(cfg, "disaggregation_mode", "null") == "null"
+            and not getattr(cfg, "disable_overlap_schedule", False)
+            and getattr(cfg, "pp_size", 1) == 1
+        ):
+            overrides["mamba_radix_cache_strategy"] = "extra_buffer_lazy"
     return overrides
