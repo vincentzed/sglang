@@ -176,6 +176,11 @@ def _get_flashinfer_gdn_kernels():
             )
             from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
+            from sglang.kernels.jit.flashinfer_gdn_cache import (
+                install_flashinfer_gdn_disk_cache,
+            )
+
+            install_flashinfer_gdn_disk_cache()
             _flashinfer_chunk_gated_delta_rule = chunk_gated_delta_rule
             _flashinfer_gated_delta_rule_mtp = gated_delta_rule_mtp
             _flashinfer_gated_delta_rule_mtp_bf16 = gated_delta_rule_mtp_bf16
