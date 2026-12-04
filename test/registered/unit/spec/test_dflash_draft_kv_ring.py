@@ -1,9 +1,10 @@
 import contextlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
+from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups.overrides import resolution_result
@@ -23,6 +24,16 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_paged_rows_per_req,
     draft_kv_ring_pool_rows,
     draft_kv_ring_rows_per_req,
+)
+from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockProposer
+from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
+    TargetHiddenKvInjector,
+)
+from sglang.srt.speculative.dspark_components.dspark_planner import (
+    alloc_verify_window,
+)
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    TargetVerifyExecutor,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -597,6 +608,169 @@ class TestPagedDraftKVRingPDTransfer(CustomTestCase):
                 rel = keys - floor
                 read = table[0, rel // page].to(torch.int64) * page + rel % page
                 self.assertTrue(torch.equal(dst_pool[read], keys))
+
+
+def _block_locs_on_cpu(
+    req_pool_indices, positions, *, block_size, rows_per_req, dcp_size
+):
+    # CPU stand-in for the Triton kernel, which test_dflash_ring_locs pins to locs.
+    req = req_pool_indices.to(torch.int64).repeat_interleave(block_size)
+    local = (
+        1 + req * rows_per_req + torch.remainder(positions // dcp_size, rows_per_req)
+    )
+    return local * dcp_size + torch.remainder(positions, dcp_size)
+
+
+class _DraftForwardReached(Exception):
+    pass
+
+
+class TestDSparkWritesItsRing(CustomTestCase):
+    """With a ring, every DSpark draft KV write lands on the ring rows of its
+    positions, never on the target's token ids, which overflow the ring pool."""
+
+    def test_prefill_draft_block_and_verify_commits(self):
+        block, bs = 4, 2
+        ring = _paged_ring(req_to_token_rows=4, block=block)
+        pool_rows = draft_kv_ring_pool_rows(
+            req_to_token_rows=4, rows_per_req=ring.rows_per_req, page_size=PAGE
+        )
+        req_pool = ReqToTokenPool(
+            size=3, row_width=8, device="cpu", enable_memory_saver=False
+        )
+        slots = req_pool.alloc_rows(bs)
+        req_pool_indices = torch.tensor(slots)
+        injector = TargetHiddenKvInjector(
+            draft_model=None,
+            draft_model_runner=SimpleNamespace(token_to_kv_pool=object()),
+            model_runner=SimpleNamespace(
+                device="cpu",
+                prefill_attention_backend_str="torch_native",
+                req_to_token_pool=req_pool,
+            ),
+            device="cpu",
+            verify_num_draft_tokens=block,
+            block_pos_offsets=torch.arange(block),
+        )
+        injector.draft_kv_ring = ring
+        injector.inject_target_hidden = Mock()
+
+        def ring_locs(reqs, positions):
+            return ring.locs(
+                reqs.repeat_interleave(positions.shape[1]), positions.flatten()
+            )
+
+        # A cold prompt and one with a 1000-token prefix hit, its floor.
+        prefix_lens, extend_lens = [0, 1000], [300, 2500]
+        placement = injector.place_prefill(
+            SimpleNamespace(
+                extend_lens=extend_lens,
+                prefix_lens=prefix_lens,
+                out_cache_loc=torch.zeros(sum(extend_lens), dtype=torch.int64),
+                reqs=[
+                    SimpleNamespace(kv=SimpleNamespace(req_pool_idx=i)) for i in slots
+                ],
+                req_pool_indices=req_pool_indices,
+            )
+        )
+        self.assertEqual(ring.min_pos[req_pool_indices].tolist(), prefix_lens)
+        kept = placement.cache_loc != 0
+        self.assertEqual(int(kept.sum()), 300 + ring.span)
+        self.assertLess(int(placement.cache_loc.max()), pool_rows)
+
+        seq_lens = torch.tensor([300, 3500])
+        target_ids = 10**6 + torch.arange(bs * block)
+
+        def bind(batch, reader, *, cols=None):
+            batch.out_cache_loc = target_ids.view(bs, block)[:, cols].reshape(-1)
+            batch.out_cache_loc_virtual = batch.out_cache_loc
+
+        plan = SimpleNamespace(write_virtual=target_ids, bind=bind)
+        with patch(
+            "sglang.srt.speculative.dflash_draft_ring.dflash_ring_block_locs",
+            _block_locs_on_cpu,
+        ):
+            window = alloc_verify_window(
+                batch=SimpleNamespace(
+                    seq_lens=seq_lens, req_pool_indices=req_pool_indices
+                ),
+                bs=bs,
+                device="cpu",
+                verify_num_draft_tokens=block,
+                block_pos_offsets=torch.arange(block),
+                model_runner=SimpleNamespace(
+                    runner_ids=SimpleNamespace(plan_uniform_extend=lambda **_: plan)
+                ),
+                seq_lens_cpu=seq_lens,
+                draft_kv_ring=ring,
+            )
+        expected = ring_locs(req_pool_indices, window.positions_2d)
+        self.assertTrue(torch.equal(window.draft_ring_locs, expected))
+        self.assertLess(int(expected.max()), pool_rows)
+
+        captured = []
+
+        def draft_forward(forward_batch):
+            captured.append(forward_batch)
+            raise _DraftForwardReached
+
+        proposer = DraftBlockProposer.__new__(DraftBlockProposer)
+        proposer.draft_model = SimpleNamespace()
+        proposer.draft_model_runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            attn_backend=SimpleNamespace(needs_cpu_seq_lens=False),
+            decode_cuda_graph_runner=None,
+            runner_ids=object(),
+            forward=draft_forward,
+        )
+        proposer.gamma = proposer.query_token_num = block - 1
+        proposer._mask_token_id = 0
+        proposer._draft_block_ids_buf = None
+        proposer._draft_block_spec_info = None
+        proposer._dp_moe_sync = False
+        proposer._num_token_non_padded = None
+        proposer.deferred_draft_kv = None
+        with self.assertRaises(_DraftForwardReached):
+            proposer._run_forward(
+                batch=SimpleNamespace(
+                    seq_lens=seq_lens,
+                    seq_lens_cpu=seq_lens,
+                    req_pool_indices=req_pool_indices,
+                    can_run_decode_cuda_graph=False,
+                    is_extend_in_batch=False,
+                    dp_spec_prefill_coordination_applied=False,
+                ),
+                draft_input=SimpleNamespace(bonus_tokens=torch.tensor([1, 2])),
+                verify_window=window,
+                bs=bs,
+                embed_module=nn.Embedding(4, 2),
+                sampling_info=None,
+            )
+        draft_block = expected.view(bs, block)[:, : block - 1].reshape(-1)
+        self.assertTrue(torch.equal(captured[0].out_cache_loc, draft_block))
+        self.assertIsNone(captured[0].out_cache_loc_virtual)
+
+        executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
+        executor.kv_injector = injector
+        executor.verify_num_draft_tokens = block
+        hidden = torch.zeros(bs * block, 2)
+        for run_compact in (False, True):
+            with self.subTest(run_compact=run_compact):
+                injector.inject_target_hidden.reset_mock()
+                executor.commit_hidden(
+                    batch=SimpleNamespace(
+                        seq_lens=seq_lens, req_pool_indices=req_pool_indices
+                    ),
+                    layout=None,
+                    hidden_strided=hidden,
+                    verify_window=window,
+                    logits_output=SimpleNamespace(hidden_states=hidden),
+                    commit_lens=torch.tensor([2, 4]),
+                    bs=bs,
+                    run_compact=run_compact,
+                )
+                commit = injector.inject_target_hidden.call_args.kwargs["cache_loc"]
+                self.assertTrue(torch.equal(commit, expected))
 
 
 if __name__ == "__main__":
