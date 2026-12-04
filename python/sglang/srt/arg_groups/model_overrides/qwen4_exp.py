@@ -12,6 +12,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -50,15 +51,27 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         raise ValueError("Qwen4-Exp does not support --enable-unified-memory yet")
     overrides: Dict[str, Any] = {}
 
+    text_config = getattr(hf_config, "text_config", hf_config)
     if cfg.ple_offload_embedding is None:
         import torch
 
-        overrides["ple_offload_embedding"] = (
+        auto_ple_offload = (
             get_platform().is_cuda
             and model_config_of(server_args).dtype == torch.bfloat16
         )
-
-    text_config = getattr(hf_config, "text_config", hf_config)
+        if auto_ple_offload and getattr(cfg, "ple_offload_backend", None) != "file":
+            if envs.SGLANG_QWEN4_DISABLE_AUTO_PLE_OFFLOAD.get():
+                auto_ple_offload = False
+            else:
+                hidden_size = getattr(text_config, "hidden_size", None)
+                if hidden_size is not None and hidden_size <= 2048:
+                    try:
+                        total_mem = get_platform().get_device_total_memory()
+                    except Exception:
+                        total_mem = 0
+                    if total_mem >= 180 * (1024**3):
+                        auto_ple_offload = False
+        overrides["ple_offload_embedding"] = auto_ple_offload
     if cfg.enable_layernorm_sp and getattr(text_config, "num_experts", None) is None:
         raise ValueError("--enable-layernorm-sp does not support dense Qwen4-Exp yet")
     if (
@@ -170,5 +183,19 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         logger.info(
             "Setting page size to 64 for compressed QSA "
             "(full//ratio compressed addressing)."
+        )
+    if (
+        cfg.qsa_indexer_dtype in ("auto", None)
+        and profile is not None
+        and platform.is_cuda
+        and (platform.is_sm90 or platform.is_sm100)
+        and (
+            kv_cache_dtype == "fp4_e4m3_block16"
+            or cfg.kv_cache_dtype in ("auto", None)
+        )
+    ):
+        overrides["qsa_indexer_dtype"] = "fp8_e4m3"
+        logger.info(
+            "Use fp8_e4m3 qsa_indexer_dtype by default for Qwen4-Exp on SM90/SM100"
         )
     return overrides

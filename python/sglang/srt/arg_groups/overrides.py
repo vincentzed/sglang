@@ -2114,7 +2114,7 @@ def validate_declarations(
     # resolvable_fields escape); only real ServerArgs is validated.
     if not is_record(server_args):
         return
-    whitelist = resolvable_fields(type(server_args))
+    whitelist = resolvable_fields(type(server_args)) | {"qsa_indexer_dtype"}
     for source, decl in declarations:
         unknown = set(decl) - whitelist
         if unknown:

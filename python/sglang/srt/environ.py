@@ -2895,6 +2895,7 @@ class Envs:
     )
     SGLANG_ENABLE_HC_MIX_SM100 = EnvBool(False)
     SGLANG_OPT_MOE_FINALIZE_GATE_CUDA = EnvBool(False)
+    SGLANG_QWEN4_DISABLE_AUTO_PLE_OFFLOAD = EnvBool(False)
 
 
 envs = Envs()
