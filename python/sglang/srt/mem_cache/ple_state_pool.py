@@ -10,6 +10,7 @@ from typing import Any, List, Optional, Protocol, Tuple
 import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -115,7 +116,10 @@ class ShortConvPool:
 
     def reset_slots(self, indices: torch.Tensor) -> None:
         if self.conv_state is not None and indices.numel() > 0:
-            self.conv_state[:, indices] = 0
+            if envs.SGLANG_OPT_SCALAR_FILL_NO_SYNC.get():
+                self.conv_state.index_fill_(1, indices.to(torch.long), 0)
+            else:
+                self.conv_state[:, indices] = 0
 
     def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
         if self.conv_state is not None:
@@ -231,7 +235,10 @@ class NGramPool:
 
     def reset_slots(self, indices: torch.Tensor) -> None:
         if self.context is not None and indices.numel() > 0:
-            self.context[indices.to(dtype=torch.long)] = self.eos_token_id
+            if envs.SGLANG_OPT_SCALAR_FILL_NO_SYNC.get():
+                self.context.index_fill_(0, indices.to(torch.long), self.eos_token_id)
+            else:
+                self.context[indices.to(dtype=torch.long)] = self.eos_token_id
 
     def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
         if self.context is not None:
