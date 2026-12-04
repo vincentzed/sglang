@@ -83,8 +83,7 @@ from sglang.srt.speculative.dflash_draft_l2_prefetch import (
 )
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
-    draft_kv_ring_is_paged,
-    draft_kv_ring_rows_per_req_from_config,
+    build_draft_kv_ring,
 )
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -98,7 +97,6 @@ from sglang.srt.speculative.dflash_utils import (
     block_accept_tokens,
     can_dflash_use_fused_qkv_proj,
     compute_dflash_sampling_correct_drafts_and_bonus,
-    get_dflash_attention_sliding_window_size,
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
     parse_dflash_draft_config,
@@ -1007,35 +1005,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                 sampling_params_pool=sampling_params_pool,
             )
         if get_spec().speculative_dflash_draft_kv_ring:
-            self._init_draft_kv_ring()
-
-    def _init_draft_kv_ring(self) -> None:
-        parallel = get_parallel()
-        dcp_size = parallel.attn_dcp_size
-        pool = self.draft_model_runner.token_to_kv_pool
-        draft_hf_config = self.draft_model_runner.model_config.hf_config
-        req_to_token_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
-        self.draft_kv_ring = DFlashDraftKVRing(
-            rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
-            dcp_size=dcp_size,
-            req_to_token_rows=req_to_token_rows,
-            device=self.device,
-            window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
-            dcp_rank=parallel.attn_dcp_rank,
-            pool=pool,
-            page_size=(
-                pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None
-            ),
-        )
-        self.draft_kv_ring.warm_block_locs(req_to_token_rows, self.block_size)
-        if parallel.tp_rank == 0:
-            logger.info(
-                "DFLASH draft KV ring: %d rows per request per rank (%d positions), "
-                "%d req_to_token rows, draft pool %d rows.",
-                self.draft_kv_ring.rows_per_req,
-                self.draft_kv_ring.span,
-                req_to_token_rows,
-                pool.size,
+            self.draft_kv_ring = build_draft_kv_ring(
+                pool=self.draft_model_runner.token_to_kv_pool,
+                draft_hf_config=self.draft_model_runner.model_config.hf_config,
+                req_to_token_rows=(
+                    self.model_runner.req_to_token_pool.req_to_token.shape[0]
+                ),
+                block_size=self.block_size,
+                device=self.device,
             )
 
     def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
