@@ -2893,6 +2893,7 @@ class Envs:
     SGLANG_WEIGHT_CACHE_READY_TEMPLATE = EnvStr(
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
+    SGLANG_ENABLE_HC_MIX_SM100 = EnvBool(False)
 
 
 envs = Envs()

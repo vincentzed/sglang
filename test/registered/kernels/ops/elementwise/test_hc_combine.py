@@ -301,6 +301,120 @@ def test_gated_residual_decode_combine_and_normalize(
     torch.testing.assert_close(mixed2, mixed2_ref, **_TOLERANCES[dtype])
 
 
+@pytest.mark.skipif(
+    torch.version.hip is not None, reason="hc_combine_logits is CUDA-only"
+)
+@pytest.mark.parametrize("hidden_size", [2048, 2560])
+@pytest.mark.parametrize("logit_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("per_branch_norm", [False, True])
+@pytest.mark.parametrize("num_tokens", [33, 256, 600])
+def test_hc_combine_logits_and_norm(
+    hidden_size, logit_dtype, per_branch_norm, num_tokens
+):
+    from sglang.kernels.ops.elementwise.hc_combine import (
+        hc_combine_logits,
+        hc_combine_logits_norm,
+    )
+    from sglang.srt.layers.hyperconnection import GroupedGemmaRMSNorm
+
+    dtype = torch.bfloat16
+    eps = 1e-6
+    block_output, residual, normed_residual, inject_weight = _make_inputs(
+        num_tokens, dtype, hc=HC_COUNT, hs=hidden_size
+    )
+    gate_logits = F.linear(normed_residual, inject_weight).to(logit_dtype)
+    norm_dim = HC_COUNT * hidden_size if per_branch_norm else hidden_size
+    group_size = hidden_size if per_branch_norm else None
+    norm = GroupedGemmaRMSNorm(norm_dim, eps=eps, group_size=group_size).to(
+        device="cuda", dtype=dtype
+    )
+    torch.manual_seed(3)
+    norm.weight.data.copy_(torch.randn(norm_dim, device="cuda", dtype=dtype) * 0.1)
+
+    out = hc_combine_logits(
+        block_output, residual, gate_logits, HC_COUNT, hidden_size
+    )
+    combined, normalized = hc_combine_logits_norm(
+        block_output,
+        residual,
+        gate_logits,
+        norm.weight,
+        eps,
+        HC_COUNT,
+        hidden_size,
+    )
+
+    R = residual.float().unflatten(-1, (HC_COUNT, hidden_size))
+    gates = 2 * torch.sigmoid(gate_logits.float() / HC_COUNT)
+    ref_combined = (
+        R + block_output.float().unsqueeze(-2) * gates.unsqueeze(-1)
+    ).flatten(-2).to(dtype)
+    if per_branch_norm:
+        ref_normalized = norm(ref_combined)
+    else:
+        ref_normalized = norm(
+            ref_combined.unflatten(-1, (HC_COUNT, hidden_size))
+        ).flatten(-2)
+
+    torch.testing.assert_close(out, ref_combined, **_TOLERANCES[dtype])
+    torch.testing.assert_close(combined, ref_combined, **_TOLERANCES[dtype])
+    torch.testing.assert_close(normalized, ref_normalized, **_TOLERANCES[dtype])
+
+
+@pytest.mark.skipif(
+    torch.version.hip is not None, reason="CUDA GatedResidual M>32/prefill test"
+)
+@pytest.mark.parametrize("hidden_size", [2048, 2560])
+@pytest.mark.parametrize("per_branch_norm", [False, True])
+@pytest.mark.parametrize("num_tokens", [33, 256, 600])
+def test_gated_residual_m_gt_32_combine_and_normalize(
+    hidden_size, per_branch_norm, num_tokens
+):
+    from sglang.srt.layers.hyperconnection import (
+        GatedResidual,
+        HyperConnectionConfig,
+    )
+
+    dtype = torch.bfloat16
+    lowrank = 256 if hidden_size == 2048 else 320
+    cfg = HyperConnectionConfig(
+        hc_count=HC_COUNT,
+        hidden_size=hidden_size,
+        params_dtype=dtype,
+        hc_lowrank=lowrank,
+        hc_per_branch_norm=per_branch_norm,
+    )
+    torch.manual_seed(4)
+    hc1 = GatedResidual(cfg).to(device="cuda", dtype=dtype)
+    hc2 = GatedResidual(cfg).to(device="cuda", dtype=dtype)
+    for m in (hc1, hc2):
+        for p in m.parameters():
+            p.data.normal_(0, 0.02)
+        m.prepare_fused_weights()
+
+    x = torch.randn(num_tokens, HC_COUNT * hidden_size, device="cuda", dtype=dtype)
+    block_out = torch.randn(num_tokens, hidden_size, device="cuda", dtype=dtype)
+
+    mixed, res = hc1.mix(x)
+    combined, prepared_norm = hc1.combine_and_normalize(
+        block_out, res, next_norm=hc2.hc_norm
+    )
+    assert prepared_norm is not None
+    mixed2, _ = hc2.mix(combined, prepared_norm=prepared_norm)
+
+    hc1._jit_mix_prefill_ok = False
+    hc1._jit_combine_logits_ok = False
+    hc2._jit_mix_prefill_ok = False
+    hc2._jit_combine_logits_ok = False
+    mixed_ref, res_ref = hc1.mix(x)
+    combined_ref = hc1.combine(block_out, res_ref)
+    mixed2_ref, _ = hc2.mix(combined_ref, prepared_norm=None)
+
+    torch.testing.assert_close(mixed, mixed_ref, **_TOLERANCES[dtype])
+    torch.testing.assert_close(combined, combined_ref, **_TOLERANCES[dtype])
+    torch.testing.assert_close(mixed2, mixed2_ref, **_TOLERANCES[dtype])
+
+
 if __name__ == "__main__":
     import sys
 

@@ -133,3 +133,126 @@ def hc_combine_split(
     module = _jit_hc_combine_module(hc_count, hidden_size, residual.dtype)
     module.hc_combine_split(y, r, n, inject_weight, out, partials)
     return out.reshape(residual.shape)
+
+
+@cache_once
+def _jit_hc_combine_logits_module(
+    hc_count: int,
+    hidden_size: int,
+    dtype: torch.dtype,
+    logit_dtype: torch.dtype,
+) -> Module:
+    """Compile and cache the JIT HC logits combine (+ optional norm) module."""
+    if dtype not in (torch.bfloat16, torch.float16):
+        raise RuntimeError(f"Unsupported dtype {dtype}. Supported: bfloat16, float16")
+    if logit_dtype not in (dtype, torch.float32):
+        raise RuntimeError(
+            f"Unsupported logit_dtype {logit_dtype}. Supported: {dtype}, float32"
+        )
+    if hc_count <= 0:
+        raise RuntimeError(f"Unsupported hc_count {hc_count}. Must be positive.")
+    if hidden_size <= 0 or hidden_size % 8 != 0:
+        raise RuntimeError(
+            f"Unsupported hidden_size {hidden_size}. Must be a multiple of 8."
+        )
+    args = make_cpp_args(hc_count, hidden_size, is_arch_support_pdl(), dtype, logit_dtype)
+    return load_jit(
+        "hc_combine_logits",
+        *args,
+        cuda_files=["elementwise/hc_combine.cuh"],
+        cuda_wrappers=[
+            ("hc_combine_logits", f"HcCombineLogitsKernel<{args}>::run"),
+            (
+                "hc_combine_logits_norm_pb",
+                f"HcCombineLogitsKernel<{args}>::run_norm<true>",
+            ),
+            (
+                "hc_combine_logits_norm_sh",
+                f"HcCombineLogitsKernel<{args}>::run_norm<false>",
+            ),
+        ],
+    )
+
+
+def _normalize_gate_logits(gate_logits: torch.Tensor, hc_count: int) -> torch.Tensor:
+    if gate_logits.ndim == 2:
+        if gate_logits.stride(1) != 1:
+            return gate_logits.contiguous()
+        return gate_logits
+    return gate_logits.reshape(-1, hc_count).contiguous()
+
+
+def hc_combine_logits(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    gate_logits: torch.Tensor,
+    hc_count: int,
+    hidden_size: int,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """HyperConnection combine consuming precomputed gate logits [..., hc_count]."""
+    y = block_output.reshape(-1, hidden_size)
+    r = residual.reshape(-1, hc_count * hidden_size)
+    g = _normalize_gate_logits(gate_logits, hc_count)
+    if out is None:
+        out = torch.empty_like(r)
+    else:
+        out = out.reshape(-1, hc_count * hidden_size)
+    if r.shape[0] > 0:
+        module = _jit_hc_combine_logits_module(
+            hc_count, hidden_size, residual.dtype, g.dtype
+        )
+        module.hc_combine_logits(y, r, g, out)
+    return out.reshape(residual.shape)
+
+
+def hc_combine_logits_norm(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    gate_logits: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    hc_count: int,
+    hidden_size: int,
+    combined_out: Optional[torch.Tensor] = None,
+    normalized_out: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused HyperConnection combine + GroupedGemmaRMSNorm from gate logits.
+
+    Supports both per-branch norm weights ``[hc_count * hidden_size]`` and
+    shared norm weights ``[hidden_size]``.
+    """
+    y = block_output.reshape(-1, hidden_size)
+    r = residual.reshape(-1, hc_count * hidden_size)
+    g = _normalize_gate_logits(gate_logits, hc_count)
+    weight_numel = norm_weight.numel()
+    if weight_numel == hc_count * hidden_size:
+        per_branch_norm = True
+        w = norm_weight.reshape(hc_count * hidden_size)
+    elif weight_numel == hidden_size:
+        per_branch_norm = False
+        w = norm_weight.reshape(hidden_size)
+    else:
+        raise ValueError(
+            f"Unsupported norm_weight numel {weight_numel}; expected "
+            f"{hc_count * hidden_size} (per-branch) or {hidden_size} (shared)."
+        )
+    if combined_out is None:
+        combined = torch.empty_like(r)
+    else:
+        combined = combined_out.reshape(-1, hc_count * hidden_size)
+    if normalized_out is None:
+        normalized = torch.empty_like(r)
+    else:
+        normalized = normalized_out.reshape(-1, hc_count * hidden_size)
+    if r.shape[0] > 0:
+        module = _jit_hc_combine_logits_module(
+            hc_count, hidden_size, residual.dtype, g.dtype
+        )
+        fn = (
+            module.hc_combine_logits_norm_pb
+            if per_branch_norm
+            else module.hc_combine_logits_norm_sh
+        )
+        fn(y, r, g, w, combined, normalized, float(eps))
+    return combined.reshape(residual.shape), normalized.reshape(residual.shape)
