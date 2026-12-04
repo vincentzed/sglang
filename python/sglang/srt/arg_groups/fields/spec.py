@@ -192,8 +192,9 @@ class Spec(msgspec.Struct):
             "window + verify-block rows. Off unless "
             "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1; then on for an "
             "all-sliding-window MLA draft on trtllm_mla / cutedsl_mla, and for an "
-            "all-sliding-window MHA draft on trtllm_mha / fa4. Under PD, set it on "
-            "both roles.",
+            "all-sliding-window MHA draft on trtllm_mha / fa3 / fa4. The Mistral "
+            "Large 4 DSpark draft takes it unless the variable is 0, on trtllm_mha "
+            "by default on SM100. Under PD, set it the same on both roles.",
             no_cli=True,
             resolvable=True,
         ),

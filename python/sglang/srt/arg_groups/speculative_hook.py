@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from sglang.srt.arg_groups.choices import (
     DFLASH_MLA_ONLY_DRAFT_BACKENDS,
     DRAFT_ATTENTION_BACKEND_CHOICES,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    ResolvingConfig,
     attention_backends_of,
     dspark_dp_a2a_backends,
     model_config_of,
@@ -999,6 +1000,8 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "will be a no-op."
         )
 
+    _resolve_dspark_draft_kv_ring(server_args)
+
 
 def _load_draft_hf_config(cfg):
     from sglang.srt.hf_transformers import get_config
@@ -1206,16 +1209,86 @@ def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
 
 def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
     """Runs after the draft backend is final, which it reads."""
+    if not envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get():
+        return
+    cfg = resolving_view(server_args)
+    reason = _draft_kv_ring_unsupported_reason(
+        cfg,
+        draft_backend=cfg.speculative_draft_attention_backend,
+        load_draft_hf_config=lambda: _load_draft_hf_config(cfg),
+    )
+    if reason is not None:
+        raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+    logger.info("DFLASH draft KV ring: on.")
+    declare_resolution(
+        server_args,
+        "_resolve_dflash_draft_kv_ring",
+        speculative_dflash_draft_kv_ring=True,
+    )
+
+
+def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
+    """Mistral Large 4's DSpark draft is all sliding-window, so its KV takes the
+    DFLASH draft ring unless SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0; no other
+    DSpark draft does."""
+    from sglang.srt.configs.model_config import is_mistral_large_4
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        normalize_dspark_draft_hf_config,
+    )
+
+    switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get()
+    if switch is False or not is_mistral_large_4(
+        model_config_of(server_args).hf_config
+    ):
+        return
+    cfg = resolving_view(server_args)
+    draft_backend = cfg.speculative_draft_attention_backend
+    # Left unnamed, the draft runs on flashinfer, which reads no ring.
+    if draft_backend is None and get_platform().is_sm100:
+        draft_backend = "trtllm_mha"
+    reason = (
+        "no --speculative-draft-attention-backend that reads the ring is named"
+        if draft_backend is None
+        else _draft_kv_ring_unsupported_reason(
+            cfg,
+            draft_backend=draft_backend,
+            load_draft_hf_config=lambda: normalize_dspark_draft_hf_config(
+                _load_draft_hf_config(cfg)
+            ),
+        )
+    )
+    if reason is not None:
+        if switch:
+            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        logger.info("DSpark draft KV ring: off, %s.", reason)
+        return
+    if cfg.speculative_draft_attention_backend is None:
+        declare_resolution(
+            server_args,
+            "_resolve_dspark_draft_kv_ring",
+            speculative_draft_attention_backend=draft_backend,
+        )
+    logger.info("DSpark draft KV ring: on, draft attention backend %s.", draft_backend)
+    declare_resolution(
+        server_args,
+        "_resolve_dspark_draft_kv_ring",
+        speculative_dflash_draft_kv_ring=True,
+    )
+
+
+def _draft_kv_ring_unsupported_reason(
+    cfg: ResolvingConfig,
+    *,
+    draft_backend: Optional[str],
+    load_draft_hf_config: Callable[[], Any],
+) -> Optional[str]:
     from sglang.srt.speculative.dflash_draft_ring import (
         draft_kv_ring_unsupported_reason,
     )
 
-    if not envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get():
-        return
-    cfg = resolving_view(server_args)
-    reason = draft_kv_ring_unsupported_reason(
-        lambda: _load_draft_hf_config(cfg),
-        draft_backend=cfg.speculative_draft_attention_backend,
+    return draft_kv_ring_unsupported_reason(
+        load_draft_hf_config,
+        draft_backend=draft_backend,
         disaggregation_mode=cfg.disaggregation_mode,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
         disaggregation_decode_host_receive_threshold=(
@@ -1227,14 +1300,6 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
-    )
-    if reason is not None:
-        raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
-    logger.info("DFLASH draft KV ring: on.")
-    declare_resolution(
-        server_args,
-        "_resolve_dflash_draft_kv_ring",
-        speculative_dflash_draft_kv_ring=True,
     )
 
 

@@ -156,6 +156,25 @@ def resolve_runtime_config(
     )
 
 
+def normalize_dspark_draft_hf_config(draft_hf_config: Any) -> Any:
+    """The draft's own config, from the config its checkpoint path loads; a
+    draft bundled in the target checkpoint takes its config from the target's."""
+    if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
+        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
+
+        return configure_minimax_m3_dspark(draft_hf_config)
+    text_config = _get_text_config(draft_hf_config)
+    if _cfg_get(
+        text_config, "model_type"
+    ) == "mistral_large_4" and checkpoint_bundles_dspark_draft(text_config):
+        from sglang.srt.hf_transformers.mistral_utils import (
+            mistral_large_4_dspark_draft_config,
+        )
+
+        return mistral_large_4_dspark_draft_config(text_config)
+    return draft_hf_config
+
+
 def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfig:
     """Load and normalize the DSpark draft checkpoint configuration.
 
@@ -174,11 +193,9 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
         revision=resolving.speculative_draft_model_revision,
         model_override_args=json.loads(resolving.json_model_override_args),
     )
-    if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
-        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
-
-        draft_hf_config = configure_minimax_m3_dspark(draft_hf_config)
-    return parse_dspark_draft_config(draft_hf_config=draft_hf_config)
+    return parse_dspark_draft_config(
+        draft_hf_config=normalize_dspark_draft_hf_config(draft_hf_config)
+    )
 
 
 def checkpoint_bundles_dspark_draft(hf_config: Any) -> bool:
