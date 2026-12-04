@@ -359,6 +359,8 @@ class Envs:
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # Direct paged Triton prefill over fp4_e4m3_block16 KV cache (skips full-seq BF16 dequant).
     SGLANG_QSA_FP4_KV_PREFILL_DIRECT = EnvBool(True)
+    # Opt-in SM100/SM103 tcgen05 union-block FP4 sparse prefill kernel (direct-pool).
+    SGLANG_ENABLE_QSA_FP4_PREFILL_SM100 = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

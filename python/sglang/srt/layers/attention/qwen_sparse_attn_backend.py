@@ -16,6 +16,11 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.qsa_fp4_prefill import (
+    MAX_HEADS_PER_KV_HEAD as _FP4_PREFILL_MAX_HEADS,
+    MAX_KV_LEN as _FP4_PREFILL_MAX_KV_LEN,
+    qsa_fp4_prefill_sm100,
+)
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -77,6 +82,7 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
+_SPARSE_PREFILL_SM100_MIN_ROWS = 256
 
 
 def _flatten_qsa_kv_cache(cache: torch.Tensor, name: str) -> torch.Tensor:
@@ -1691,6 +1697,27 @@ class QwenSparseAttnBackend(AttentionBackend):
             is_sm100_supported() or envs.SGLANG_QSA_FP4_KV_PREFILL_DIRECT.is_set()
         )
 
+    def _routes_fp4_prefill_to_sm100(
+        self,
+        layer,
+        q: torch.Tensor,
+        num_valid_rows: int,
+        extend_lens: list[int],
+        sequence_lens: list[int],
+    ) -> bool:
+        return (
+            envs.SGLANG_ENABLE_QSA_FP4_PREFILL_SM100.get()
+            and is_sm100_supported()
+            and self._kv_shard_pool is None
+            and num_valid_rows >= _SPARSE_PREFILL_SM100_MIN_ROWS
+            and num_valid_rows == sum(extend_lens)
+            and max(sequence_lens, default=0) <= _FP4_PREFILL_MAX_KV_LEN
+            and layer.head_dim == 256
+            and q.dtype == torch.bfloat16
+            and layer.tp_q_head_num % (4 * layer.tp_k_head_num) == 0
+            and layer.tp_q_head_num <= _FP4_PREFILL_MAX_HEADS * layer.tp_k_head_num
+        )
+
     def _can_defer_block_expansion(self, forward_mode):
         return (
             self._fused_kv_pool_eligible
@@ -1971,23 +1998,41 @@ class QwenSparseAttnBackend(AttentionBackend):
             and save_kv_cache
             and slot_table is not None
             and slot_table.is_cuda
-            and self._use_fp4_prefill_direct()
         ):
             k_cache, v_cache, kv_scales = fp4_kv
-            output = sparse_gqa_paged_prefill_fp4_triton(
-                q.contiguous(),
-                k_cache,
-                v_cache,
-                kv_scales[0],
-                kv_scales[1],
-                slot_table[:bs],
-                topk_indices,
-                cu_seqlens_q,
-                sequence_lens_tensor,
-                layer.scaling,
-                max_q=max_q,
-            )
-            return self._pad_extend_output(output, num_output_rows)
+            if self._routes_fp4_prefill_to_sm100(
+                layer, q, num_valid_rows, extend_lens, sequence_lens
+            ):
+                output = qsa_fp4_prefill_sm100(
+                    q.contiguous(),
+                    k_cache,
+                    v_cache,
+                    kv_scales[0],
+                    kv_scales[1],
+                    slot_table[:bs],
+                    topk_indices,
+                    cu_seqlens_q,
+                    sequence_lens_tensor,
+                    layer.scaling,
+                    extend_lens=extend_lens,
+                    max_seq_len=max(sequence_lens, default=1),
+                )
+                return self._pad_extend_output(output, num_output_rows)
+            if self._use_fp4_prefill_direct():
+                output = sparse_gqa_paged_prefill_fp4_triton(
+                    q.contiguous(),
+                    k_cache,
+                    v_cache,
+                    kv_scales[0],
+                    kv_scales[1],
+                    slot_table[:bs],
+                    topk_indices,
+                    cu_seqlens_q,
+                    sequence_lens_tensor,
+                    layer.scaling,
+                    max_q=max_q,
+                )
+                return self._pad_extend_output(output, num_output_rows)
         if (
             fp4_kv is None
             and save_kv_cache
