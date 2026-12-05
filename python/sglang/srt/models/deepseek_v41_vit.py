@@ -22,8 +22,9 @@ if TYPE_CHECKING:
 
 
 def _rms_norm(dim: int) -> RMSNorm:
-    # The fused CUDA kernels do not take an fp32 weight with a bf16 input.
-    return RMSNorm(dim, eps=1e-6, weight_dtype=torch.float32, force_native=True)
+    # The checkpoint stores these weights in bf16, and the fused kernel needs the
+    # weight in the input dtype; the model dtype gives exactly that.
+    return RMSNorm(dim, eps=1e-6)
 
 
 @lru_cache(8)
