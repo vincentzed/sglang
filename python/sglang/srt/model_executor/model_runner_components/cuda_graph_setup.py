@@ -444,10 +444,12 @@ def maybe_capture_vision_encoder_graphs(model_runner: ModelRunner) -> None:
         or get_disagg().disaggregation_mode == "decode"
     ):
         return
-    # Models without a vision tower simply do not have this attribute.
-    vision = getattr(model_runner.model, "vision", None)
-    if vision is None:
+    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+    model = model_runner.model
+    if not isinstance(model, DeepseekV4ForCausalLM) or model.vision is None:
         return
+    vision = model.vision
     from sglang.srt.models.deepseek_v41_vit import ViT
 
     if not isinstance(vision, ViT) or vision.cuda_graph_runner is not None:
