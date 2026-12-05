@@ -826,22 +826,36 @@ class KimiK3VisionTower(nn.Module):
                     min_hits=envs.SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MIN_HITS.get(),
                     max_seqlen=(envs.SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN.get()),
                 )
-            return self.cuda_graph_runner.run(pixel_values, grid_thws, grid_thw_list)
-        return self._forward_eager(
-            pixel_values,
+            hidden_states = self.cuda_graph_runner.run(
+                pixel_values, grid_thws, grid_thw_list
+            )
+        else:
+            hidden_states = self._encode(
+                pixel_values,
+                grid_thws,
+                grid_thw_list=grid_thw_list,
+                forward_metadata=forward_metadata,
+            )
+        if forward_metadata is not None:
+            grid_thw_list = forward_metadata.grid_thw_list
+        if grid_thw_list is None:
+            grid_thw_list = _resolve_grid_thw_list(grid_thws)
+        return tpool_patch_merger(
+            hidden_states,
             grid_thws,
+            merge_kernel_size=self.merge_kernel_size,
             grid_thw_list=grid_thw_list,
-            forward_metadata=forward_metadata,
         )
 
-    def _forward_eager(
+    def _encode(
         self,
         pixel_values: torch.Tensor,
         grid_thws: torch.Tensor,
         *,
         grid_thw_list: Optional[Sequence[Sequence[int]]] = None,
         forward_metadata: Optional[KimiK3VisionForwardMetadata] = None,
-    ) -> List[torch.Tensor]:
+    ) -> torch.Tensor:
+        """Patch embed and encoder: everything the CUDA graph covers."""
         if forward_metadata is not None:
             grid_thw_list = forward_metadata.grid_thw_list
         hidden_states = self.patch_embed(
@@ -854,16 +868,10 @@ class KimiK3VisionTower(nn.Module):
                 else forward_metadata.position_embeddings
             ),
         )
-        hidden_states = self.encoder(
+        return self.encoder(
             hidden_states,
             grid_thws,
             forward_metadata=forward_metadata,
-            grid_thw_list=grid_thw_list,
-        )
-        return tpool_patch_merger(
-            hidden_states,
-            grid_thws,
-            merge_kernel_size=self.merge_kernel_size,
             grid_thw_list=grid_thw_list,
         )
 
