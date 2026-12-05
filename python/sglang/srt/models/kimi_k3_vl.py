@@ -12,6 +12,7 @@ mm_projector.proj.0/proj.2, mm_projector.post_norm), so loading needs no
 renames.
 """
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple, Union
 
@@ -46,6 +47,8 @@ if _use_aiter:
 
 _SM103_TRITON_MAX_SEQLEN = 1536
 _SM103_FA4_MIN_ATTENTION_WORK = 3_000_000
+# Distinct grid shapes kept per tower; one entry is at most one image's positions.
+_POS_EMB_CACHE_SIZE = 8
 
 GridTHW = Tuple[int, int, int]
 SegmentBounds = Tuple[Tuple[int, int], ...]
@@ -203,6 +206,7 @@ class Learnable2DInterpPosEmbDividedFixed(nn.Module):
             ).unsqueeze(1),
             persistent=False,
         )
+        self._cache: OrderedDict[Tuple[int, int, int], torch.Tensor] = OrderedDict()
 
     def position_embeddings(
         self,
@@ -210,8 +214,19 @@ class Learnable2DInterpPosEmbDividedFixed(nn.Module):
         *,
         grid_thw_list: Optional[Sequence[Sequence[int]]] = None,
     ) -> torch.Tensor:
-        pos_embs = []
-        for t, h, w in _resolve_grid_thw_list(grid_thws, grid_thw_list):
+        return torch.cat(
+            [
+                self._position_embedding(t, h, w)
+                for t, h, w in _resolve_grid_thw_list(grid_thws, grid_thw_list)
+            ]
+        )
+
+    def _position_embedding(self, t: int, h: int, w: int) -> torch.Tensor:
+        # Interpolating 64x64 positions costs ~0.4 ms per image, and a serving
+        # batch repeats the few sizes its images were resized to.
+        key = (t, h, w)
+        cached = self._cache.get(key)
+        if cached is None or cached.device != self.weight.device:
             assert t <= self.num_frames, f"t:{t} > num_frames:{self.num_frames}"
             if (h, w) == self.weight.shape[:-1]:
                 pos_emb_2d = self.weight.flatten(end_dim=1)
@@ -227,9 +242,11 @@ class Learnable2DInterpPosEmbDividedFixed(nn.Module):
                     0:t
                 ].to(pos_emb_2d.dtype)
 
-            pos_embs.append(pos_emb_3d.reshape(-1, pos_emb_3d.shape[-1]))
-
-        return torch.cat(pos_embs)
+            cached = pos_emb_3d.reshape(-1, pos_emb_3d.shape[-1])
+            self._cache[key] = cached
+            if len(self._cache) > _POS_EMB_CACHE_SIZE:
+                self._cache.popitem(last=False)
+        return cached
 
     def forward(
         self,
@@ -291,7 +308,8 @@ class MoonVision3dPatchEmbed(nn.Module):
         position_embeddings: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # MIOpen can overflow grid_size for some patch shapes. Prefer AITER's
-        # Triton convolution on AMD, with an equivalent linear fallback.
+        # Triton convolution on AMD; elsewhere the patch conv is a matmul
+        # (kernel_size == stride) and beats cuDNN's layout conversions.
         if _use_aiter:
             x = aiter_conv2d(
                 x,
@@ -301,10 +319,8 @@ class MoonVision3dPatchEmbed(nn.Module):
                 padding=(0, 0),
                 dilation=(1, 1),
             ).view(x.size(0), -1)
-        elif _is_hip:
-            x = F.linear(x.flatten(1), self.proj.weight.flatten(1), self.proj.bias)
         else:
-            x = self.proj(x).view(x.size(0), -1)
+            x = F.linear(x.flatten(1), self.proj.weight.flatten(1), self.proj.bias)
         return self.pos_emb(
             x,
             grid_thws,

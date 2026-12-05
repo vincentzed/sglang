@@ -27,9 +27,31 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Patch counts that bracket real image grids; 1536 splits the Triton/FA4
-# threshold so a bucket does not move a shape across the attention backend.
-_BUCKETS = (512, 1024, 1536, 2048, 4096, 6144, 8192, 12288, 16384)
+# Patch counts of common even grids, spaced so a bucket adds under ~25% padding;
+# 1296 and 1600 bracket the auto backend's Triton/FA4 threshold.
+_BUCKETS = (
+    256,
+    320,
+    400,
+    484,
+    576,
+    720,
+    900,
+    1024,
+    1296,
+    1600,
+    1936,
+    2304,
+    2916,
+    3600,
+    4096,
+    5184,
+    6400,
+    8192,
+    10240,
+    12288,
+    16384,
+)
 # Bounds the attention metadata buffers and the staged pixels of one replay.
 _MAX_IMAGES_PER_GRAPH = 8
 
@@ -45,8 +67,8 @@ class _CapturedVisionGraph(msgspec.Struct, frozen=True):
 
 
 class KimiK3ViTCudaGraphRunner:
-    """One graph per patch-count bucket; replay rewrites the sequence boundaries,
-    position embeddings and 2D RoPE tables in place."""
+    """One graph per (patch-count bucket, image count); replay rewrites the
+    sequence boundaries, position embeddings and 2D RoPE tables in place."""
 
     def __init__(
         self,
@@ -69,9 +91,9 @@ class KimiK3ViTCudaGraphRunner:
         self.buckets = tuple(
             bucket for bucket in _BUCKETS if max_seqlen is None or bucket <= max_seqlen
         )
-        self.graphs: dict[int, _CapturedVisionGraph] = {}
-        self.seen: OrderedDict[int, int] = OrderedDict()
-        self.failed_buckets: set[int] = set()
+        self.graphs: dict[tuple[int, int], _CapturedVisionGraph] = {}
+        self.seen: OrderedDict[tuple[int, int], int] = OrderedDict()
+        self.failed_buckets: set[tuple[int, int]] = set()
         self._graph_memory_pool: Any = None
         self._capacity_logged = False
         self._max_seqlen_logged = False
@@ -92,9 +114,9 @@ class KimiK3ViTCudaGraphRunner:
     def _bucket_for(self, tokens: int) -> int | None:
         return next((bucket for bucket in self.buckets if tokens <= bucket), None)
 
-    def _record_hit(self, bucket: int) -> int:
-        count = self.seen.pop(bucket, 0) + 1
-        self.seen[bucket] = count
+    def _record_hit(self, key: tuple[int, int]) -> int:
+        count = self.seen.pop(key, 0) + 1
+        self.seen[key] = count
         seen_capacity = max(self.capacity * 8, self.capacity)
         if len(self.seen) > seen_capacity:
             self.seen.popitem(last=False)
@@ -119,7 +141,7 @@ class KimiK3ViTCudaGraphRunner:
             forward_metadata=metadata,
         )
 
-    def _capture(self, bucket: int) -> _CapturedVisionGraph:
+    def _capture(self, bucket: int, slots: int) -> _CapturedVisionGraph:
         from sglang.kernels.ops.attention.vision_rope import (
             can_use_fused_qk_complex_rope,
         )
@@ -144,13 +166,9 @@ class KimiK3ViTCudaGraphRunner:
             dtype=torch.complex64,
             device=device,
         )
-        cu_seqlens = torch.zeros(
-            _MAX_IMAGES_PER_GRAPH + 2, dtype=torch.int32, device=device
-        )
+        cu_seqlens = torch.zeros(slots + 1, dtype=torch.int32, device=device)
         cu_seqlens[1] = bucket
-        seq_lens = torch.zeros(
-            _MAX_IMAGES_PER_GRAPH + 1, dtype=torch.int32, device=device
-        )
+        seq_lens = torch.zeros(slots, dtype=torch.int32, device=device)
         seq_lens[0] = bucket
         attention = VisionAttentionMetadata(
             cu_seqlens=cu_seqlens, seq_lens=seq_lens, max_seqlen=bucket
@@ -204,9 +222,10 @@ class KimiK3ViTCudaGraphRunner:
             output=output,
         )
         logger.info(
-            "Captured Kimi-K3 ViT CUDA graph: bucket=%d graphs=%d/%d "
+            "Captured Kimi-K3 ViT CUDA graph: bucket=%d slots=%d graphs=%d/%d "
             "allocated_delta_mib=%.1f allocated_total_mib=%.1f",
             bucket,
+            slots,
             len(self.graphs) + 1,
             self.capacity,
             (torch.cuda.memory_allocated(device) - allocated_before) / 2**20,
@@ -240,7 +259,8 @@ class KimiK3ViTCudaGraphRunner:
         lengths = [t * h * w for t, h, w in grids]
         # The tail after the last image is one padding sequence; the remaining
         # sequence slots are empty and read nothing.
-        seq_lens = lengths + [bucket - n] + [0] * (_MAX_IMAGES_PER_GRAPH - len(grids))
+        slots = entry.attention.seq_lens.shape[0]
+        seq_lens = lengths + [bucket - n] + [0] * (slots - len(grids) - 1)
         cu_seqlens = [0]
         for length in seq_lens:
             cu_seqlens.append(cu_seqlens[-1] + length)
@@ -264,15 +284,15 @@ class KimiK3ViTCudaGraphRunner:
         grids: Sequence[GridTHW],
     ) -> torch.Tensor:
         bucket = self._bucket_for(pixels.shape[0])
-        entry = None if bucket is None else self.graphs.get(bucket)
+        # An empty sequence slot still launches a full attention grid, so a
+        # single image must not replay a graph captured for eight.
+        key = None if bucket is None else (bucket, len(grids) + 1)
+        entry = None if key is None else self.graphs.get(key)
         if entry is None:
-            if bucket is None:
+            if key is None:
                 # Larger than every bucket: the eager path owns the fallback.
                 return self._run_eager(pixels, grid_thws, grids)
-            if (
-                bucket in self.failed_buckets
-                or self._record_hit(bucket) < self.min_hits
-            ):
+            if key in self.failed_buckets or self._record_hit(key) < self.min_hits:
                 return self._run_eager(pixels, grid_thws, grids)
             if len(self.graphs) >= self.capacity:
                 if not self._capacity_logged:
@@ -285,16 +305,17 @@ class KimiK3ViTCudaGraphRunner:
                 return self._run_eager(pixels, grid_thws, grids)
             with graph_pool_capture_scope():
                 try:
-                    entry = self._capture(bucket)
+                    entry = self._capture(bucket, key[1])
                 except Exception:
-                    self.failed_buckets.add(bucket)
+                    self.failed_buckets.add(key)
                     logger.exception(
-                        "Kimi-K3 ViT CUDA graph capture failed for bucket=%d; "
-                        "using eager fallback",
+                        "Kimi-K3 ViT CUDA graph capture failed for bucket=%d "
+                        "slots=%d; using eager fallback",
                         bucket,
+                        key[1],
                     )
                     return self._run_eager(pixels, grid_thws, grids)
-            self.graphs[bucket] = entry
+            self.graphs[key] = entry
         return self._run_graph(entry, pixels, grid_thws, grids)
 
     def run(
