@@ -27,8 +27,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Patch counts of common even grids, spaced so a bucket adds under ~25% padding;
-# 1296 and 1600 bracket the auto backend's Triton/FA4 threshold.
+# Patch counts of common even grids, spaced so a bucket adds under ~25% padding.
 _BUCKETS = (
     256,
     320,
@@ -108,8 +107,14 @@ class KimiK3ViTCudaGraphRunner:
 
     @property
     def enabled(self) -> bool:
-        # SDPA reads Python segment bounds, which a shared bucket cannot rewrite.
-        return self.tower.encoder.attention_backend in ("auto", "triton_attn", "fa4")
+        from sglang.srt.models.kimi_k3_vl import _is_fa4_available
+
+        backend = self.tower.encoder.attention_backend
+        if backend == "auto":
+            # Auto resolves to SDPA where FA4 is unavailable, and SDPA reads
+            # Python segment bounds, which a shared bucket cannot rewrite.
+            return _is_fa4_available()
+        return backend in ("triton_attn", "fa4")
 
     def _bucket_for(self, tokens: int) -> int | None:
         return next((bucket for bucket in self.buckets if tokens <= bucket), None)
@@ -186,6 +191,7 @@ class KimiK3ViTCudaGraphRunner:
                 max_seqlen=bucket,
                 total_tokens=bucket,
                 device=device,
+                cuda_graph=True,
             ),
             position_embeddings=position_embeddings,
         )

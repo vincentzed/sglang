@@ -100,12 +100,15 @@ class DeepseekV41ViTCudaGraphRunner:
         entry = self.graphs[bucket]
         entry.patches[:n].copy_(patches.flatten(1))
         entry.patches[n:].zero_()
-        cos_sin = [
-            get_vision_cos_sin(n_h, n_w, self.vit.rope_dim, self.vit.rope_theta)
-            for n_h, n_w in grids
-        ]
-        entry.cos[:n].copy_(torch.cat([c for c, _ in cos_sin]))
-        entry.sin[:n].copy_(torch.cat([s for _, s in cos_sin]))
+        offset = 0
+        for n_h, n_w in grids:
+            cos, sin = get_vision_cos_sin(
+                n_h, n_w, self.vit.rope_dim, self.vit.rope_theta
+            )
+            length = n_h * n_w
+            entry.cos[offset : offset + length].copy_(cos)
+            entry.sin[offset : offset + length].copy_(sin)
+            offset += length
         lengths = [n_h * n_w for n_h, n_w in grids]
         # The tail after the last image is one padding sequence; the remaining
         # sequence slots are empty and read nothing.

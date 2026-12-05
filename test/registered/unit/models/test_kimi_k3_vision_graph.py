@@ -111,15 +111,18 @@ def _assert_equivalent(actual, expected, rtol, atol):
 @torch.inference_mode()
 def test_graph_replay_matches_eager(grid) -> None:
     torch.manual_seed(0)
-    tower = _build_tower(TINY_VISION)
-    pixel_values, grid_thws = _inputs([grid])
-    grid_thw_list = _resolve_grid_thw_list(grid_thws)
-    expected = _eager_encode(tower, pixel_values, grid_thws)
-    runner = KimiK3ViTCudaGraphRunner(
-        tower, capacity=4, min_hits=1, max_seqlen=6144
-    )
-    actual = runner.run(pixel_values, grid_thws, grid_thw_list)
-    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.01)
+    # A graph resolves FA4 for every bucket; pin both sides to one kernel so
+    # this case measures capture and replay, not FA4-vs-Triton rounding.
+    with get_context().override_server_args(mm_attention_backend="triton_attn"):
+        tower = _build_tower(TINY_VISION)
+        pixel_values, grid_thws = _inputs([grid])
+        grid_thw_list = _resolve_grid_thw_list(grid_thws)
+        expected = _eager_encode(tower, pixel_values, grid_thws)
+        runner = KimiK3ViTCudaGraphRunner(
+            tower, capacity=4, min_hits=1, max_seqlen=6144
+        )
+        actual = runner.run(pixel_values, grid_thws, grid_thw_list)
+        torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.01)
 
     with torch.profiler.profile(
         activities=[
@@ -141,9 +144,7 @@ def test_graph_replay_repacks_mixed_grids() -> None:
     grids = [(1, 18, 18), (1, 36, 36), (1, 18, 36)]
     pixel_values, grid_thws = _inputs(grids)
     expected = _eager_encode(tower, pixel_values, grid_thws)
-    runner = KimiK3ViTCudaGraphRunner(
-        tower, capacity=4, min_hits=1, max_seqlen=6144
-    )
+    runner = KimiK3ViTCudaGraphRunner(tower, capacity=4, min_hits=1, max_seqlen=6144)
     actual = runner.run(pixel_values, grid_thws, _resolve_grid_thw_list(grid_thws))
     # The bucket's max_seqlen can pick FA4 where the eager shape picks Triton.
     _assert_equivalent(actual, expected, rtol=0.05, atol=0.05)
@@ -153,9 +154,7 @@ def test_graph_replay_repacks_mixed_grids() -> None:
 def test_graph_chunking_overflow_and_output_stability() -> None:
     torch.manual_seed(0)
     tower = _build_tower(TINY_VISION)
-    runner = KimiK3ViTCudaGraphRunner(
-        tower, capacity=4, min_hits=1, max_seqlen=1536
-    )
+    runner = KimiK3ViTCudaGraphRunner(tower, capacity=4, min_hits=1, max_seqlen=1536)
     # Nine images exceed the image count and token budget of one replay.
     grids = [(1, 18, 18)] * 9
     pixel_values, grid_thws = _inputs(grids)
@@ -166,7 +165,9 @@ def test_graph_chunking_overflow_and_output_stability() -> None:
     # Later replays must not overwrite outputs already handed to the caller.
     snapshot = actual.clone()
     other_pixel_values, other_grid_thws = _inputs([(1, 36, 36)])
-    runner.run(other_pixel_values, other_grid_thws, _resolve_grid_thw_list(other_grid_thws))
+    runner.run(
+        other_pixel_values, other_grid_thws, _resolve_grid_thw_list(other_grid_thws)
+    )
     torch.testing.assert_close(actual, snapshot, rtol=0, atol=0)
 
     # Above the largest bucket the runner stays eager.
@@ -187,9 +188,7 @@ def test_graph_matches_eager_at_kimi_k3_shapes() -> None:
     grids = [(1, 18, 18), (1, 36, 36)]
     pixel_values, grid_thws = _inputs(grids)
     expected = _eager_encode(tower, pixel_values, grid_thws)
-    runner = KimiK3ViTCudaGraphRunner(
-        tower, capacity=4, min_hits=1, max_seqlen=6144
-    )
+    runner = KimiK3ViTCudaGraphRunner(tower, capacity=4, min_hits=1, max_seqlen=6144)
     actual = runner.run(pixel_values, grid_thws, _resolve_grid_thw_list(grid_thws))
     # Real widths: bf16 GEMM tiles change with the padded row count, so a 27-layer
     # tower drifts by ~1% of the output std while wrong boundaries drift by ~38%.

@@ -86,6 +86,7 @@ def _resolve_mm_attention_backend(
     total_tokens: int,
     device: torch.device,
     fa4_available: Optional[bool] = None,
+    cuda_graph: bool = False,
 ) -> str:
     if configured_backend != "auto":
         return configured_backend
@@ -94,8 +95,11 @@ def _resolve_mm_attention_backend(
     if torch.cuda.get_device_capability(device) != (10, 3):
         return "sdpa"
 
+    # The thresholds price FA4's per-call wrapper, which a captured launch pays
+    # once; inside a graph its kernel is faster at every size.
     use_fa4 = (
-        max_seqlen > _SM103_TRITON_MAX_SEQLEN
+        cuda_graph
+        or max_seqlen > _SM103_TRITON_MAX_SEQLEN
         or max_seqlen * total_tokens >= _SM103_FA4_MIN_ATTENTION_WORK
     )
     if use_fa4:
