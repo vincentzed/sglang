@@ -1144,6 +1144,9 @@ class VisionAttention(nn.Module):
         softmax_in_single_precision (bool, default to False):
             if ``True``, the softmax will be performed in single-precision
             Otherwise, it will be performed in half-precision
+        allow_strided_qkv (bool, default to False):
+            if ``True``, the position embedding applier accepts the strided
+            q/k views of the packed projection output instead of dense copies
 
     """
 
@@ -1171,6 +1174,7 @@ class VisionAttention(nn.Module):
         customized_position_embedding_applier: Callable[
             [torch.Tensor, torch.Tensor, Any, Any], Tuple[torch.Tensor, torch.Tensor]
         ] = None,
+        allow_strided_qkv: bool = False,
         use_data_parallel: bool = False,
         use_dp_attention_reduce: bool = False,
         allow_tp_reduce_mismatch: bool = False,
@@ -1247,12 +1251,13 @@ class VisionAttention(nn.Module):
         # saves copying the whole projection output once per layer. Two consumers
         # sitting between the projection and the backend need a dense layout and
         # so opt out: the internvl qk-norm, which normalizes q/k in place, and the
-        # model-supplied position embedding appliers, which reshape q/k freely.
+        # model-supplied position embedding appliers, which reshape q/k freely
+        # unless the model passes allow_strided_qkv.
         self.pass_strided_qkv = (
             use_qkv_parallel
             and self.qkv_backend_name in STRIDED_QKV_BACKENDS
             and not qk_normalization
-            and customized_position_embedding_applier is None
+            and (customized_position_embedding_applier is None or allow_strided_qkv)
         )
         if use_qkv_parallel:
             self.qkv_proj = QKVParallelLinear(

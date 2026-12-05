@@ -94,6 +94,7 @@ class Attention(VisionAttention):
             use_qkv_parallel=True,
             use_data_parallel=True,
             customized_position_embedding_applier=apply_vision_rotary,
+            allow_strided_qkv=True,
         )
 
     def forward(
