@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
     VisionAttentionMetadata,
@@ -118,10 +119,10 @@ class MLP(nn.Module):
         super().__init__()
         self.w1 = nn.Linear(args.vision_dim, 2 * args.vision_inter_dim, bias=False)
         self.w2 = nn.Linear(args.vision_inter_dim, args.vision_dim, bias=False)
+        self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.w1(x).chunk(2, dim=-1)
-        return self.w2(F.silu(gate) * up)
+        return self.w2(self.act_fn(self.w1(x)))
 
 
 class Block(nn.Module):
