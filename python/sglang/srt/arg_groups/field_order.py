@@ -607,5 +607,7 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_delayer_kv_high_watermark",
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
+    "disable_vision_cuda_graph",
+    "vision_cuda_graph_sizes",
 )
 # fmt: on
