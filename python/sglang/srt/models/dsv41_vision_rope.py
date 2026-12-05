@@ -1,8 +1,4 @@
-"""Fused two-dimensional RoPE for the DeepSeek-V4.1 vision encoder.
-
-This narrow CUDA path expects 64-dimensional heads and float32 cosine/sine
-tables. The caller validates the layout and falls back for unsupported inputs.
-"""
+"""Fused 2D RoPE for the DeepSeek-V4.1 vision encoder (64-dim heads, fp32 tables)."""
 
 import torch
 import triton

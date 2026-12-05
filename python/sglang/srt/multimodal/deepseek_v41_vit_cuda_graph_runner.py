@@ -33,13 +33,8 @@ class _CapturedVisionGraph(msgspec.Struct, frozen=True):
 
 
 class DeepseekV41ViTCudaGraphRunner:
-    """Replays one graph per patch-count bucket for any packing of images.
-
-    A graph is captured with ``max_images`` image sequences plus one trailing
-    padding sequence, all sized to the bucket. ``run`` rewrites the sequence
-    boundaries, 2D RoPE tables and input rows in place, so an image of any grid
-    that fits the bucket reuses the same graph.
-    """
+    """One graph per patch-count bucket; replay rewrites sequence boundaries,
+    2D RoPE tables and input rows in place for any packing that fits."""
 
     def __init__(
         self,
@@ -117,7 +112,9 @@ class DeepseekV41ViTCudaGraphRunner:
         seq_lens = lengths + [bucket - n] + [0] * (self.max_images - len(grids))
         entry.metadata.seq_lens.copy_(torch.tensor(seq_lens, dtype=torch.int32))
         entry.metadata.cu_seqlens.copy_(
-            torch.tensor([0, *torch.tensor(seq_lens).cumsum(0).tolist()], dtype=torch.int32)
+            torch.tensor(
+                [0, *torch.tensor(seq_lens).cumsum(0).tolist()], dtype=torch.int32
+            )
         )
         with graph_pool_replay_scope():
             entry.graph.replay()

@@ -444,6 +444,7 @@ def maybe_capture_vision_encoder_graphs(model_runner: ModelRunner) -> None:
         or get_disagg().disaggregation_mode == "decode"
     ):
         return
+    # Models without a vision tower simply do not have this attribute.
     vision = getattr(model_runner.model, "vision", None)
     if vision is None:
         return

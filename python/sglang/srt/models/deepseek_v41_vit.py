@@ -253,11 +253,7 @@ def encode_images(
     patches: list[torch.Tensor],
     grids: list[tuple[int, int]],
 ) -> list[torch.Tensor]:
-    """Return aligner rows per image, sharing ViT passes when the backend allows.
-
-    Packed output may differ from per-image output by rounding, since each
-    matmul sees more rows.
-    """
+    """Aligner rows per image; packed passes may differ from per-image by rounding."""
     if vision.attention_backend not in _PACKED_ATTENTION_BACKENDS:
         return [
             aligner(vision(p, n_h, n_w), n_h, n_w)
