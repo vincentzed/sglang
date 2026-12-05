@@ -34,6 +34,7 @@ from sglang.srt.layers.attention.vision import (
     prepare_flashinfer_cudnn_vision_attention_metadata,
     prepare_vision_attention_metadata,
 )
+from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.models.kimi_vl_moonvit import tpool_patch_merger
 from sglang.srt.multimodal.mm_utils import concat_or_single
 from sglang.srt.runtime_context import get_mm
@@ -401,8 +402,22 @@ def _make_norm(norm_type: str, dim: int) -> nn.Module:
     if norm_type == "layernorm":
         return nn.LayerNorm(dim)
     if norm_type == "rmsnorm":
-        return nn.RMSNorm(dim)
+        # Same eps torch.nn.RMSNorm uses by default; the fused kernel needs the
+        # weight in the input dtype, which the model default dtype provides.
+        return RMSNorm(dim, eps=1e-6)
     raise NotImplementedError(f"Not support norm_type: {norm_type}")
+
+
+def _add_norm(
+    norm: nn.Module, x: torch.Tensor, residual: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(norm(x + residual), x + residual); sglang RMSNorm fuses the add."""
+    if residual is None:
+        return norm(x), x
+    if isinstance(norm, RMSNorm):
+        return norm(x, residual)
+    residual = x + residual
+    return norm(residual), residual
 
 
 class MoonViTEncoderLayer(nn.Module):
@@ -502,15 +517,15 @@ class MoonViTEncoderLayer(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
         cu_seqlens: torch.Tensor,
         segment_bounds: SegmentBounds,
         rope_freqs_cis: torch.Tensor,
         forward_metadata: VisionAttentionMetadata,
         use_fused_rope: bool,
         selected_attention_backend: str,
-    ) -> torch.Tensor:
-        residual = hidden_states
-        hidden_states = self.norm0(hidden_states)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden_states, residual = _add_norm(self.norm0, hidden_states, residual)
         hidden_states = self._attention(
             hidden_states,
             cu_seqlens,
@@ -520,12 +535,8 @@ class MoonViTEncoderLayer(nn.Module):
             use_fused_rope,
             selected_attention_backend,
         )
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.norm1(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        return residual + hidden_states
+        hidden_states, residual = _add_norm(self.norm1, hidden_states, residual)
+        return self.mlp(hidden_states), residual
 
 
 @dataclass(frozen=True)
@@ -702,9 +713,11 @@ class MoonViT3dEncoder(nn.Module):
         cu_seqlens = attention.cu_seqlens
         rope_freqs_cis = forward_metadata.rope_freqs_cis
 
+        residual = None
         for block in self.blocks:
-            hidden_states = block(
+            hidden_states, residual = block(
                 hidden_states,
+                residual,
                 cu_seqlens,
                 forward_metadata.segment_bounds,
                 rope_freqs_cis,
@@ -713,7 +726,7 @@ class MoonViT3dEncoder(nn.Module):
                 forward_metadata.selected_attention_backend,
             )
 
-        return self.final_layernorm(hidden_states)
+        return _add_norm(self.final_layernorm, hidden_states, residual)[0]
 
 
 class KimiK3VisionTower(nn.Module):
