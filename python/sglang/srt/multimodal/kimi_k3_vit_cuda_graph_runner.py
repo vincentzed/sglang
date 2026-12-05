@@ -111,9 +111,15 @@ class KimiK3ViTCudaGraphRunner:
 
         backend = self.tower.encoder.attention_backend
         if backend == "auto":
-            # Auto resolves to SDPA where FA4 is unavailable, and SDPA reads
-            # Python segment bounds, which a shared bucket cannot rewrite.
-            return _is_fa4_available()
+            # Auto resolves to SDPA off SM103 or where FA4 is unavailable, and
+            # SDPA reads Python segment bounds, which a shared bucket cannot
+            # rewrite. Mirror both gates here so capture never bakes them.
+            device = self.tower.device
+            return (
+                device.type == "cuda"
+                and torch.cuda.get_device_capability(device) == (10, 3)
+                and _is_fa4_available()
+            )
         return backend in ("triton_attn", "fa4")
 
     def _bucket_for(self, tokens: int) -> int | None:
