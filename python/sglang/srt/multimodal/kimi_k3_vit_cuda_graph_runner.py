@@ -177,7 +177,7 @@ class KimiK3ViTCudaGraphRunner:
             device=device,
         )
         cu_seqlens = torch.zeros(slots + 1, dtype=torch.int32, device=device)
-        cu_seqlens[1] = bucket
+        cu_seqlens[1:] = bucket
         seq_lens = torch.zeros(slots, dtype=torch.int32, device=device)
         seq_lens[0] = bucket
         attention = VisionAttentionMetadata(

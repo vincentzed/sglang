@@ -69,7 +69,7 @@ class DeepseekV41ViTCudaGraphRunner:
                 cu_seqlens = torch.zeros(
                     self.max_images + 2, dtype=torch.int32, device=weight.device
                 )
-                cu_seqlens[1] = bucket
+                cu_seqlens[1:] = bucket
                 metadata = prepare_vision_attention_metadata(
                     cu_seqlens, weight.device, max_seqlen=bucket
                 )
