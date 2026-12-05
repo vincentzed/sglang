@@ -162,6 +162,13 @@ class ViT(nn.Module):
     def attention_backend(self) -> str:
         return self.blocks[0].attn.qkv_backend_name
 
+    @property
+    def max_pack_patches(self) -> int | None:
+        """Largest patch count a captured graph replays; None without graphs."""
+        if self.cuda_graph_runner is None:
+            return None
+        return max(self.cuda_graph_runner.graphs, default=None)
+
     def forward(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         assert patches.shape[0] == n_h * n_w
         return self.forward_packed(patches, grids=[(n_h, n_w)])
@@ -253,16 +260,31 @@ def encode_images(
     patches: list[torch.Tensor],
     grids: list[tuple[int, int]],
 ) -> list[torch.Tensor]:
-    """Aligner rows per image; packed passes may differ from per-image by rounding."""
+    """Aligner rows per image; calls are split into passes of at most 8 images."""
     if vision.attention_backend not in _PACKED_ATTENTION_BACKENDS:
         return [
             aligner(vision(p, n_h, n_w), n_h, n_w)
             for p, (n_h, n_w) in zip(patches, grids, strict=True)
         ]
+    # A pass above the largest captured bucket replays eagerly, which is far
+    # slower, so split on the bucket's patch count as well as the image count.
+    max_pack = vision.max_pack_patches
     features = []
-    for start in range(0, len(grids), _MAX_IMAGES_PER_PASS):
-        chunk = grids[start : start + _MAX_IMAGES_PER_PASS]
-        chunk_patches = torch.cat(patches[start : start + _MAX_IMAGES_PER_PASS])
-        hidden = vision.forward_packed(chunk_patches, grids=chunk)
+    start = 0
+    while start < len(grids):
+        stop, tokens = start, 0
+        while stop < len(grids) and stop - start < _MAX_IMAGES_PER_PASS:
+            patches_here = grids[stop][0] * grids[stop][1]
+            if (
+                max_pack is not None
+                and stop > start
+                and tokens + patches_here > max_pack
+            ):
+                break
+            tokens += patches_here
+            stop += 1
+        chunk = grids[start:stop]
+        hidden = vision.forward_packed(torch.cat(patches[start:stop]), grids=chunk)
         features.extend(aligner.forward_packed(hidden, grids=chunk))
+        start = stop
     return features

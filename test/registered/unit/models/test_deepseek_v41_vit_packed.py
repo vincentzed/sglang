@@ -78,3 +78,63 @@ def test_packed_images_match_per_image_encoding(monkeypatch, request):
     assert [t.shape for t in packed] == [t.shape for t in per_image]
     for got, want in zip(packed, per_image):
         torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
+
+
+def test_encode_images_chunks_by_patch_budget(monkeypatch, request):
+    """A pass stays within the largest captured bucket; an image larger than the
+    whole budget still gets a pass of its own rather than an empty one."""
+    override = get_context().override_server_args(mm_attention_backend="sdpa")
+    override.install()
+    request.addfinalizer(override.restore)
+    monkeypatch.setitem(vision.QKV_BACKEND_IMPL, "sdpa", _VarlenSdpa)
+    monkeypatch.setattr(
+        deepseek_v41_vit, "_PACKED_ATTENTION_BACKENDS", frozenset({"sdpa"})
+    )
+
+    args = SimpleNamespace(
+        vision_dim=32,
+        vision_n_heads=2,
+        vision_patch_size=2,
+        vision_inter_dim=16,
+        vision_n_layers=2,
+        vision_rope_theta=10000.0,
+        vision_downsample_ratio=2,
+        dim=24,
+    )
+    torch.manual_seed(0)
+    grids = [(3, 5), (4, 4), (1, 2)]
+    patches = [torch.randn(h * w, 3, 2, 2) for h, w in grids]
+
+    with (
+        torch.no_grad(),
+        get_parallel().override(
+            tp_size=1, tp_rank=0, tp_group=None, attn_tp_size=1, attn_tp_rank=0
+        ),
+    ):
+        vit, aligner = ViT(args).float(), Aligner(args).float()
+        for param in [*vit.parameters(), *aligner.parameters()]:
+            param.normal_(std=0.1)
+        # The graph runner declines every replay, so passes run eagerly but
+        # still carry the bucket sizes that cap their patch count.
+        vit.cuda_graph_runner = SimpleNamespace(graphs={20: None}, run=lambda *a: None)
+        packed_forward = vit.forward_packed
+        per_image = [aligner(vit(p, h, w), h, w) for p, (h, w) in zip(patches, grids)]
+        passes = []
+
+        def spy(pass_patches, *, grids):
+            passes.append(list(grids))
+            return packed_forward(pass_patches, grids=grids)
+
+        monkeypatch.setattr(vit, "forward_packed", spy)
+        packed = encode_images(
+            vision=vit, aligner=aligner, patches=patches, grids=grids
+        )
+        assert passes == [[(3, 5)], [(4, 4), (1, 2)]]
+
+        vit.cuda_graph_runner = SimpleNamespace(graphs={10: None}, run=lambda *a: None)
+        passes.clear()
+        encode_images(vision=vit, aligner=aligner, patches=patches, grids=grids)
+        assert passes == [[(3, 5)], [(4, 4)], [(1, 2)]]
+
+    for got, want in zip(packed, per_image):
+        torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-5)
