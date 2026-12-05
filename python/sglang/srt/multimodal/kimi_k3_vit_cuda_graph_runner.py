@@ -95,7 +95,6 @@ class KimiK3ViTCudaGraphRunner:
         self.failed_buckets: set[tuple[int, int]] = set()
         self._graph_memory_pool: Any = None
         self._capacity_logged = False
-        self._max_seqlen_logged = False
         self._unsupported_logged = False
         logger.info(
             "Kimi-K3 ViT CUDA graph: buckets=%s capacity=%d min_hits=%d max_seqlen=%s",

@@ -195,5 +195,19 @@ def test_graph_matches_eager_at_kimi_k3_shapes() -> None:
     _assert_equivalent(actual, expected, rtol=0.2, atol=0.2)
 
 
+def test_graphs_stay_off_when_auto_resolves_to_sdpa(monkeypatch) -> None:
+    # SDPA reads Python segment bounds that capture bakes and replay cannot
+    # rewrite, so auto must only enable graphs where the resolver picks FA4.
+    tower = SimpleNamespace(
+        encoder=SimpleNamespace(attention_backend="auto"), device=torch.device("cuda")
+    )
+    runner = KimiK3ViTCudaGraphRunner(tower, capacity=4, min_hits=1, max_seqlen=6144)
+    monkeypatch.setattr("sglang.srt.models.kimi_k3_vl._is_fa4_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
+    assert not runner.enabled
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
+    assert runner.enabled
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
