@@ -62,9 +62,13 @@ def test_vision_graph_matches_eager_and_preserves_cached_outputs(backend) -> Non
         torch.testing.assert_close(actual, reference, rtol=0.01, atol=0.01)
 
     with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CPU]
+        activities=[
+            torch.profiler.ProfilerActivity.CPU,
+            torch.profiler.ProfilerActivity.CUDA,
+        ]
     ) as profile:
         vit(patches[0], *grids[0])
+        torch.cuda.synchronize()
     events = {event.key: event.count for event in profile.key_averages()}
     assert events["cudaGraphLaunch"] == 1
     assert "aten::linear" not in events
