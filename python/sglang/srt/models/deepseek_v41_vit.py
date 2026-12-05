@@ -51,10 +51,9 @@ class PatchEmbed(nn.Module):
         return self.proj(x.flatten(1))
 
 
-def apply_vision_rotary(q, k, position_embeddings, x_shape):
-    # The reference pairs the two halves of each head, with FP32 arithmetic.
-    cos, sin = position_embeddings
-    if (
+def _fused_rope_supported(q, k, cos, sin) -> bool:
+    # The fused kernel assumes 64-wide heads and [tokens, 1, 32] fp32 tables.
+    return (
         q.is_cuda
         and torch.version.hip is None
         and q.ndim == k.ndim == 3
@@ -71,7 +70,13 @@ def apply_vision_rotary(q, k, position_embeddings, x_shape):
         and cos.is_contiguous()
         and sin.is_contiguous()
         and cos.shape == sin.shape == (q.shape[0], 1, 32)
-    ):
+    )
+
+
+def apply_vision_rotary(q, k, position_embeddings, x_shape):
+    # The reference pairs the two halves of each head, with FP32 arithmetic.
+    cos, sin = position_embeddings
+    if _fused_rope_supported(q, k, cos, sin):
         from sglang.srt.models.dsv41_vision_rope import apply_fused_vision_rope
 
         return apply_fused_vision_rope(q, k, cos, sin)
