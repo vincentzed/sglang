@@ -343,9 +343,10 @@ class KimiK3ViTCudaGraphRunner:
         max_bucket = self.buckets[-1]
         outputs = []
         start = 0
+        first = 0
         chunk: list[GridTHW] = []
         chunk_tokens = 0
-        for grid in grids:
+        for index, grid in enumerate(grids):
             tokens = grid[0] * grid[1] * grid[2]
             if chunk and (
                 len(chunk) >= _MAX_IMAGES_PER_GRAPH
@@ -354,11 +355,12 @@ class KimiK3ViTCudaGraphRunner:
                 outputs.append(
                     self._run_chunk(
                         pixel_values[start : start + chunk_tokens],
-                        grid_thws,
+                        grid_thws[first:index],
                         chunk,
                     )
                 )
                 start += chunk_tokens
+                first = index
                 chunk = []
                 chunk_tokens = 0
             chunk.append(grid)
@@ -366,7 +368,9 @@ class KimiK3ViTCudaGraphRunner:
         if chunk:
             outputs.append(
                 self._run_chunk(
-                    pixel_values[start : start + chunk_tokens], grid_thws, chunk
+                    pixel_values[start : start + chunk_tokens],
+                    grid_thws[first:],
+                    chunk,
                 )
             )
         if not outputs:
