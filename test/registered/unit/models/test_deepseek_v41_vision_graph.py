@@ -92,18 +92,16 @@ def test_vision_graph_startup(overrides, device, draft, backend, captures):
     from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
         maybe_capture_vision_encoder_graphs,
     )
+    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 
     vision = Mock(spec=ViT)
     vision.cuda_graph_runner = None
     vision.blocks = [SimpleNamespace(attn=SimpleNamespace(qkv_backend_name=backend))]
-    runner = SimpleNamespace(
-        device=device,
-        is_draft_worker=draft,
-        model=SimpleNamespace(
-            vision=vision,
-            config=SimpleNamespace(vision_max_n_token=2304, vision_downsample_ratio=2),
-        ),
-    )
+    # The hook narrows to the DeepSeek-V4 model class before touching `vision`.
+    model = Mock(spec=DeepseekV4ForCausalLM)
+    model.vision = vision
+    model.config = SimpleNamespace(vision_max_n_token=2304, vision_downsample_ratio=2)
+    runner = SimpleNamespace(device=device, is_draft_worker=draft, model=model)
     with get_context().override_server_args(
         vision_cuda_graph_sizes=[64, 128], **overrides
     ):
