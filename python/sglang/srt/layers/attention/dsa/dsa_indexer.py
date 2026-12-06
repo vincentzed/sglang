@@ -825,7 +825,78 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _norm_q_lora(self, q_lora: torch.Tensor) -> torch.Tensor:
         return q_lora if self.q_input_norm is None else self.q_input_norm(q_lora)
 
+    def _can_fuse_q_input_norm_fp8(self, q_lora: torch.Tensor) -> bool:
+        if (
+            self.q_input_norm is None
+            or not _is_cuda
+            or not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            or q_lora.ndim != 2
+            or q_lora.dtype != torch.bfloat16
+            or not q_lora.is_cuda
+            or q_lora.shape[1] % 128 != 0
+            or torch.compiler.is_compiling()
+        ):
+            return False
+        from functools import partial
+
+        from sglang.srt.layers.layernorm import LayerNorm
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+        from sglang.srt.layers.quantization.fp8_utils import (
+            _deepgemm_block_fp8_supported,
+            deepgemm_w8a8_block_fp8_linear_with_fallback,
+        )
+
+        if not isinstance(self.q_input_norm, LayerNorm):
+            return False
+        method = getattr(self.wq_b, "quant_method", None)
+        weight_scale = getattr(
+            self.wq_b, "weight_scale_inv", getattr(self.wq_b, "weight_scale", None)
+        )
+        if not (
+            type(method) is Fp8LinearMethod
+            and method.weight_block_size == [128, 128]
+            and method.quant_config.activation_scheme == "dynamic"
+            and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
+            and self.wq_b.bias is None
+            and weight_scale is not None
+        ):
+            return False
+        backend = method.w8a8_block_fp8_linear
+        if isinstance(backend, partial):
+            backend = backend.func
+        return (
+            backend is deepgemm_w8a8_block_fp8_linear_with_fallback
+            and _deepgemm_block_fp8_supported(
+                self.wq_b.weight.shape, method.weight_block_size, torch.bfloat16
+            )
+        )
+
     def _project_q(self, q_lora: torch.Tensor) -> torch.Tensor:
+        if self._can_fuse_q_input_norm_fp8(q_lora):
+            from sglang.kernels.ops.quantization.layernorm_fp8_quant import (
+                fused_layernorm_fp8_quant_ue8m0,
+            )
+            from sglang.srt.layers.quantization.fp8_utils import (
+                deepgemm_w8a8_block_fp8_linear_with_fallback,
+            )
+
+            norm = self.q_input_norm
+            q_fp8, x_scale = fused_layernorm_fp8_quant_ue8m0(
+                q_lora,
+                norm.weight if norm.elementwise_affine else None,
+                norm.bias if norm.use_bias else None,
+                norm.variance_epsilon,
+            )
+            weight_scale = getattr(
+                self.wq_b, "weight_scale_inv", getattr(self.wq_b, "weight_scale", None)
+            )
+            return deepgemm_w8a8_block_fp8_linear_with_fallback(
+                q_fp8,
+                self.wq_b.weight,
+                [128, 128],
+                weight_scale,
+                input_scale=x_scale,
+            )
         return self.wq_b(self._norm_q_lora(q_lora))[0]
 
     def _fused_k_weights(
