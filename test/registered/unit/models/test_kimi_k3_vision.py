@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
+from sglang.kernels import KernelBackend, get_fused_op_backend, set_fused_op_backend
 from sglang.srt.layers.attention.vision import (
     prepare_flashinfer_cudnn_vision_attention_metadata,
 )
@@ -13,6 +13,15 @@ from sglang.srt.models.kimi_k3_vl import (
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+
+@pytest.fixture(autouse=True)
+def _native_fused_ops():
+    # These cases run on CPU; the fused kernels are CUDA-only.
+    previous = get_fused_op_backend()
+    set_fused_op_backend(KernelBackend.TORCH)
+    yield
+    set_fused_op_backend(previous)
 
 
 def test_kimi_k3_sdpa_reuses_prepared_segment_bounds():
