@@ -505,9 +505,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Prefill extends with at least this many rows split the indexer (logits and
         # top-k) across the attention-TP ranks; None never splits.
         self.tp_split_min_rows: Optional[int] = None
-        # Decode / verify paged batches with at least this many requests split
-        # indexer logits and top-k across attention-TP ranks; None never splits.
-        self.tp_split_paged_min_batch: Optional[int] = None
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -1849,35 +1846,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_fp8, kv_cache_fp8, weights, metadata, max_seq_len, block_kv
             )
 
-        if self._tp_split_paged_rows(
-            forward_batch,
-            metadata,
-            dcp_size=dcp_size,
-            use_cute_dsl=use_cute_dsl,
-            use_dg_native=use_dg_native,
-            q_offset=q_offset,
-            B=B,
-            next_n=next_n,
-            seqlens_32=seqlens_32,
-            block_tables=block_tables,
-        ):
-            return self._get_topk_paged_tp_split(
-                _chunked_fp8_paged_mqa_logits,
-                q_fp8=q_fp8,
-                kv_cache_fp8=kv_cache_fp8,
-                weights=weights,
-                seqlens_32=seqlens_32,
-                seqlens_32_2d=seqlens_32_2d,
-                block_tables=block_tables,
-                metadata=metadata,
-                max_seq_len=max_seq_len,
-                blocksize=blocksize,
-                q_offset=q_offset,
-                B=B,
-                next_n=next_n,
-                use_dg_native=use_dg_native,
-            )
-
         # verify_shares_index_k's 64-key pages imply AITER's preshuffled layout
         if _use_aiter_gfx95 and dsa_indexer_hip.verify_shares_index_k(
             forward_batch, q_fp8, block_tables, page_size, q_offset, B, next_n, dcp_size
@@ -2085,157 +2053,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         dcp_all_gather_rows_(topk, per, slot)
         return topk[:rows]
-
-    def _tp_split_paged_rows(
-        self,
-        forward_batch: ForwardBatch,
-        metadata: BaseIndexerMetadata,
-        *,
-        dcp_size: int,
-        use_cute_dsl: bool,
-        use_dg_native: bool,
-        q_offset: int,
-        B: int,
-        next_n: int,
-        seqlens_32: torch.Tensor,
-        block_tables: torch.Tensor,
-    ) -> bool:
-        """Whether CUDA paged (decode / verify) requests can be scored 1/TP per rank."""
-        if (
-            not _is_cuda
-            or self.tp_split_paged_min_batch is None
-            or dcp_size != 1
-            or use_cute_dsl
-            or self.dsa_enable_prefill_cp
-            or is_cp_active(forward_batch)
-        ):
-            return False
-        mode = forward_batch.forward_mode
-        if not (mode.is_decode() or mode.is_target_verify()):
-            return False
-        group = get_parallel().attn_tp_group
-        tp = group.world_size
-        if tp <= 1 or B < max(tp, self.tp_split_paged_min_batch) or q_offset <= 0:
-            return False
-        if use_dg_native and q_offset != B * next_n:
-            return False
-        if not use_dg_native and q_offset < tp:
-            return False
-        from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
-            TopkTransformMethod,
-        )
-
-        return (
-            envs.SGLANG_DSA_FUSE_TOPK.get()
-            and not metadata.force_unfused_topk
-            and metadata.topk_backend.should_use_topk_v2()
-            and metadata.topk_transform_method == TopkTransformMethod.PAGED
-            and 0 < self.index_topk <= 2048
-            and metadata.attn_metadata.real_page_table.shape[0] >= q_offset
-            and seqlens_32.shape[0] >= q_offset
-            and block_tables.shape[0] >= q_offset
-        )
-
-    def _get_topk_paged_tp_split(
-        self,
-        chunked_fp8_paged_mqa_logits_fn,
-        *,
-        q_fp8: torch.Tensor,
-        kv_cache_fp8: torch.Tensor,
-        weights: torch.Tensor,
-        seqlens_32: torch.Tensor,
-        seqlens_32_2d: torch.Tensor,
-        block_tables: torch.Tensor,
-        metadata: BaseIndexerMetadata,
-        max_seq_len: int,
-        blocksize: int,
-        q_offset: int,
-        B: int,
-        next_n: int,
-        use_dg_native: bool,
-    ) -> torch.Tensor:
-        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_packed_v2
-
-        group = get_parallel().attn_tp_group
-        tp = group.world_size
-        rank = group.rank_in_group
-        if use_dg_native:
-            per_b = (B + tp - 1) // tp
-            b_lo = min(rank * per_b, B)
-            b_hi = min(b_lo + per_b, B)
-            r_lo, r_hi = b_lo * next_n, b_hi * next_n
-            per_rows = per_b * next_n
-        else:
-            per_rows = (q_offset + tp - 1) // tp
-            r_lo = min(rank * per_rows, q_offset)
-            r_hi = min(r_lo + per_rows, q_offset)
-            b_lo, b_hi = r_lo, r_hi
-
-        local_rows = r_hi - r_lo
-        local_topk = torch.full(
-            (per_rows, self.index_topk),
-            -1,
-            dtype=torch.int32,
-            device=q_fp8.device,
-        )
-        if local_rows > 0:
-            if use_dg_native:
-                ctx_slice = seqlens_32_2d[b_lo:b_hi]
-                sched_slice = resolve_paged_mqa_logits_metadata_fn()(
-                    ctx_slice, blocksize, self.sm_count
-                )
-                logits = deepgemm_paged_mqa_logits_native(
-                    chunked_fp8_paged_mqa_logits_fn,
-                    q_fp8[r_lo:r_hi],
-                    kv_cache_fp8,
-                    weights[r_lo:r_hi],
-                    ctx_slice,
-                    block_tables[r_lo:r_hi],
-                    sched_slice,
-                    max_seq_len,
-                    q_offset=local_rows,
-                    B=b_hi - b_lo,
-                    next_n=next_n,
-                )
-            else:
-                ctx_slice = seqlens_32_2d[r_lo:r_hi]
-                sched_slice = resolve_paged_mqa_logits_metadata_fn()(
-                    ctx_slice, blocksize, self.sm_count
-                )
-                logits = deepgemm_paged_mqa_logits_split(
-                    chunked_fp8_paged_mqa_logits_fn,
-                    q_fp8[r_lo:r_hi],
-                    kv_cache_fp8,
-                    weights[r_lo:r_hi],
-                    ctx_slice,
-                    block_tables[r_lo:r_hi],
-                    sched_slice,
-                    max_seq_len,
-                    q_offset=local_rows,
-                )
-            lengths = seqlens_32[r_lo:r_hi]
-            self._mask_init_and_local_tokens(logits, lengths)
-            row_starts = torch.zeros(local_rows, dtype=torch.int32, device=q_fp8.device)
-            topk_transform_packed_v2(
-                logits,
-                lengths,
-                metadata.attn_metadata.real_page_table[r_lo:r_hi],
-                local_topk[:local_rows],
-                metadata.attn_metadata.page_size,
-                row_starts=row_starts,
-            )
-        gathered = group.all_gather(local_topk, dim=0)
-        topk_result = gathered[:q_offset]
-        if q_offset < q_fp8.shape[0]:
-            pad_len = q_fp8.shape[0] - q_offset
-            padding = torch.full(
-                (pad_len, topk_result.shape[1]),
-                -1,
-                dtype=topk_result.dtype,
-                device=topk_result.device,
-            )
-            topk_result = torch.cat([topk_result, padding], dim=0)
-        return topk_result
 
     def _get_mqa_logits_budget_bytes(self, device_index: int) -> int:
         cached_budget = self._mqa_logits_budget_bytes.get(device_index)

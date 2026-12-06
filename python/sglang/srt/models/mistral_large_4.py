@@ -117,7 +117,6 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
                 self.hidden_size, eps=config.indexer_norm_eps
             )
             self.indexer.tp_split_min_rows = 64 if is_gfx95_supported() else 1024
-            self.indexer.tp_split_paged_min_batch = 4
             if (
                 not envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.is_set()
                 and envs.SGLANG_DSA_FUSE_TOPK.get()
