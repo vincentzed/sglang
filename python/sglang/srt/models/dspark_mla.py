@@ -13,11 +13,14 @@ from torch import nn
 from sglang.kernels.ops.activation.softcap import softcap_inplace_logits
 from sglang.kernels.ops.speculative.inkling2_mtp import rnn_gates
 from sglang.srt.configs.model_config import compute_mla_mscale_scaling
+from sglang.srt.distributed.communication_op import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
     recommended_max_tokens,
 )
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
     attn_tp_allreduce_add_rmsnorm,
@@ -32,6 +35,11 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.quantization.fp8_utils import (
+    deepgemm_w8a8_block_fp8_linear_with_fallback,
+    quant_weight_ue8m0,
+    transform_scale_ue8m0,
+)
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -44,6 +52,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import (
     DFlashDecoderLayer,
     DFlashDraftModel,
+    DFlashMLP,
     _get_dflash_layer_attention_params,
 )
 from sglang.srt.models.dspark import (
@@ -53,7 +62,46 @@ from sglang.srt.models.dspark import (
     RNNHead,
     VanillaMarkov,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+
+
+def _dspark_draft_fp8_available() -> bool:
+    return (
+        envs.SGLANG_DSPARK_DRAFT_FP8.get()
+        and get_platform().is_sm100
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    )
+
+
+class _Fp8BlockDraftWeight:
+    """Load-time [128, 128] UE8M0 block-FP8 copy of a BF16 drafter projection."""
+
+    __slots__ = ("weight", "scale")
+
+    def __init__(self, weight: torch.Tensor, scale: torch.Tensor) -> None:
+        self.weight = weight
+        self.scale = scale
+
+    @classmethod
+    def maybe_pack(cls, weight: torch.Tensor) -> Optional["_Fp8BlockDraftWeight"]:
+        if (
+            not _dspark_draft_fp8_available()
+            or weight.ndim != 2
+            or not weight.is_cuda
+            or weight.dtype != torch.bfloat16
+            or weight.shape[0] % 64 != 0
+            or weight.shape[1] % 128 != 0
+        ):
+            return None
+        qweight, scale = quant_weight_ue8m0(weight.detach().contiguous(), [128, 128])
+        scale = transform_scale_ue8m0(scale, mn=qweight.shape[-2], block_mn=128)
+        return cls(qweight, scale)
+
+    def linear(self, x: torch.Tensor) -> torch.Tensor:
+        return deepgemm_w8a8_block_fp8_linear_with_fallback(
+            x, self.weight, [128, 128], self.scale
+        )
 
 
 class MistralDSparkMLAAttention(nn.Module):
@@ -83,6 +131,8 @@ class MistralDSparkMLAAttention(nn.Module):
         self.head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
         self.q_size = self.num_heads * self.head_dim
         self._q_kv_a_weight: Optional[torch.Tensor] = None
+        self._q_kv_a_fp8: Optional[_Fp8BlockDraftWeight] = None
+        self._o_proj_fp8: Optional[_Fp8BlockDraftWeight] = None
         if self.v_head_dim > self.head_dim:
             raise ValueError(
                 f"MLA DSpark draft caches V in the K head dim {self.head_dim}; "
@@ -231,13 +281,32 @@ class MistralDSparkMLAAttention(nn.Module):
         latent_pe, _ = self.kv_a_proj_with_mqa(hidden_states)
         return self.context_kv_from_latent_pe(positions, latent_pe)
 
+    def build_fp8_weight_copies(self) -> None:
+        self._q_kv_a_fp8 = (
+            _Fp8BlockDraftWeight.maybe_pack(self._q_kv_a_weight)
+            if self._q_kv_a_weight is not None
+            else None
+        )
+        self._o_proj_fp8 = (
+            _Fp8BlockDraftWeight.maybe_pack(self.o_proj.weight)
+            if isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+            and self.o_proj.bias is None
+            else None
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if self._q_kv_a_weight is not None:
+        if self._q_kv_a_fp8 is not None and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
+            q_kv_a = self._q_kv_a_fp8.linear(hidden_states)
+            q_flat, latent_pe = q_kv_a.split(
+                [self.q_size, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
+            )
+            q = q_flat.view(-1, self.num_heads, self.head_dim)
+        elif self._q_kv_a_weight is not None:
             q_kv_a = F.linear(hidden_states, self._q_kv_a_weight)
             q_flat, latent_pe = q_kv_a.split(
                 [self.q_size, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
@@ -256,9 +325,17 @@ class MistralDSparkMLAAttention(nn.Module):
             attn_output = attn_output.view(-1, self.num_heads, self.head_dim)[
                 ..., : self.v_head_dim
             ]
-        output, _ = self.o_proj(
-            attn_output.reshape(-1, self.num_heads * self.v_head_dim)
-        )
+        attn_flat = attn_output.reshape(-1, self.num_heads * self.v_head_dim)
+        if (
+            self._o_proj_fp8 is not None
+            and attn_flat.is_cuda
+            and attn_flat.dtype == torch.bfloat16
+        ):
+            output = self._o_proj_fp8.linear(attn_flat)
+            if self.o_proj.reduce_results and self.o_proj.tp_size > 1:
+                output = get_parallel().attn_tp_group.all_reduce(output)
+            return output
+        output, _ = self.o_proj(attn_flat)
         return output
 
 
@@ -348,6 +425,7 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         self._stacked_kv_a_weight: Optional[torch.Tensor] = None
+        self._stacked_kv_a_fp8: Optional[_Fp8BlockDraftWeight] = None
         self._stacked_kv_a_width: int = 0
 
     def _build_stacked_kv_a_weight(self) -> None:
@@ -419,9 +497,16 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
             else self.project_target_hidden(target_hidden)
         )
         stacked_w = self._stacked_kv_a_weight
-        latent_pe_all = (
-            F.linear(ctx_hidden, stacked_w) if stacked_w is not None else None
-        )
+        if (
+            self._stacked_kv_a_fp8 is not None
+            and ctx_hidden.is_cuda
+            and ctx_hidden.dtype == torch.bfloat16
+        ):
+            latent_pe_all = self._stacked_kv_a_fp8.linear(ctx_hidden)
+        else:
+            latent_pe_all = (
+                F.linear(ctx_hidden, stacked_w) if stacked_w is not None else None
+            )
         kv_a_width = self._stacked_kv_a_width
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
@@ -538,12 +623,70 @@ def _plain_yarn_rope(config) -> DeepseekScalingRotaryEmbedding:
     )
 
 
+class _MistralLarge4DSparkMLP(DFlashMLP):
+    def __init__(self, config, quant_config=None, prefix: str = "") -> None:
+        super().__init__(config, quant_config=quant_config, prefix=prefix)
+        self._gate_up_fp8: Optional[_Fp8BlockDraftWeight] = None
+        self._down_proj_fp8: Optional[_Fp8BlockDraftWeight] = None
+
+    def build_fp8_weight_copies(self) -> None:
+        self._gate_up_fp8 = (
+            _Fp8BlockDraftWeight.maybe_pack(self.gate_up_proj.weight)
+            if isinstance(self.gate_up_proj.quant_method, UnquantizedLinearMethod)
+            and self.gate_up_proj.bias is None
+            else None
+        )
+        self._down_proj_fp8 = (
+            _Fp8BlockDraftWeight.maybe_pack(self.down_proj.weight)
+            if isinstance(self.down_proj.quant_method, UnquantizedLinearMethod)
+            and self.down_proj.bias is None
+            else None
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self._gate_up_fp8 is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+        ):
+            gate_up = self._gate_up_fp8.linear(x)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+        x = self.act_fn(gate_up)
+        if (
+            self._down_proj_fp8 is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+        ):
+            out = self._down_proj_fp8.linear(x)
+            if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
+        x, _ = self.down_proj(x)
+        return x
+
+
 class _MistralLarge4DSparkMLAAttention(MistralDSparkMLAAttention):
     build_rotary_emb = False
 
 
 class _MistralLarge4DSparkMLADecoderLayer(MistralDSparkMLADecoderLayer):
     attention_cls = _MistralLarge4DSparkMLAAttention
+
+    def __init__(self, config, layer_id, attention_cls, *args, quant_config=None, prefix="", **kwargs):
+        super().__init__(
+            config,
+            layer_id,
+            attention_cls,
+            *args,
+            quant_config=quant_config,
+            prefix=prefix,
+            **kwargs,
+        )
+        mlp_prefix = f"{prefix}.mlp" if prefix else ""
+        self.mlp = _MistralLarge4DSparkMLP(
+            config=config, quant_config=quant_config, prefix=mlp_prefix
+        )
 
 
 class RNNHeadState(NamedTuple):
@@ -656,6 +799,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             and parallel.attn_cp_size == 1
             and parallel.tp_size > 1
         )
+        self._fc_fp8: Optional[_Fp8BlockDraftWeight] = None
         self._fc_gatherer: Optional[MultimemAllGatherer] = None
         if plain_tp and hidden_size % parallel.tp_size == 0:
             self.fc = ColumnParallelLinear(
@@ -700,6 +844,12 @@ class MistralLarge4DSparkModel(MLADSparkModel):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         if self._fc_gatherer is None:
+            if (
+                self._fc_fp8 is not None
+                and target_hidden.is_cuda
+                and target_hidden.dtype == torch.bfloat16
+            ):
+                return self.hidden_norm(self._fc_fp8.linear(target_hidden))
             return super().project_target_hidden(target_hidden)
         if (
             target_hidden.ndim != 2
@@ -710,7 +860,15 @@ class MistralLarge4DSparkModel(MLADSparkModel):
                 f"Expected shape [N, {self.fc.input_size}], "
                 f"but got shape={tuple(target_hidden.shape)}."
             )
-        return self.hidden_norm(self._fc_gatherer(self.fc(target_hidden)[0]))
+        if (
+            self._fc_fp8 is not None
+            and target_hidden.is_cuda
+            and target_hidden.dtype == torch.bfloat16
+        ):
+            fc_out = self._fc_fp8.linear(target_hidden)
+        else:
+            fc_out = self.fc(target_hidden)[0]
+        return self.hidden_norm(self._fc_gatherer(fc_out))
 
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
@@ -805,6 +963,26 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             (target, weight)
             for name, weight in weights
             if (target := mistral_large_4_dspark_weight_name(name)) is not None
+        )
+        self._build_fp8_draft_copies()
+
+    def _build_fp8_draft_copies(self) -> None:
+        if not _dspark_draft_fp8_available():
+            return
+        for layer in self.layers:
+            layer.self_attn.build_fp8_weight_copies()
+            if isinstance(layer.mlp, _MistralLarge4DSparkMLP):
+                layer.mlp.build_fp8_weight_copies()
+        self._stacked_kv_a_fp8 = (
+            _Fp8BlockDraftWeight.maybe_pack(self._stacked_kv_a_weight)
+            if self._stacked_kv_a_weight is not None
+            else None
+        )
+        self._fc_fp8 = (
+            _Fp8BlockDraftWeight.maybe_pack(self.fc.weight)
+            if isinstance(self.fc.quant_method, UnquantizedLinearMethod)
+            and self.fc.bias is None
+            else None
         )
 
 
