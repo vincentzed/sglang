@@ -221,12 +221,12 @@ class Learnable2DInterpPosEmbDividedFixed(nn.Module):
     ) -> torch.Tensor:
         return concat_or_single(
             [
-                self._position_embedding(t, h, w)
+                self.position_embedding_for_grid(t, h, w)
                 for t, h, w in _resolve_grid_thw_list(grid_thws, grid_thw_list)
             ]
         )
 
-    def _position_embedding(self, t: int, h: int, w: int) -> torch.Tensor:
+    def position_embedding_for_grid(self, t: int, h: int, w: int) -> torch.Tensor:
         # Interpolating 64x64 positions costs ~0.4 ms per image, and a serving
         # batch repeats the few sizes its images were resized to.
         key = (t, h, w)
@@ -348,6 +348,7 @@ class Rope2DPosEmbRepeated(nn.Module):
         self.max_height = max_height
         self.max_width = max_width
         self.theta_base = theta_base
+        self.register_buffer("freqs_cis", None, persistent=False)
         self._grid_cache: OrderedDict[Tuple[int, int, int], torch.Tensor] = (
             OrderedDict()
         )
@@ -369,10 +370,10 @@ class Rope2DPosEmbRepeated(nn.Module):
         return freqs_cis.reshape(self.max_height, self.max_width, -1)
 
     def _ensure_freqs_cis(self, device: torch.device) -> torch.Tensor:
-        if not hasattr(self, "freqs_cis"):
-            self.register_buffer(
-                "freqs_cis", self._precompute_freqs_cis(device), persistent=False
-            )
+        if self.freqs_cis is None:
+            self.freqs_cis = self._precompute_freqs_cis(device)
+        elif self.freqs_cis.device != device:
+            self.freqs_cis = self.freqs_cis.to(device)
         return self.freqs_cis
 
     def freqs_cis_for_grid(

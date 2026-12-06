@@ -101,7 +101,11 @@ class DeepseekV41ViTCudaGraphRunner:
         # The tail after the last image is one padding sequence; remaining
         # sequence slots are empty and read nothing.
         n = sum(lengths)
-        seq_lens_list = [*lengths, bucket - n, *([0] * (self.max_images - len(lengths)))]
+        seq_lens_list = [
+            *lengths,
+            bucket - n,
+            *([0] * (self.max_images - len(lengths))),
+        ]
         cu = [0]
         for length in seq_lens_list:
             cu.append(cu[-1] + length)

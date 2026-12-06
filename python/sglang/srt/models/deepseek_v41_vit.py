@@ -286,7 +286,9 @@ class Aligner(nn.Module):
             x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
         gh = (n_h + pad_h) // r
         gw = (n_w + pad_w) // r
-        return x.view(gh, r, gw, r, c).permute(0, 2, 4, 1, 3).reshape(gh * gw, c * r * r)
+        return (
+            x.view(gh, r, gw, r, c).permute(0, 2, 4, 1, 3).reshape(gh * gw, c * r * r)
+        )
 
 
 def encode_images(

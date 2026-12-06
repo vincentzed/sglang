@@ -253,7 +253,7 @@ class KimiK3ViTCudaGraphRunner:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         key = (bucket, slots, lengths)
         cached = self._seqlens_cache.get(key)
-        if cached is not None:
+        if cached is not None and cached[0].device == device:
             return cached
         # The tail after the last image is one padding sequence; remaining
         # sequence slots are empty and read nothing.
@@ -275,7 +275,6 @@ class KimiK3ViTCudaGraphRunner:
         self,
         entry: _CapturedVisionGraph,
         pixels: torch.Tensor,
-        grid_thws: torch.Tensor,
         grids: Sequence[GridTHW],
     ) -> torch.Tensor:
         tower = self.tower
@@ -294,7 +293,7 @@ class KimiK3ViTCudaGraphRunner:
         for t, h, w in grids:
             length = t * h * w
             entry.position_embeddings[offset : offset + length].copy_(
-                pos_emb._position_embedding(t, h, w)
+                pos_emb.position_embedding_for_grid(t, h, w)
             )
             entry.rope_freqs_cis[offset : offset + length].copy_(
                 rope_2d.freqs_cis_for_grid(t, h, w, device)
@@ -353,7 +352,7 @@ class KimiK3ViTCudaGraphRunner:
                     )
                     return self._run_eager(pixels, grid_thws, grids)
             self.graphs[key] = entry
-        return self._run_graph(entry, pixels, grid_thws, grids)
+        return self._run_graph(entry, pixels, grids)
 
     def run(
         self,
