@@ -1,6 +1,7 @@
 """Config-time override declarations for deepseek_v2."""
 
 import logging
+import os
 from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -156,6 +157,18 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                     logger.info(
                         "HYV4 MXFP8: defaulting MoE/FP8 GEMM backends to deep_gemm."
                     )
+
+    if (
+        model_arch == "MistralLarge4ForCausalLM"
+        and get_platform().is_blackwell
+        and cfg.tp_size > 1
+        and not cfg.enable_nccl_nvls
+        and "NCCL_NVLS_ENABLE" not in os.environ
+    ):
+        overrides["enable_nccl_nvls"] = True
+        logger.info(
+            "MistralLarge4 on Blackwell TP>1: enabling NCCL NVLS for prefill all-reduce."
+        )
 
     if is_deepseek_dsa(hf_config):  # DeepSeek 3.2/GLM 5
         if not dsa_supports_dense_attention(hf_config):
