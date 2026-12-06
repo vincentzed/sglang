@@ -113,6 +113,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
                 self.hidden_size, eps=config.indexer_norm_eps
             )
             self.indexer.tp_split_min_rows = 64 if is_gfx95_supported() else 1024
+            self.indexer.tp_split_paged_min_batch = 4
 
     def _build_nope_projections(
         self, *, quant_config: Optional[QuantizationConfig], prefix: str
