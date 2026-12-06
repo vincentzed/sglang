@@ -765,8 +765,15 @@ _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwe
 
 
 def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
-    dtype = resolving_view(server_args).speculative_dspark_lm_head_dtype
+    cfg = resolving_view(server_args)
+    dtype = cfg.speculative_dspark_lm_head_dtype
     if dtype is None:
+        if (
+            get_platform().is_blackwell
+            and model_config_of(server_args).hf_config.architectures[0]
+            == "MistralLarge4ForCausalLM"
+        ):
+            server_args.speculative_dspark_lm_head_dtype = "mxfp8"
         return
     probe = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
     if not getattr(get_platform(), probe):
