@@ -39,6 +39,7 @@ from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import get_device_sm, is_cuda
+from sglang.srt.utils.device import is_gfx95_supported
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
@@ -111,6 +112,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.indexer.q_input_norm = LayerNorm(
                 self.hidden_size, eps=config.indexer_norm_eps
             )
+            self.indexer.tp_split_min_rows = 64 if is_gfx95_supported() else 1024
 
     def _build_nope_projections(
         self, *, quant_config: Optional[QuantizationConfig], prefix: str
