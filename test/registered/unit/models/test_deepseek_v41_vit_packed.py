@@ -53,7 +53,7 @@ def test_packed_images_match_per_image_encoding(monkeypatch, request):
     request.addfinalizer(override.restore)
     monkeypatch.setitem(vision.QKV_BACKEND_IMPL, "sdpa", _VarlenSdpa)
     monkeypatch.setattr(
-        deepseek_v41_vit, "_PACKED_ATTENTION_BACKENDS", frozenset({"sdpa"})
+        deepseek_v41_vit, "PACKED_ATTENTION_BACKENDS", frozenset({"sdpa"})
     )
     monkeypatch.setattr(deepseek_v41_vit, "_MAX_IMAGES_PER_PASS", 2)
 
@@ -99,7 +99,7 @@ def test_encode_images_chunks_by_patch_budget(monkeypatch, request):
     request.addfinalizer(override.restore)
     monkeypatch.setitem(vision.QKV_BACKEND_IMPL, "sdpa", _VarlenSdpa)
     monkeypatch.setattr(
-        deepseek_v41_vit, "_PACKED_ATTENTION_BACKENDS", frozenset({"sdpa"})
+        deepseek_v41_vit, "PACKED_ATTENTION_BACKENDS", frozenset({"sdpa"})
     )
 
     args = SimpleNamespace(

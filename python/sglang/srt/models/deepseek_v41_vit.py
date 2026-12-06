@@ -21,6 +21,11 @@ if TYPE_CHECKING:
         DeepseekV41ViTCudaGraphRunner,
     )
 
+# Backends that split attention by forward_metadata.cu_seqlens; SDPA ignores it.
+PACKED_ATTENTION_BACKENDS = frozenset({"fa3", "fa4", "triton_attn"})
+# Bounds peak memory on many-image calls; small-image speedup levels off by 8.
+_MAX_IMAGES_PER_PASS = 8
+
 
 def _rms_norm(dim: int) -> RMSNorm:
     # The checkpoint stores these weights in bf16, and the fused kernel needs the
@@ -28,14 +33,25 @@ def _rms_norm(dim: int) -> RMSNorm:
     return RMSNorm(dim, eps=1e-6)
 
 
-@lru_cache(8)
-def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float):
+@lru_cache(16)
+def get_vision_cos_sin(
+    n_h: int,
+    n_w: int,
+    dim: int,
+    theta: float,
+    device: torch.device | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
     hpos = torch.arange(n_h).unsqueeze(1).expand(n_h, n_w)
     wpos = torch.arange(n_w).unsqueeze(0).expand(n_h, n_w)
     freqs = torch.stack([hpos, wpos], dim=-1).reshape(-1, 2, 1).float() * inv_freq
     freqs = freqs.flatten(1)
-    return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
+    cos = freqs.cos().unsqueeze(1)
+    sin = freqs.sin().unsqueeze(1)
+    if device is not None:
+        cos = cos.to(device).contiguous()
+        sin = sin.to(device).contiguous()
+    return cos, sin
 
 
 def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -137,12 +153,18 @@ class Block(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
+        residual: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
         metadata: VisionAttentionMetadata,
-    ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin, metadata)
-        return x + self.mlp(self.norm2(x))
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            x, residual = self.norm1(x), x
+        else:
+            x, residual = self.norm1(x, residual)
+        x = self.attn(x, cos, sin, metadata)
+        x, residual = self.norm2(x, residual)
+        return self.mlp(x), residual
 
 
 class ViT(nn.Module):
@@ -196,12 +218,15 @@ class ViT(nn.Module):
     def _prepare_attention(
         self, device: torch.device, grids: list[tuple[int, int]]
     ) -> tuple[torch.Tensor, torch.Tensor, VisionAttentionMetadata]:
-        cos_sin = [
-            get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
+        tables = [
+            get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta, device)
             for n_h, n_w in grids
         ]
-        cos = torch.cat([c for c, _ in cos_sin]).to(device)
-        sin = torch.cat([s for _, s in cos_sin]).to(device)
+        if len(tables) == 1:
+            cos, sin = tables[0]
+        else:
+            cos = torch.cat([c for c, _ in tables])
+            sin = torch.cat([s for _, s in tables])
         lengths = [n_h * n_w for n_h, n_w in grids]
         cu_seqlens = torch.zeros(len(lengths) + 1, dtype=torch.int32)
         cu_seqlens[1:] = torch.tensor(lengths, dtype=torch.int32).cumsum(0)
@@ -219,9 +244,12 @@ class ViT(nn.Module):
         metadata: VisionAttentionMetadata,
     ) -> torch.Tensor:
         x = self.patch_embed(patches)
+        residual: torch.Tensor | None = None
         for block in self.blocks:
-            x = block(x, cos, sin, metadata)
-        return self.norm(x)
+            x, residual = block(x, residual, cos, sin, metadata)
+        if residual is None:
+            return self.norm(x)
+        return self.norm(x, residual)[0]
 
 
 class Aligner(nn.Module):
@@ -244,22 +272,21 @@ class Aligner(nn.Module):
             self._merge(rows=image_rows, n_h=n_h, n_w=n_w)
             for image_rows, (n_h, n_w) in zip(rows, grids, strict=True)
         ]
-        out = self.w2(F.gelu(self.w1(torch.cat(merged))))
+        packed = merged[0] if len(merged) == 1 else torch.cat(merged)
+        out = self.w2(F.gelu(self.w1(packed)))
         return list(out.split([len(m) for m in merged]))
 
     def _merge(self, rows: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         r = self.downsample_ratio
-        x = rows.view(n_h, n_w, -1).permute(2, 0, 1)
-        x = F.pad(x, (0, -n_w % r, 0, -n_h % r))
-        return F.unfold(x.unsqueeze(0), r, stride=r).squeeze(0).transpose(0, 1)
-
-
-# Kernels that split attention by forward_metadata.cu_seqlens. SDPA ignores that
-# metadata, so packed images would attend across each other.
-_PACKED_ATTENTION_BACKENDS = frozenset({"fa3", "fa4", "triton_attn"})
-# Bounds peak memory on many-image calls; measured on H100,
-# small-image speedup levels off by 8 images per pass.
-_MAX_IMAGES_PER_PASS = 8
+        c = rows.shape[-1]
+        pad_h = -n_h % r
+        pad_w = -n_w % r
+        x = rows.view(n_h, n_w, c)
+        if pad_h or pad_w:
+            x = F.pad(x, (0, 0, 0, pad_w, 0, pad_h))
+        gh = (n_h + pad_h) // r
+        gw = (n_w + pad_w) // r
+        return x.view(gh, r, gw, r, c).permute(0, 2, 4, 1, 3).reshape(gh * gw, c * r * r)
 
 
 def encode_images(
@@ -269,7 +296,7 @@ def encode_images(
     grids: list[tuple[int, int]],
 ) -> list[torch.Tensor]:
     """Aligner rows per image; calls are split into passes of at most 8 images."""
-    if vision.attention_backend not in _PACKED_ATTENTION_BACKENDS:
+    if vision.attention_backend not in PACKED_ATTENTION_BACKENDS:
         return [
             aligner(vision(p, n_h, n_w), n_h, n_w)
             for p, (n_h, n_w) in zip(patches, grids, strict=True)
@@ -292,7 +319,10 @@ def encode_images(
             tokens += patches_here
             stop += 1
         chunk = grids[start:stop]
-        hidden = vision.forward_packed(torch.cat(patches[start:stop]), grids=chunk)
+        chunk_patches = (
+            patches[start] if stop - start == 1 else torch.cat(patches[start:stop])
+        )
+        hidden = vision.forward_packed(chunk_patches, grids=chunk)
         features.extend(aligner.forward_packed(hidden, grids=chunk))
         start = stop
     return features

@@ -215,7 +215,6 @@ from sglang.srt.models.deepseek_v41_vit import Aligner, ViT, encode_images
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
-    image_token_types,
     materialize_image_gpu,
 )
 from sglang.srt.runtime_context import (
@@ -5139,16 +5138,17 @@ class DeepseekV4ForCausalLM(
     ) -> torch.Tensor:
         device, dtype = self.image_start.device, self.image_start.dtype
         r = self.config.vision_downsample_ratio
-        types = image_token_types((n_vit_h + r - 1) // r, (n_vit_w + r - 1) // r).to(
-            device
-        )
+        h_out = (n_vit_h + r - 1) // r
+        w_out = (n_vit_w + r - 1) // r
+        hidden_size = self.config.hidden_size
         span = torch.empty(
-            (len(types), self.config.hidden_size), device=device, dtype=dtype
+            (h_out * (w_out + 1) + 2, hidden_size), device=device, dtype=dtype
         )
-        span[types == 0] = self.image_start
-        span[types == 1] = features.to(dtype)
-        span[types == 2] = self.image_newline
-        span[types == 3] = self.image_end
+        span[0] = self.image_start
+        body = span[1:-1].view(h_out, w_out + 1, hidden_size)
+        body[:, :w_out] = features.to(dtype).view(h_out, w_out, hidden_size)
+        body[:, w_out] = self.image_newline
+        span[-1] = self.image_end
         return span
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):

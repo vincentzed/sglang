@@ -96,6 +96,9 @@ class KimiK3ViTCudaGraphRunner:
         self._graph_memory_pool: Any = None
         self._capacity_logged = False
         self._unsupported_logged = False
+        self._seqlens_cache: dict[
+            tuple[int, int, tuple[int, ...]], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
         logger.info(
             "Kimi-K3 ViT CUDA graph: buckets=%s capacity=%d min_hits=%d max_seqlen=%s",
             self.buckets,
@@ -106,20 +109,17 @@ class KimiK3ViTCudaGraphRunner:
 
     @property
     def enabled(self) -> bool:
-        from sglang.srt.models.kimi_k3_vl import _is_fa4_available
+        from sglang.srt.models.kimi_k3_vl import _resolve_mm_attention_backend
 
-        backend = self.tower.encoder.attention_backend
-        if backend == "auto":
-            # Auto resolves to SDPA off SM103 or where FA4 is unavailable, and
-            # SDPA reads Python segment bounds, which a shared bucket cannot
-            # rewrite. Mirror both gates here so capture never bakes them.
-            device = self.tower.device
-            return (
-                device.type == "cuda"
-                and torch.cuda.get_device_capability(device) == (10, 3)
-                and _is_fa4_available()
-            )
-        return backend in ("triton_attn", "fa4")
+        # SDPA reads Python segment bounds that a shared bucket cannot rewrite.
+        resolved = _resolve_mm_attention_backend(
+            self.tower.encoder.attention_backend,
+            max_seqlen=1,
+            total_tokens=1,
+            device=self.tower.device,
+            cuda_graph=True,
+        )
+        return resolved in ("triton_attn", "fa4")
 
     def _bucket_for(self, tokens: int) -> int | None:
         return next((bucket for bucket in self.buckets if tokens <= bucket), None)
@@ -165,6 +165,7 @@ class KimiK3ViTCudaGraphRunner:
         device = weight.device
         patch = tower.patch_size
         hidden = weight.shape[0]
+        rope_dim = tower.encoder.rope_2d.dim
         pixels = torch.zeros(
             (bucket, 3, patch, patch), dtype=weight.dtype, device=device
         )
@@ -172,9 +173,10 @@ class KimiK3ViTCudaGraphRunner:
             (bucket, hidden), dtype=weight.dtype, device=device
         )
         rope_freqs_cis = torch.zeros(
-            (bucket, tower.encoder.rope_2d.dim // 2),
-            dtype=torch.complex64,
-            device=device,
+            (bucket, rope_dim // 2), dtype=torch.complex64, device=device
+        )
+        use_fused_rope = can_use_fused_qk_complex_rope(
+            dtype=weight.dtype, device=device, freqs_cis=rope_freqs_cis
         )
         cu_seqlens = torch.zeros(slots + 1, dtype=torch.int32, device=device)
         cu_seqlens[1:] = bucket
@@ -188,9 +190,7 @@ class KimiK3ViTCudaGraphRunner:
             segment_bounds=((0, bucket),),
             rope_freqs_cis=rope_freqs_cis,
             attention=attention,
-            use_fused_rope=can_use_fused_qk_complex_rope(
-                dtype=weight.dtype, device=device, freqs_cis=rope_freqs_cis
-            ),
+            use_fused_rope=use_fused_rope,
             selected_attention_backend=_resolve_mm_attention_backend(
                 tower.encoder.attention_backend,
                 max_seqlen=bucket,
@@ -244,6 +244,33 @@ class KimiK3ViTCudaGraphRunner:
         )
         return entry
 
+    def _get_device_seqlens(
+        self,
+        bucket: int,
+        slots: int,
+        lengths: tuple[int, ...],
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (bucket, slots, lengths)
+        cached = self._seqlens_cache.get(key)
+        if cached is not None:
+            return cached
+        # The tail after the last image is one padding sequence; remaining
+        # sequence slots are empty and read nothing.
+        n = sum(lengths)
+        seq_lens_list = [*lengths, bucket - n, *([0] * (slots - len(lengths) - 1))]
+        cu = [0]
+        for length in seq_lens_list:
+            cu.append(cu[-1] + length)
+        pair = (
+            torch.tensor(seq_lens_list, dtype=torch.int32, device=device),
+            torch.tensor(cu, dtype=torch.int32, device=device),
+        )
+        if len(self._seqlens_cache) >= 256:
+            self._seqlens_cache.clear()
+        self._seqlens_cache[key] = pair
+        return pair
+
     def _run_graph(
         self,
         entry: _CapturedVisionGraph,
@@ -254,34 +281,33 @@ class KimiK3ViTCudaGraphRunner:
         tower = self.tower
         n = pixels.shape[0]
         bucket = entry.pixels.shape[0]
-        entry.pixels[:n].copy_(pixels)
-        entry.pixels[n:].zero_()
-        entry.position_embeddings[:n].copy_(
-            tower.patch_embed.pos_emb.position_embeddings(
-                grid_thws, grid_thw_list=grids
-            )
-        )
-        entry.position_embeddings[n:].zero_()
-        entry.rope_freqs_cis[:n].copy_(
-            tower.encoder.rope_2d.get_freqs_cis(
-                grid_thws, device=entry.pixels.device, grid_thw_list=grids
-            )
-        )
-        lengths = [t * h * w for t, h, w in grids]
-        # The tail after the last image is one padding sequence; the remaining
-        # sequence slots are empty and read nothing.
-        slots = entry.attention.seq_lens.shape[0]
-        seq_lens = lengths + [bucket - n] + [0] * (slots - len(grids) - 1)
-        cu_seqlens = [0]
-        for length in seq_lens:
-            cu_seqlens.append(cu_seqlens[-1] + length)
         device = entry.pixels.device
-        entry.attention.seq_lens.copy_(
-            torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        entry.pixels[:n].copy_(pixels)
+        if n < bucket:
+            entry.pixels[n:].zero_()
+            entry.position_embeddings[n:].zero_()
+
+        pos_emb = tower.patch_embed.pos_emb
+        rope_2d = tower.encoder.rope_2d
+        lengths: list[int] = []
+        offset = 0
+        for t, h, w in grids:
+            length = t * h * w
+            entry.position_embeddings[offset : offset + length].copy_(
+                pos_emb._position_embedding(t, h, w)
+            )
+            entry.rope_freqs_cis[offset : offset + length].copy_(
+                rope_2d.freqs_cis_for_grid(t, h, w, device)
+            )
+            offset += length
+            lengths.append(length)
+
+        slots = entry.attention.seq_lens.shape[0]
+        seq_lens, cu_seqlens = self._get_device_seqlens(
+            bucket, slots, tuple(lengths), device
         )
-        entry.attention.cu_seqlens.copy_(
-            torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-        )
+        entry.attention.seq_lens.copy_(seq_lens)
+        entry.attention.cu_seqlens.copy_(cu_seqlens)
         with graph_pool_replay_scope():
             entry.graph.replay()
             # Hidden states outlive this call: the merger runs on them and the

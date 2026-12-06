@@ -450,12 +450,12 @@ def maybe_capture_vision_encoder_graphs(model_runner: ModelRunner) -> None:
     if not isinstance(model, DeepseekV4ForCausalLM) or model.vision is None:
         return
     vision = model.vision
-    from sglang.srt.models.deepseek_v41_vit import ViT
+    from sglang.srt.models.deepseek_v41_vit import PACKED_ATTENTION_BACKENDS, ViT
 
     if not isinstance(vision, ViT) or vision.cuda_graph_runner is not None:
         return
     if any(
-        block.attn.qkv_backend_name not in ("fa3", "fa4", "triton_attn")
+        block.attn.qkv_backend_name not in PACKED_ATTENTION_BACKENDS
         for block in vision.blocks
     ):
         logger.info("Skipping DeepSeek vision CUDA graphs for this attention backend")

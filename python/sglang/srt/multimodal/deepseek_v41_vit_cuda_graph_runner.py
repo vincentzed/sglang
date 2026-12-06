@@ -43,18 +43,24 @@ class DeepseekV41ViTCudaGraphRunner:
         *,
         max_images: int,
     ) -> None:
+        from sglang.srt.models.deepseek_v41_vit import PACKED_ATTENTION_BACKENDS
+
         assert not vit.training
         weight = vit.patch_embed.proj.weight
         assert weight.is_cuda
         assert num_patch_buckets and min(num_patch_buckets) > 0
         assert max_images > 0
         assert all(
-            block.attn.qkv_backend_name in ("fa3", "fa4", "triton_attn")
+            block.attn.qkv_backend_name in PACKED_ATTENTION_BACKENDS
             for block in vit.blocks
         ), "DeepSeek vision graphs require device-side sequence lengths"
         self.vit = vit
         self.max_images = max_images
         self.graphs: dict[int, _CapturedVisionGraph] = {}
+        self._device = weight.device
+        self._seqlens_cache: dict[
+            tuple[int, tuple[int, ...]], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
         pool = get_or_create_global_graph_memory_pool(torch.cuda)
         stream = get_or_create_global_graph_capture_stream()
         with graph_pool_capture_scope():
@@ -85,6 +91,29 @@ class DeepseekV41ViTCudaGraphRunner:
                     graph, patches, cos, sin, metadata, output
                 )
 
+    def _get_device_seqlens(
+        self, bucket: int, lengths: tuple[int, ...]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (bucket, lengths)
+        cached = self._seqlens_cache.get(key)
+        if cached is not None:
+            return cached
+        # The tail after the last image is one padding sequence; remaining
+        # sequence slots are empty and read nothing.
+        n = sum(lengths)
+        seq_lens_list = [*lengths, bucket - n, *([0] * (self.max_images - len(lengths)))]
+        cu = [0]
+        for length in seq_lens_list:
+            cu.append(cu[-1] + length)
+        pair = (
+            torch.tensor(seq_lens_list, dtype=torch.int32, device=self._device),
+            torch.tensor(cu, dtype=torch.int32, device=self._device),
+        )
+        if len(self._seqlens_cache) >= 256:
+            self._seqlens_cache.clear()
+        self._seqlens_cache[key] = pair
+        return pair
+
     def run(
         self, patches: torch.Tensor, grids: list[tuple[int, int]]
     ) -> torch.Tensor | None:
@@ -99,26 +128,22 @@ class DeepseekV41ViTCudaGraphRunner:
             return None
         entry = self.graphs[bucket]
         entry.patches[:n].copy_(patches.flatten(1))
-        entry.patches[n:].zero_()
+        if n < bucket:
+            entry.patches[n:].zero_()
         offset = 0
+        lengths: list[int] = []
         for n_h, n_w in grids:
             cos, sin = get_vision_cos_sin(
-                n_h, n_w, self.vit.rope_dim, self.vit.rope_theta
+                n_h, n_w, self.vit.rope_dim, self.vit.rope_theta, self._device
             )
             length = n_h * n_w
             entry.cos[offset : offset + length].copy_(cos)
             entry.sin[offset : offset + length].copy_(sin)
             offset += length
-        lengths = [n_h * n_w for n_h, n_w in grids]
-        # The tail after the last image is one padding sequence; the remaining
-        # sequence slots are empty and read nothing.
-        seq_lens = lengths + [bucket - n] + [0] * (self.max_images - len(grids))
-        entry.metadata.seq_lens.copy_(torch.tensor(seq_lens, dtype=torch.int32))
-        entry.metadata.cu_seqlens.copy_(
-            torch.tensor(
-                [0, *torch.tensor(seq_lens).cumsum(0).tolist()], dtype=torch.int32
-            )
-        )
+            lengths.append(length)
+        seq_lens, cu_seqlens = self._get_device_seqlens(bucket, tuple(lengths))
+        entry.metadata.seq_lens.copy_(seq_lens)
+        entry.metadata.cu_seqlens.copy_(cu_seqlens)
         with graph_pool_replay_scope():
             entry.graph.replay()
             # Image embeddings outlive this call in the multimodal cache.

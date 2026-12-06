@@ -13,9 +13,9 @@ renames.
 """
 
 from collections import OrderedDict
-from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -219,7 +219,7 @@ class Learnable2DInterpPosEmbDividedFixed(nn.Module):
         *,
         grid_thw_list: Optional[Sequence[Sequence[int]]] = None,
     ) -> torch.Tensor:
-        return torch.cat(
+        return concat_or_single(
             [
                 self._position_embedding(t, h, w)
                 for t, h, w in _resolve_grid_thw_list(grid_thws, grid_thw_list)
@@ -231,7 +231,11 @@ class Learnable2DInterpPosEmbDividedFixed(nn.Module):
         # batch repeats the few sizes its images were resized to.
         key = (t, h, w)
         cached = self._cache.get(key)
-        if cached is None or cached.device != self.weight.device:
+        if (
+            cached is None
+            or cached.device != self.weight.device
+            or cached.dtype != self.weight.dtype
+        ):
             assert t <= self.num_frames, f"t:{t} > num_frames:{self.num_frames}"
             if (h, w) == self.weight.shape[:-1]:
                 pos_emb_2d = self.weight.flatten(end_dim=1)
@@ -344,6 +348,9 @@ class Rope2DPosEmbRepeated(nn.Module):
         self.max_height = max_height
         self.max_width = max_width
         self.theta_base = theta_base
+        self._grid_cache: OrderedDict[Tuple[int, int, int], torch.Tensor] = (
+            OrderedDict()
+        )
 
     def _precompute_freqs_cis(self, device: torch.device) -> torch.Tensor:
         N = self.max_height * self.max_width
@@ -361,6 +368,33 @@ class Rope2DPosEmbRepeated(nn.Module):
         )
         return freqs_cis.reshape(self.max_height, self.max_width, -1)
 
+    def _ensure_freqs_cis(self, device: torch.device) -> torch.Tensor:
+        if not hasattr(self, "freqs_cis"):
+            self.register_buffer(
+                "freqs_cis", self._precompute_freqs_cis(device), persistent=False
+            )
+        return self.freqs_cis
+
+    def freqs_cis_for_grid(
+        self, t: int, h: int, w: int, device: torch.device
+    ) -> torch.Tensor:
+        assert 1 <= h <= self.max_height and 1 <= w <= self.max_width, (
+            (t, h, w),
+            self.max_height,
+            self.max_width,
+        )
+        key = (t, h, w)
+        cached = self._grid_cache.get(key)
+        if cached is not None and cached.device == device:
+            return cached
+        freqs_cis = self._ensure_freqs_cis(device)
+        table = freqs_cis[:h, :w].reshape(-1, self.dim // 2)
+        cached = table.contiguous() if t == 1 else table.repeat(t, 1).contiguous()
+        self._grid_cache[key] = cached
+        if len(self._grid_cache) > _POS_EMB_CACHE_SIZE:
+            self._grid_cache.popitem(last=False)
+        return cached
+
     def get_freqs_cis(
         self,
         grid_thws: torch.Tensor,
@@ -368,33 +402,45 @@ class Rope2DPosEmbRepeated(nn.Module):
         *,
         grid_thw_list: Optional[Sequence[Sequence[int]]] = None,
     ) -> torch.Tensor:
-        if not hasattr(self, "freqs_cis"):
-            self.register_buffer(
-                "freqs_cis", self._precompute_freqs_cis(device), persistent=False
-            )
-
         shapes = _resolve_grid_thw_list(grid_thws, grid_thw_list)
-        assert all(
-            1 <= h <= self.max_height and 1 <= w <= self.max_width for t, h, w in shapes
-        ), (shapes, self.max_height, self.max_width)
-        return torch.cat(
-            [
-                self.freqs_cis[:h, :w].reshape(-1, self.dim // 2).repeat(t, 1)
-                for t, h, w in shapes
-            ],
-            dim=0,
+        return concat_or_single(
+            [self.freqs_cis_for_grid(t, h, w, device) for t, h, w in shapes]
         )
 
 
 class MLP2(nn.Module):
-    def __init__(self, dims: List[int], activation, bias: bool = True):
+    def __init__(
+        self,
+        dims: List[int],
+        activation,
+        bias: bool = True,
+        *,
+        fuse_gelu_tanh: bool = False,
+    ):
         super().__init__()
         assert len(dims) == 3
         self.fc0 = nn.Linear(dims[0], dims[1], bias=bias)
         self.fc1 = nn.Linear(dims[1], dims[2], bias=bias)
         self.activation = activation
+        self._fuse_gelu_tanh = fuse_gelu_tanh
+        self._zero_bias: Optional[torch.Tensor] = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._fuse_gelu_tanh and x.is_cuda and not _is_hip and x.ndim == 2:
+            bias = self.fc0.bias
+            if bias is None:
+                if (
+                    self._zero_bias is None
+                    or self._zero_bias.device != x.device
+                    or self._zero_bias.dtype != x.dtype
+                ):
+                    self._zero_bias = torch.zeros(
+                        self.fc0.out_features, device=x.device, dtype=x.dtype
+                    )
+                bias = self._zero_bias
+            return self.fc1(
+                torch._addmm_activation(bias, x, self.fc0.weight.t(), use_gelu=True)
+            )
         return self.fc1(self.activation(self.fc0(x)))
 
 
@@ -430,6 +476,7 @@ class MoonViTEncoderLayer(nn.Module):
         norm_type: str = "layernorm",
         *,
         activation=F.gelu,
+        fuse_gelu_tanh: bool = False,
         attn_bias: bool = False,
         linear_bias: bool = True,
         attention_backend: str = "sdpa",
@@ -445,7 +492,12 @@ class MoonViTEncoderLayer(nn.Module):
 
         self.norm0 = _make_norm(norm_type, hidden_dim)
         self.norm1 = _make_norm(norm_type, hidden_dim)
-        self.mlp = MLP2([hidden_dim, mlp_dim, hidden_dim], activation, bias=linear_bias)
+        self.mlp = MLP2(
+            [hidden_dim, mlp_dim, hidden_dim],
+            activation,
+            bias=linear_bias,
+            fuse_gelu_tanh=fuse_gelu_tanh,
+        )
         self.wqkv = nn.Linear(hidden_dim, self.qkv_hidden_size * 3, bias=attn_bias)
         self.wo = nn.Linear(self.qkv_hidden_size, hidden_dim, bias=attn_bias)
         self.attention_backend = attention_backend
@@ -539,8 +591,7 @@ class MoonViTEncoderLayer(nn.Module):
         return self.mlp(hidden_states), residual
 
 
-@dataclass(frozen=True)
-class KimiK3VisionForwardMetadata:
+class KimiK3VisionForwardMetadata(msgspec.Struct, frozen=True):
     grid_thw_list: Tuple[GridTHW, ...]
     segment_bounds: SegmentBounds
     rope_freqs_cis: torch.Tensor
@@ -781,6 +832,7 @@ class KimiK3VisionTower(nn.Module):
                 "mlp_dim": intermediate_size,
                 "norm_type": getattr(config, "norm_type", "layernorm"),
                 "activation": activation,
+                "fuse_gelu_tanh": activation_func == "gelu_pytorch_tanh",
                 "attn_bias": getattr(config, "attn_bias", True),
                 "linear_bias": getattr(config, "linear_bias", True),
             },
@@ -816,7 +868,7 @@ class KimiK3VisionTower(nn.Module):
             device=self.device,
             grid_thw_list=grid_thw_list,
         )
-        return replace(
+        return msgspec.structs.replace(
             metadata,
             position_embeddings=self.patch_embed.pos_emb.position_embeddings(
                 grid_thws, grid_thw_list=metadata.grid_thw_list
