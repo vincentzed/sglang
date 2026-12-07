@@ -277,18 +277,12 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
             self.assertEqual(
                 self._resolve(_dspark_args(ml4), ml4), (True, "trtllm_mha")
             )
-        # Asked for, it also runs under PD and on the other paged-ring backends.
-        cases = {
-            "pd decode": (_dspark_args(ml4, disaggregation_mode="decode"), True),
-            "fa3": (
-                _dspark_args(ml4, speculative_draft_attention_backend="fa3"),
-                False,
-            ),
-        }
-        for name, (args, sm100) in cases.items():
-            backend = args.speculative_draft_attention_backend or "trtllm_mha"
-            with self.subTest(name), _switch(True):
-                self.assertEqual(self._resolve(args, ml4, sm100=sm100), (True, backend))
+        # Asked for, it also runs under PD.
+        with _switch(True):
+            self.assertEqual(
+                self._resolve(_dspark_args(ml4, disaggregation_mode="decode"), ml4),
+                (True, "trtllm_mha"),
+            )
 
     def test_off_where_it_does_not_fit_with_the_draft_backend_kept(self):
         """Unrequested, a ring that does not fit leaves the launch as it was."""
@@ -302,11 +296,6 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
                 None,
                 _dspark_args(ml4, speculative_draft_attention_backend="flashinfer"),
                 True,
-            ),
-            "fa3 unasked": (
-                None,
-                _dspark_args(ml4, speculative_draft_attention_backend="fa3"),
-                False,
             ),
             # Each PD server resolves the ring alone; both must ask for it.
             "pd unasked": (
@@ -323,6 +312,8 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
                 )
         with _switch(True), self.assertRaisesRegex(ValueError, "context-parallel"):
             self._resolve(_dspark_args(ml4, dcp_size=2), None)
+        with _switch(True), self.assertRaisesRegex(ValueError, "SM100"):
+            self._resolve(_dspark_args(ml4), None, sm100=False)
 
     def test_other_dspark_drafts_keep_a_full_pool(self):
         other = PretrainedConfig(architectures=["Qwen3ForCausalLM"])
