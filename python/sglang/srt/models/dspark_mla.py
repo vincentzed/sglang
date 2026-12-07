@@ -74,6 +74,19 @@ def _dspark_draft_fp8_available() -> bool:
     )
 
 
+def _reuse_storage(old: Optional[torch.Tensor], new: torch.Tensor) -> torch.Tensor:
+    # A weight reload copies into the old tensor, which captured CUDA graphs still read.
+    if (
+        old is None
+        or old.shape != new.shape
+        or old.stride() != new.stride()
+        or old.dtype != new.dtype
+    ):
+        return new
+    old.copy_(new)
+    return old
+
+
 class _Fp8BlockDraftWeight:
     """Load-time [128, 128] UE8M0 block-FP8 copy of a BF16 drafter projection."""
 
@@ -84,7 +97,9 @@ class _Fp8BlockDraftWeight:
         self.scale = scale
 
     @classmethod
-    def maybe_pack(cls, weight: torch.Tensor) -> Optional[_Fp8BlockDraftWeight]:
+    def maybe_pack(
+        cls, weight: torch.Tensor, *, into: Optional[_Fp8BlockDraftWeight] = None
+    ) -> Optional[_Fp8BlockDraftWeight]:
         if (
             not _dspark_draft_fp8_available()
             or weight.ndim != 2
@@ -96,6 +111,9 @@ class _Fp8BlockDraftWeight:
             return None
         qweight, scale = quant_weight_ue8m0(weight.detach().contiguous(), [128, 128])
         scale = transform_scale_ue8m0(scale, mn=qweight.shape[-2], block_mn=128)
+        if into is not None:
+            qweight = _reuse_storage(into.weight, qweight)
+            scale = _reuse_storage(into.scale, scale)
         return cls(qweight, scale)
 
     def linear(self, x: torch.Tensor) -> torch.Tensor:
@@ -224,7 +242,7 @@ class MistralDSparkMLAAttention(nn.Module):
 
     def build_merged_q_kv_a_weight(self) -> None:
         """Pack [q_proj; kv_a_proj_with_mqa] into one contiguous weight for a single GEMM."""
-        self._q_kv_a_weight = None
+        previous, self._q_kv_a_weight = self._q_kv_a_weight, None
         if not (
             isinstance(self.q_proj.quant_method, UnquantizedLinearMethod)
             and isinstance(
@@ -242,7 +260,9 @@ class MistralDSparkMLAAttention(nn.Module):
             and kw.shape
             == (self.kv_lora_rank + self.qk_rope_head_dim, self.hidden_size)
         ):
-            merged = torch.cat([qw.data, kw.data], dim=0).contiguous()
+            merged = _reuse_storage(
+                previous, torch.cat([qw.data, kw.data], dim=0).contiguous()
+            )
             self.q_proj.weight.data = merged[: self.q_size]
             self.kv_a_proj_with_mqa.weight.data = merged[self.q_size :]
             self._q_kv_a_weight = merged
@@ -325,12 +345,12 @@ class MistralDSparkMLAAttention(nn.Module):
 
     def build_fp8_weight_copies(self) -> None:
         self._q_kv_a_fp8 = (
-            _Fp8BlockDraftWeight.maybe_pack(self._q_kv_a_weight)
+            _Fp8BlockDraftWeight.maybe_pack(self._q_kv_a_weight, into=self._q_kv_a_fp8)
             if self._q_kv_a_weight is not None
             else None
         )
         self._o_proj_fp8 = (
-            _Fp8BlockDraftWeight.maybe_pack(self.o_proj.weight)
+            _Fp8BlockDraftWeight.maybe_pack(self.o_proj.weight, into=self._o_proj_fp8)
             if isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
             and self.o_proj.bias is None
             else None
@@ -516,7 +536,9 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
             width = w_dim
             dtype = w.dtype
             weights.append(w.data)
-        self._stacked_kv_a_weight = torch.cat(weights, dim=0).contiguous()
+        self._stacked_kv_a_weight = _reuse_storage(
+            self._stacked_kv_a_weight, torch.cat(weights, dim=0).contiguous()
+        )
         self._stacked_kv_a_width = int(width)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
@@ -710,13 +732,17 @@ class _MistralLarge4DSparkMLP(DFlashMLP):
 
     def build_fp8_weight_copies(self) -> None:
         self._gate_up_proj_fp8 = (
-            _Fp8BlockDraftWeight.maybe_pack(self.gate_up_proj.weight)
+            _Fp8BlockDraftWeight.maybe_pack(
+                self.gate_up_proj.weight, into=self._gate_up_proj_fp8
+            )
             if isinstance(self.gate_up_proj.quant_method, UnquantizedLinearMethod)
             and self.gate_up_proj.bias is None
             else None
         )
         self._down_proj_fp8 = (
-            _Fp8BlockDraftWeight.maybe_pack(self.down_proj.weight)
+            _Fp8BlockDraftWeight.maybe_pack(
+                self.down_proj.weight, into=self._down_proj_fp8
+            )
             if isinstance(self.down_proj.quant_method, UnquantizedLinearMethod)
             and self.down_proj.bias is None
             else None
@@ -1044,12 +1070,14 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             if isinstance(layer.mlp, _MistralLarge4DSparkMLP):
                 layer.mlp.build_fp8_weight_copies()
         self._stacked_kv_a_fp8 = (
-            _Fp8BlockDraftWeight.maybe_pack(self._stacked_kv_a_weight)
+            _Fp8BlockDraftWeight.maybe_pack(
+                self._stacked_kv_a_weight, into=self._stacked_kv_a_fp8
+            )
             if self._stacked_kv_a_weight is not None
             else None
         )
         self._fc_fp8 = (
-            _Fp8BlockDraftWeight.maybe_pack(self.fc.weight)
+            _Fp8BlockDraftWeight.maybe_pack(self.fc.weight, into=self._fc_fp8)
             if isinstance(self.fc, LinearBase)
             and isinstance(self.fc.quant_method, UnquantizedLinearMethod)
             and self.fc.bias is None
