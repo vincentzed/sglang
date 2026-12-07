@@ -241,6 +241,22 @@ def _forward_with_allreduce_fusion(
                 if fused_result is not None:
                     return fused_result
             else:
+                if use_attn_tp_group:
+                    from sglang.kernels.ops.communication.ml4_lamport import (
+                        lamport_applicable,
+                        maybe_lamport_allreduce_add_rmsnorm,
+                    )
+
+                    if lamport_applicable(x, world_size=world_size):
+                        lamport_result = maybe_lamport_allreduce_add_rmsnorm(
+                            x,
+                            residual,
+                            weight,
+                            norm_module.variance_epsilon,
+                            tp_group=get_parallel().attn_tp_group,
+                        )
+                        if lamport_result is not None:
+                            return lamport_result
                 fused_result = flashinfer_allreduce_residual_rmsnorm(
                     input_tensor=x,
                     residual=residual,

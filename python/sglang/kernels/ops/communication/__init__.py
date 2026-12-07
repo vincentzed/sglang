@@ -54,6 +54,20 @@ for _mod, _fns in (
 del _mod, _fns, _fn
 
 
+# Mistral Large 4 decode/verify: CuTe DSL 1-shot Lamport all-reduce + residual + RMSNorm.
+register_kernel(
+    KernelSpec(
+        op="communication.ml4_lamport_allreduce_add_rmsnorm",
+        backend=KernelBackend.CUTE_DSL,
+        target=(
+            "sglang.kernels.ops.communication.ml4_lamport"
+            ":maybe_lamport_allreduce_add_rmsnorm"
+        ),
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
+    )
+)
+
+
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn in [
     ("gemm_ag", "gemm_ag_up_proj"),
