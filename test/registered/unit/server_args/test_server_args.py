@@ -945,6 +945,35 @@ class TestPrepareServerArgs(CustomTestCase):
             mega_moe_needs_token_budget("DeepseekV3ForCausalLM", {}, "modelopt_fp4")
         )
 
+    def test_modelopt_mixed_nvfp4_experts_scoped_to_ml4_on_sm100(self):
+        """Other modelopt_mixed NVFP4-expert checkpoints keep main's MoE resolution."""
+        from sglang.srt.configs.quant_utils import has_modelopt_mixed_nvfp4_experts
+
+        quant = {
+            "quantized_layers": {"model.layers.1.mlp.experts": {"quant_algo": "NVFP4"}}
+        }
+        ml4 = SimpleNamespace(architectures=["MistralLarge4ForCausalLM"])
+        glm = SimpleNamespace(
+            architectures=["GlmMoeDsaForCausalLM"], model_type="glm_moe_dsa"
+        )
+        for hf_config, is_sm100, expected in (
+            (ml4, True, True),
+            (ml4, False, False),
+            (glm, True, False),
+        ):
+            with (
+                self.subTest(arch=hf_config.architectures[0], is_sm100=is_sm100),
+                override_platform(is_sm100=is_sm100),
+            ):
+                self.assertEqual(
+                    has_modelopt_mixed_nvfp4_experts(
+                        hf_config=hf_config,
+                        hf_quant_config=quant,
+                        quantization="modelopt_mixed",
+                    ),
+                    expected,
+                )
+
     def test_megamoe_decode_tokens_per_rank_follows_graph_bs_and_draft_tokens(self):
         # cuda_graph_config only exists on a GPU host; use a stand-in view.
         from sglang.srt.arg_groups.mega_moe_hook import mega_moe_decode_tokens_per_rank
