@@ -90,13 +90,13 @@ def _ordered_bits(x: torch.Tensor) -> torch.Tensor:
     x = x.detach().contiguous()
     if x.dtype in (torch.bfloat16, torch.float16):
         bits = x.view(torch.int16).to(torch.int32)
-        mag, neg = bits & 0x7FFF, bits < 0
+        magnitude, negative = bits & 0x7FFF, bits < 0
     elif x.dtype == torch.float32:
         bits = x.view(torch.int32).to(torch.int64)
-        mag, neg = bits & 0x7FFFFFFF, bits < 0
+        magnitude, negative = bits & 0x7FFFFFFF, bits < 0
     else:
         raise TypeError(f"Unsupported dtype for ULP check: {x.dtype}")
-    return torch.where(neg, -mag, mag)
+    return torch.where(negative, -magnitude, magnitude)
 
 
 def assert_max_ulp(
@@ -105,17 +105,18 @@ def assert_max_ulp(
     """Every finite element within ``max_ulp`` ULPs or ``atol``; non-finite ones equal."""
     assert out.shape == ref.shape, f"shape {tuple(out.shape)} != {tuple(ref.shape)}"
     assert out.dtype == ref.dtype, f"dtype {out.dtype} != {ref.dtype}"
-    of, rf = out.detach().float(), ref.detach().float()
-    finite = torch.isfinite(of) & torch.isfinite(rf)
-    special = int((~finite & ~((of == rf) | (torch.isnan(of) & torch.isnan(rf)))).sum())
-    assert special == 0, f"non-finite mismatches: {special}"
+    out_f32, ref_f32 = out.detach().float(), ref.detach().float()
+    finite = torch.isfinite(out_f32) & torch.isfinite(ref_f32)
+    same_special = (out_f32 == ref_f32) | (torch.isnan(out_f32) & torch.isnan(ref_f32))
+    num_special_mismatch = int((~finite & ~same_special).sum())
+    assert num_special_mismatch == 0, f"non-finite mismatches: {num_special_mismatch}"
     if out.numel() == 0:
         return
-    ulps = (_ordered_bits(out) - _ordered_bits(ref)).abs()[finite]
-    absd = (of - rf).abs()[finite]
-    bad = int(((ulps > max_ulp) & (absd > atol)).sum())
-    worst = int(ulps.max()) if ulps.numel() else 0
-    assert bad == 0, (
-        f"exceeded {max_ulp} ULP (atol={atol}): {bad}/{ulps.numel()} elements, "
-        f"worst={worst} ULP, max_abs={float(absd.max()):.3e}"
+    ulp_diff = (_ordered_bits(out) - _ordered_bits(ref)).abs()[finite]
+    abs_diff = (out_f32 - ref_f32).abs()[finite]
+    num_bad = int(((ulp_diff > max_ulp) & (abs_diff > atol)).sum())
+    worst_ulp = int(ulp_diff.max()) if ulp_diff.numel() else 0
+    assert num_bad == 0, (
+        f"exceeded {max_ulp} ULP (atol={atol}): {num_bad}/{ulp_diff.numel()} elements, "
+        f"worst={worst_ulp} ULP, max_abs={float(abs_diff.max()):.3e}"
     )
