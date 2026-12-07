@@ -886,7 +886,8 @@ class DeepseekV2MoE(nn.Module):
             swiglu_limit=getattr(config, "swiglu_limit", None),
             prefix=add_prefix("experts", prefix),
             uses_expert_location=uses_expert_location,
-            enable_block_fp8_deferred_finalize=(
+            # Not Qwen3.5-specific: any block-FP8 FusedMoE layer may defer finalize.
+            enable_qwen35_fp8_deferred_finalize=(
                 envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
                 and self._is_mistral_large_4
             ),

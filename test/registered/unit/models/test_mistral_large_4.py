@@ -564,7 +564,7 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                 # Plain top-k and block-FP8 deferred finalize are ML4-only.
                 self.assertEqual(moe.topk.topk_config.use_grouped_topk, not is_ml4)
                 self.assertEqual(
-                    experts_kwargs["enable_block_fp8_deferred_finalize"], is_ml4
+                    experts_kwargs["enable_qwen35_fp8_deferred_finalize"], is_ml4
                 )
 
     def test_silu_fp8_down_fusion_enforces_kernel_bounds(self):

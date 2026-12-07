@@ -403,8 +403,8 @@ class FusedMoE(torch.nn.Module):
         quant_config: Quantization configuration.
         quant_method: Explicit quant method, overriding selection from quant_config.
         inplace: suggestion to compute inplace (modify input activation).
-        enable_block_fp8_deferred_finalize: Whether this layer may expose
-            FlashInfer's block-FP8 deferred MoE output.
+        enable_qwen35_fp8_deferred_finalize: Whether this concrete Qwen3.5
+            layer may expose FlashInfer's block-FP8 deferred MoE output.
     """
 
     # True on shared-expert FusedMoE subclasses (e.g. Inkling's sink); lets
@@ -444,7 +444,7 @@ class FusedMoE(torch.nn.Module):
         routing_method_type: Optional[RoutingMethodType] = None,
         is_gated: bool = True,
         gate_up_interleaved: bool = True,
-        enable_block_fp8_deferred_finalize: bool = False,
+        enable_qwen35_fp8_deferred_finalize: bool = False,
         quant_method: Optional[FusedMoEMethodBase] = None,
         uses_expert_location: bool = True,
         allow_fp8_blockwise_tail: bool = False,
@@ -620,8 +620,8 @@ class FusedMoE(torch.nn.Module):
         nvfp4_deferred = envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get() and isinstance(
             self.quant_method, ModelOptNvFp4FusedMoEMethod
         )
-        block_fp8_deferred = (
-            enable_block_fp8_deferred_finalize
+        qwen35_fp8_deferred = (
+            enable_qwen35_fp8_deferred_finalize
             and isinstance(self.quant_method, Fp8MoEMethod)
             and self.quant_method.block_quant
         )
@@ -664,7 +664,7 @@ class FusedMoE(torch.nn.Module):
         self.supports_deferred_finalize = (
             self.runner_backend is not None
             and self.runner_backend.is_flashinfer_trtllm()
-            and (nvfp4_deferred or block_fp8_deferred or qwen4_bf16_deferred)
+            and (nvfp4_deferred or qwen35_fp8_deferred or qwen4_bf16_deferred)
         ) or packed_nvfp4_routed_deferred
         # The routed kernel defers the same way; the standard dispatcher passes
         # the deferred triple through, an A2A combine cannot.
