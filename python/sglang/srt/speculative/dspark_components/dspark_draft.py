@@ -688,7 +688,7 @@ class DraftBlockProposer:
             draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
         draft_positions = positions_2d[:, :query_token_num].reshape(-1)
 
-        draft_owns_embed = getattr(self.draft_model, "owns_block_embedding", False) or (
+        draft_owns_embed = self.draft_model.owns_block_embedding or (
             envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get()
             and hasattr(self.draft_model, "forward_embed")
         )

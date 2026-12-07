@@ -42,7 +42,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
@@ -305,8 +305,7 @@ class MistralDSparkMLAAttention(nn.Module):
     def _can_use_fused_qkv_rope_pad(self, x: torch.Tensor) -> bool:
         return (
             x.is_cuda
-            and self.rotary_emb is not None
-            and hasattr(self.rotary_emb, "cos_sin_cache")
+            and isinstance(self.rotary_emb, RotaryEmbedding)
             and self.rotary_emb.cos_sin_cache.is_cuda
             and self.qk_rope_head_dim > 0
             and (self.qk_rope_head_dim & (self.qk_rope_head_dim - 1)) == 0
