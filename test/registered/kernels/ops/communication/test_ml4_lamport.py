@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -152,6 +153,20 @@ def test_lamport_declines_other_shapes() -> None:
     assert (
         maybe_lamport_allreduce_add_rmsnorm(
             x, x.clone(), _weight(), EPS, tp_group=coord
+        )
+        is None
+    )
+
+
+@torch.inference_mode()
+def test_lamport_declines_unwarmed_group() -> None:
+    """A TP group no model warmed up (every model but ML4) takes the generic path at ML4's shape."""
+    coord = _init_world()
+    unwarmed = SimpleNamespace(world_size=coord.world_size)
+    partial, residual = _inputs(4, step=0)
+    assert (
+        maybe_lamport_allreduce_add_rmsnorm(
+            partial, residual, _weight(), EPS, tp_group=unwarmed
         )
         is None
     )

@@ -12,7 +12,7 @@ FlashInfer (``<= 2048``) and NCCL (``> 2048``).
 from __future__ import annotations
 
 import logging
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 import msgspec
 import torch
@@ -24,7 +24,7 @@ from sglang.srt.runtime_context import get_platform
 logger = logging.getLogger(__name__)
 
 MAX_LAMPORT_ROWS = 48
-# Mistral-Large-4's hidden size; the path is enabled only for that model.
+# Mistral-Large-4's hidden size; only the TP groups ML4 warms up take the path.
 _LAMPORT_HIDDEN = 6144
 _LAMPORT_WORLD_SIZES = (4, 8)
 _PING_PONG = 3
@@ -46,6 +46,8 @@ class _LamportWorkspace(msgspec.Struct, frozen=True, kw_only=True):
 
 # (group_id, hidden, eps) -> _LamportWorkspace | None (None = unavailable/failed)
 _WORKSPACES: Dict[Tuple[int, int, float], Optional[_LamportWorkspace]] = {}
+# (group_id, hidden) a model opted into through warmup_ml4_lamport_workspace.
+_WARMED: Set[Tuple[int, int]] = set()
 
 
 def _lamport_supported(*, hidden: int, world_size: int) -> bool:
@@ -140,6 +142,8 @@ def _build_workspace(
 
 
 def _get_workspace(*, hidden: int, eps: float, tp_group) -> Optional[_LamportWorkspace]:
+    if (id(tp_group), hidden) not in _WARMED:
+        return None
     key = (id(tp_group), hidden, eps)
     if key not in _WORKSPACES:
         if torch.cuda.is_current_stream_capturing():
@@ -151,12 +155,13 @@ def _get_workspace(*, hidden: int, eps: float, tp_group) -> Optional[_LamportWor
 def warmup_ml4_lamport_workspace(
     *, hidden: int, eps: float, tp_group
 ) -> Optional[_LamportWorkspace]:
-    """Build and compile the Lamport workspace eagerly (outside CUDA graph capture);
-    a no-op when the path does not apply (hidden size, TP size, flag or GPU)."""
+    """Opt tp_group in and build the Lamport workspace eagerly (outside CUDA graph
+    capture); a no-op when the path does not apply (hidden size, TP size, flag or GPU)."""
     if tp_group is None or not _lamport_supported(
         hidden=int(hidden), world_size=tp_group.world_size
     ):
         return None
+    _WARMED.add((id(tp_group), int(hidden)))
     return _get_workspace(hidden=int(hidden), eps=float(eps), tp_group=tp_group)
 
 
