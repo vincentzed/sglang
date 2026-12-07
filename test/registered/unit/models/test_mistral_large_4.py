@@ -34,9 +34,11 @@ from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
 )
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2Model, DeepseekV2MoE
 from sglang.srt.models.dspark import RNNHead
 from sglang.srt.models.dspark_mla import (
+    MistralDSparkMLAAttention,
     MistralLarge4DSparkModel,
     MistralLarge4RNNHead,
     MLADSparkModel,
@@ -387,6 +389,40 @@ class TestMistralLarge4DSparkRNNHead(CustomTestCase):
             )
             torch.testing.assert_close(bias, ref_bias)
             torch.testing.assert_close(state.state, ref_state)
+
+
+class TestMistralLarge4DSparkWeightReload(CustomTestCase):
+    def test_merged_q_kv_a_weight_rebuilds_in_place(self):
+        """A weight reload must refill the merged q/kv_a weight in its first storage,
+        which captured CUDA graphs keep reading."""
+
+        def _linear(rows: int) -> SimpleNamespace:
+            return SimpleNamespace(
+                quant_method=UnquantizedLinearMethod(),
+                weight=nn.Parameter(
+                    torch.randn(rows, 4, dtype=torch.bfloat16), requires_grad=False
+                ),
+                bias=None,
+            )
+
+        attn = object.__new__(MistralDSparkMLAAttention)
+        nn.Module.__init__(attn)
+        attn.q_size, attn.hidden_size = 8, 4
+        attn.kv_lora_rank, attn.qk_rope_head_dim = 2, 2
+        attn._q_kv_a_weight = None
+        attn.q_proj, attn.kv_a_proj_with_mqa = _linear(8), _linear(4)
+        attn.build_merged_q_kv_a_weight()
+        first = attn._q_kv_a_weight
+        first_ptr = first.data_ptr()
+
+        # A loader may rebind the parameter's data rather than write into it.
+        new_q = torch.randn(8, 4, dtype=torch.bfloat16)
+        attn.q_proj.weight.data = new_q.clone()
+        attn.build_merged_q_kv_a_weight()
+
+        self.assertEqual(attn._q_kv_a_weight.data_ptr(), first_ptr)
+        torch.testing.assert_close(first[:8], new_q)
+        self.assertEqual(attn.q_proj.weight.data_ptr(), first_ptr)
 
 
 class _FakeFp8Weight:
