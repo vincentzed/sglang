@@ -1141,7 +1141,6 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
         "Glm4MoeForCausalLM",
         "Glm4MoeLiteForCausalLM",
         "MistralLarge3ForCausalLM",
-        "MistralLarge4ForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3VLMoeForConditionalGeneration",
         "Qwen3NextForCausalLM",
@@ -1163,7 +1162,7 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
 @register_post_process
 def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
     """Enable supported FlashInfer AllReduce fusion after CP and A2A resolution."""
-    from sglang.srt.configs.model_config import is_pixtral_mistral_large_4
+    from sglang.srt.configs.model_config import is_mistral_large_4
 
     model_config = model_config_of(view)
     hf_config = model_config.hf_config
@@ -1196,7 +1195,7 @@ def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
         and (
             is_mimo
             or model_arch in _FLASHINFER_ALLREDUCE_FUSION_ARCHS
-            or is_pixtral_mistral_large_4(hf_config)
+            or is_mistral_large_4(hf_config)
         )
         and not prefer_custom_dsv41
         # SM90 is left out: on H200 the custom all-reduce plus fused add-RMSNorm
