@@ -1390,13 +1390,14 @@ class DeepseekV2MoE(nn.Module):
             and pre_quant_input is None
             and self._should_quant_routed_input_mxfp8(hidden_states)
         )
+        if should_quant_routed_input_mxfp8:
+            self.routed_quant_stream.wait_stream(current_stream)
         should_quant_routed_input_nvfp4 = (
             not use_flashinfer_trtllm_bypass
             and pre_quant_input is None
-            and not should_quant_routed_input_mxfp8
             and self._should_quant_routed_input_nvfp4(hidden_states)
         )
-        if should_quant_routed_input_mxfp8 or should_quant_routed_input_nvfp4:
+        if should_quant_routed_input_nvfp4:
             self.routed_quant_stream.wait_stream(current_stream)
         has_shared_output = (
             hidden_states.shape[0] > 0 and self.num_fused_shared_experts == 0
@@ -1445,7 +1446,17 @@ class DeepseekV2MoE(nn.Module):
                 ready = self.routed_quant_stream.record_event()
             routed_pre_quant_input = Mxfp8RoutedInputPreQuant(x_q, x_sf, ready)
         elif should_quant_routed_input_nvfp4:
-            routed_pre_quant_input = self._quant_routed_input_nvfp4(hidden_states)
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                Nvfp4RoutedInputPreQuant,
+                quantize_hidden_states_fp4,
+            )
+
+            with torch.cuda.stream(self.routed_quant_stream):
+                x_q, x_sf = quantize_hidden_states_fp4(
+                    hidden_states, self.experts.w13_input_scale_quant, enable_pdl=False
+                )
+                ready = self.routed_quant_stream.record_event()
+            routed_pre_quant_input = Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
         deferred_finalize = (
             has_shared_output
             and not self._shared_expert_tp1
@@ -1485,7 +1496,7 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states *= self.routed_scaling_factor
 
         # Shared expert on alt stream, issued AFTER the main (routed) branch. See note above.
-        # Only the quant-once fp8 pair is shared with it; routed MXFP8/NVFP4 pre-quants are not.
+        # Only the quant-once fp8 pair is shared with it; the routed MXFP8 pre-quant is not.
         with torch.cuda.stream(self.alt_stream):
             shared_output = self._forward_shared_experts(
                 hidden_states,
@@ -2255,59 +2266,53 @@ class DeepseekV2MoE(nn.Module):
 
     @cached_property
     def _routed_nvfp4_prequant_static_enabled(self) -> bool:
+        return self._compute_routed_nvfp4_prequant_enabled()[0]
+
+    def _compute_routed_nvfp4_prequant_enabled(self) -> Tuple[bool, str]:
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
         from sglang.srt.layers.quantization.modelopt_quant import (
             ModelOptNvFp4FusedMoEMethod,
         )
 
-        if (
-            not _is_cuda
-            or not self.is_mistral_large_4
-            or self.routed_quant_stream is None
-        ):
-            return False
+        if not _is_cuda:
+            return False, "not CUDA"
+        if not self.is_mistral_large_4:
+            return False, "not Mistral Large 4"
+        if self.routed_quant_stream is None:
+            return False, "no routed_quant_stream"
         if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
-            return False
-        if not get_moe_runner_backend().is_flashinfer_trtllm():
-            return False
+            return False, "a2a MoE or SBO shared-expert fusion"
+        if not self.moe_runner_backend.is_flashinfer_trtllm():
+            return False, "MoE runner backend not flashinfer_trtllm"
         experts = self.experts
         if not isinstance(experts, FusedMoE):
-            return False
+            return False, "experts not FusedMoE"
         quant_method = experts.quant_method
         if not isinstance(quant_method, ModelOptNvFp4FusedMoEMethod):
-            return False
+            return False, "experts quant method not ModelOptNvFp4FusedMoEMethod"
         if not quant_method._moe_runner_backend.is_flashinfer_trtllm():
-            return False
+            return False, "NVFP4 quant method not on flashinfer_trtllm"
         if quant_method.quant_config.use_per_token_activation:
-            return False
+            return False, "per-token activation scales"
         if getattr(experts, "trtllm_padded_hidden_size", None) is not None:
-            return False
+            return False, "padded hidden size"
         if experts._mega_moe_nvfp4:
-            return False
+            return False, "mega MoE NVFP4"
         if getattr(experts, "w13_input_scale_quant", None) is None:
-            return False
+            return False, "no w13_input_scale_quant"
+        # The pre-quant must describe exactly the tensor apply() receives: the
+        # standard dispatcher passes hidden_states through, the fp4 all-gather does not.
         if not isinstance(experts.dispatcher, StandardDispatcher):
-            return False
+            return False, "dispatcher not StandardDispatcher"
         if should_use_flashinfer_cutlass_moe_fp4_allgather():
-            return False
-        return True
-
-    def _quant_routed_input_nvfp4(self, hidden_states: torch.Tensor):
-        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-            Nvfp4RoutedInputPreQuant,
-            quantize_hidden_states_fp4,
-        )
-
-        with torch.cuda.stream(self.routed_quant_stream):
-            x_q, x_sf = quantize_hidden_states_fp4(
-                hidden_states, self.experts.w13_input_scale_quant, enable_pdl=False
-            )
-            ready = self.routed_quant_stream.record_event()
-        return Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
+            return False, "flashinfer cutlass fp4 all-gather dispatch"
+        return True, "ok"
 
     def _should_quant_routed_input_nvfp4(self, hidden_states: torch.Tensor) -> bool:
         return (
+            # Capture-only: graph-pool tensors need no record_stream.
             torch.cuda.is_current_stream_capturing()
+            # The piecewise TC graph's MoE op drops pre_quant_input.
             and not is_in_tc_piecewise_cuda_graph()
             and hidden_states.shape[0] > 0
             and hidden_states.dtype == torch.bfloat16

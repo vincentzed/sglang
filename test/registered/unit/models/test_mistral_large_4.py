@@ -656,6 +656,7 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
 
                 experts.forward = _experts_forward
                 moe.experts = experts
+                moe.moe_runner_backend = backend
 
                 cur_stream = [main_stream]
                 quant_streams = []
