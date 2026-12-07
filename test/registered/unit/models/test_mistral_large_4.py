@@ -407,7 +407,7 @@ def _make_mlp(*, n: int = 64, k: int = 512):
     mlp.use_fused_clamp_act_mul = False
     mlp._fused_clamp_fp8_checked = False
     mlp._fused_clamp_use_fp8 = False
-    mlp._can_fuse_silu_fp8_down = None
+    mlp._enable_silu_fp8_down_fusion = True
 
     qm = object.__new__(Fp8LinearMethod)
     qm.block_quant = True

@@ -301,7 +301,7 @@ _enable_pcg_dsv2_dual_stream = (
 
 
 def _silu_and_mul_fp8_quant(
-    gate_up: torch.Tensor, *, swiglu_limit: Optional[float]
+    gate_up: torch.Tensor, *, swiglu_limit: Optional[float] = None
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """silu(gate) * up as per-token-group-128 FP8 (q, scale) in DeepGEMM's scale layout."""
     num_tokens, width = gate_up.shape
@@ -383,13 +383,13 @@ class DeepseekV2MLP(nn.Module):
         self.use_fused_clamp_act_mul = _is_hip
         self._fused_clamp_fp8_checked = False
         self._fused_clamp_use_fp8 = False
-        self._can_fuse_silu_fp8_down: Optional[bool] = (
-            None if enable_silu_fp8_down_fusion else False
-        )
+        self._enable_silu_fp8_down_fusion = enable_silu_fp8_down_fusion
 
-    def _resolve_can_fuse_silu_fp8_down(self) -> bool:
+    @cached_property
+    def _can_fuse_silu_fp8_down(self) -> bool:
         if (
-            not _is_cuda
+            not self._enable_silu_fp8_down_fusion
+            or not _is_cuda
             or self.swiglu_limit is not None
             or get_lora().enable_lora
             or get_lora().lora_paths
@@ -523,8 +523,6 @@ class DeepseekV2MLP(nn.Module):
             )
             return down_output
 
-        if self._can_fuse_silu_fp8_down is None:
-            self._can_fuse_silu_fp8_down = self._resolve_can_fuse_silu_fp8_down()
         if (
             self._can_fuse_silu_fp8_down
             and not torch.compiler.is_compiling()
@@ -535,7 +533,7 @@ class DeepseekV2MLP(nn.Module):
             and gate_up.is_contiguous()
         ):
             x, _ = self.down_proj(
-                _silu_and_mul_fp8_quant(gate_up, swiglu_limit=None),
+                _silu_and_mul_fp8_quant(gate_up),
                 forward_batch=forward_batch,
             )
             return x
