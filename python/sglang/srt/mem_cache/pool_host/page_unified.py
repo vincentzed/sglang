@@ -168,41 +168,44 @@ def resolve_kv_host_geometry(
     page_size: int,
     layout: str,
     use_mla: bool,
-    buffer_info: MHABufferInfo | MLABufferInfo,
     draft_layer_num: int = 0,
     override_kv_cache_dim: int | None = None,
+    buffer_info: MHABufferInfo | MLABufferInfo | None = None,
 ) -> KVHostGeometry:
     """Resolve physical host/staging dimensions, independent of capacity and keys.
 
     ``page_size`` is physical, including under DCP. Uneven MLA layer shards
     reserve the largest shard's layer count; packed drafts follow that reserve.
     """
+    target_layer_num = kv_pool.layer_num
     if use_mla and kv_pool.layer_shard_enabled:
         target_layer_num = (
-            kv_pool.layer_num + kv_pool.layer_shard_size - 1
+            target_layer_num + kv_pool.layer_shard_size - 1
         ) // kv_pool.layer_shard_size
-    elif use_mla:
+    elif use_mla and buffer_info is not None:
+        # Shared-KV elision leaves fewer MLA slots than model layers.
         target_layer_num = len(buffer_info.layer_indices)
-    else:
-        target_layer_num = kv_pool.layer_num
     if layout != "page_unified":
         return KVHostGeometry(target_layer_num, None)
 
     from sglang.srt.mem_cache.hicache_key_scheme import resolve_head_group_num
 
+    info = (
+        kv_pool.get_device_pool_infos()[0].buffer_info
+        if buffer_info is None
+        else buffer_info
+    )
     return KVHostGeometry(
         target_layer_num,
         PageUnifiedLayout(
             page_size=page_size,
             layer_num=target_layer_num + draft_layer_num,
-            head_num=1 if use_mla else buffer_info.head_num,
-            head_group_num=(
-                1 if use_mla else resolve_head_group_num(buffer_info.head_num)
-            ),
-            head_dim=(override_kv_cache_dim or buffer_info.kv_cache_dim)
+            head_num=1 if use_mla else info.head_num,
+            head_group_num=1 if use_mla else resolve_head_group_num(info.head_num),
+            head_dim=(override_kv_cache_dim or info.kv_cache_dim)
             if use_mla
-            else buffer_info.head_dim,
-            itemsize=buffer_info.dtype.itemsize,
+            else info.head_dim,
+            itemsize=info.dtype.itemsize,
             is_mla=use_mla,
         ),
     )
