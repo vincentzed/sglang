@@ -639,16 +639,13 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
         for attn in self.model.local_attention_layers():
             if attn._dcp_v_weights is not None:
                 attn._prepare_dcp_v_weights(get_parallel().dcp_group)
-        if get_parallel().attn_tp_size in (4, 8) and self.config.hidden_size == 6144:
-            from sglang.kernels.ops.comm.ml4_lamport import (
-                warmup_ml4_lamport_workspace,
-            )
+        from sglang.kernels.ops.comm.ml4_lamport import warmup_ml4_lamport_workspace
 
-            warmup_ml4_lamport_workspace(
-                hidden=self.config.hidden_size,
-                eps=self.config.rms_norm_eps,
-                tp_group=get_parallel().attn_tp_group,
-            )
+        warmup_ml4_lamport_workspace(
+            hidden=self.config.hidden_size,
+            eps=self.config.rms_norm_eps,
+            tp_group=get_parallel().attn_tp_group,
+        )
 
     def _remap_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], loaded_names: set[str]
