@@ -815,22 +815,18 @@ _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwe
 
 
 def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
-    cfg = resolving_view(server_args)
-    dtype = cfg.speculative_dspark_lm_head_dtype
+    dtype = resolving_view(server_args).speculative_dspark_lm_head_dtype
     if dtype is None:
-        if get_platform().is_blackwell:
-            from sglang.srt.configs.model_config import is_pixtral_mistral_large_4
+        from sglang.srt.configs.model_config import is_mistral_large_4
 
-            hf_config = model_config_of(server_args).hf_config
-            arch = (getattr(hf_config, "architectures", None) or [None])[0]
-            if arch == "MistralLarge4ForCausalLM" or is_pixtral_mistral_large_4(
-                hf_config
-            ):
-                declare_resolution(
-                    server_args,
-                    "_resolve_dspark_lm_head_dtype",
-                    speculative_dspark_lm_head_dtype="mxfp8",
-                )
+        if get_platform().is_sm100 and is_mistral_large_4(
+            model_config_of(server_args).hf_config
+        ):
+            declare_resolution(
+                server_args,
+                "_resolve_dspark_lm_head_dtype",
+                speculative_dspark_lm_head_dtype="mxfp8",
+            )
         return
     probe = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
     if not getattr(get_platform(), probe):
