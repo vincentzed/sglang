@@ -174,6 +174,7 @@ class TargetHiddenKvInjector:
         final_pos: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
+        precomputed_latent_pe: Optional[torch.Tensor] = None,
     ) -> None:
         self._inject(
             target_hidden=target_hidden,
@@ -185,6 +186,7 @@ class TargetHiddenKvInjector:
             final_pos=final_pos,
             target_hidden_is_projected=target_hidden_is_projected,
             iteration_ids=iteration_ids,
+            precomputed_latent_pe=precomputed_latent_pe,
         )
 
     def _inject(
@@ -200,6 +202,7 @@ class TargetHiddenKvInjector:
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
         swa_loc: Optional[torch.Tensor] = None,
+        precomputed_latent_pe: Optional[torch.Tensor] = None,
     ) -> None:
         if target_hidden is None or target_hidden.numel() == 0:
             return
@@ -255,6 +258,11 @@ class TargetHiddenKvInjector:
         if swa_loc is not None:
             swa_loc = swa_loc.to(device=device, dtype=torch.int64, non_blocking=True)
         with torch.inference_mode():
+            extra_kwargs = (
+                {"precomputed_latent_pe": precomputed_latent_pe}
+                if precomputed_latent_pe is not None
+                else {}
+            )
             self.draft_model.write_target_hidden_kv(
                 target_hidden=target_hidden,
                 pool=pool,
@@ -264,6 +272,7 @@ class TargetHiddenKvInjector:
                 commit_lens=commit_lens,
                 target_hidden_is_projected=target_hidden_is_projected,
                 swa_loc=swa_loc,
+                **extra_kwargs,
             )
 
     def _inject_mla(
