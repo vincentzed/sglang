@@ -2210,7 +2210,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     metadata,
                     dst,
                     row_lo=row_lo,
-                    row_hi=row_hi,
                 )
                 tp_split.group.all_gatherv(
                     dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
@@ -2439,12 +2438,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         out: torch.Tensor,
         *,
         row_lo: int = 0,
-        row_hi: Optional[int] = None,
     ) -> None:
         # The indexer always scores the ragged (gathered) index K, so rows of one request share KV tiles;
         # only the emitted indices differ: RAGGED adds the KV offsets, PAGED maps through the page table.
         # topk_indices_offset is set exactly for RAGGED.
-        end = row_lo + out.shape[0] if row_hi is None else row_hi
+        end = row_lo + out.shape[0]
         offsets = metadata.attn_metadata.topk_indices_offset
         fp8_indexer_topk(
             q_fp8,
