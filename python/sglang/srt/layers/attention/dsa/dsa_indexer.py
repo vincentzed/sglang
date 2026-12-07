@@ -965,7 +965,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         *,
         num_tokens: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        query = self._project_q(q_lora)
+        query, _ = self.wq_b(q_lora)
         query = query.view(-1, self.n_heads, self.head_dim)
         if self.use_dsa_indexer_fusion:
             key, weights_raw = self._fused_k_weights(x)
