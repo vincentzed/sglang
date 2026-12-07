@@ -828,7 +828,7 @@ class DeepseekV2MoE(nn.Module):
         self.routed_quant_stream = routed_quant_stream
         self.is_nextn = is_nextn
         self.is_deepseek_v4 = is_deepseek_v4
-        self._is_mistral_large_4 = is_mistral_large_4(config)
+        self.is_mistral_large_4 = is_mistral_large_4(config)
         n_hash_layers = getattr(config, "num_hash_layers", 0)
         self.is_hash = layer_id < n_hash_layers and not (is_deepseek_v4 and is_nextn)
 
@@ -889,7 +889,7 @@ class DeepseekV2MoE(nn.Module):
             # Not Qwen3.5-specific: any block-FP8 FusedMoE layer may defer finalize.
             enable_qwen35_fp8_deferred_finalize=(
                 envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
-                and self._is_mistral_large_4
+                and self.is_mistral_large_4
             ),
         )
 
@@ -911,7 +911,7 @@ class DeepseekV2MoE(nn.Module):
             # Default: grouped noaux_tc top-k. Covers V3/V3.2/GLM-5/Glm4MoeLite.
             # One group, no correction bias (Mistral Large 4) is plain top-k.
             use_grouped_topk = not (
-                self._is_mistral_large_4
+                self.is_mistral_large_4
                 and config.n_group == 1
                 and config.topk_group == 1
                 and self.gate.e_score_correction_bias is None
@@ -1027,7 +1027,7 @@ class DeepseekV2MoE(nn.Module):
                 quant_config=quant_config,
                 reduce_results=False,
                 swiglu_limit=getattr(config, "swiglu_limit", None),
-                enable_silu_fp8_down_fusion=self._is_mistral_large_4,
+                enable_silu_fp8_down_fusion=self.is_mistral_large_4,
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
@@ -1731,7 +1731,7 @@ class DeepseekV2MoE(nn.Module):
 
     def _can_overlap_deferred_shared(self, hidden_states: torch.Tensor) -> bool:
         return (
-            self._is_mistral_large_4
+            self.is_mistral_large_4
             and self.alt_stream is not None
             and self.num_fused_shared_experts == 0
             and not self._fuse_shared_experts_inside_sbo
@@ -2260,7 +2260,7 @@ class DeepseekV2MoE(nn.Module):
 
         if (
             not _is_cuda
-            or not self._is_mistral_large_4
+            or not self.is_mistral_large_4
             or self.routed_quant_stream is None
         ):
             return False

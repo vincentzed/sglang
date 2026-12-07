@@ -606,7 +606,7 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
             with self.subTest(is_ml4=is_ml4):
                 moe = object.__new__(DeepseekV2MoE)
                 nn.Module.__init__(moe)
-                moe._is_mistral_large_4 = is_ml4
+                moe.is_mistral_large_4 = is_ml4
                 moe._routed_mxfp8_prequant_static_enabled = False
                 moe._enable_a2a_moe = False
                 moe._fuse_shared_experts_inside_sbo = False
@@ -724,7 +724,7 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
             with self.subTest(is_ml4=is_ml4):
                 moe = object.__new__(DeepseekV2MoE)
                 nn.Module.__init__(moe)
-                moe._is_mistral_large_4 = is_ml4
+                moe.is_mistral_large_4 = is_ml4
                 moe.shared_experts = None
                 moe.num_fused_shared_experts = 0
                 moe._fuse_shared_experts_inside_sbo = False
