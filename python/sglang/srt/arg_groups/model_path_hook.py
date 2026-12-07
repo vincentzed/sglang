@@ -222,23 +222,6 @@ def handle_load_format(server_args: Any):
             speculative_draft_load_format="auto",
         )
 
-    # The draft inherits the target's load format unless it has its own; an
-    # HF-layout draft for a Mistral-native target must not look for consolidated files.
-    if (
-        cfg.speculative_draft_model_path is not None
-        and cfg.speculative_draft_load_format is None
-        and cfg.load_format == "mistral"
-        and not is_runai_obj_uri(cfg.speculative_draft_model_path)
-        and not is_mistral_native_checkpoint(
-            cfg.speculative_draft_model_path, cfg.speculative_draft_model_revision
-        )
-    ):
-        declare_resolution(
-            server_args,
-            "_handle_load_format",
-            speculative_draft_load_format="auto",
-        )
-
     if (
         cfg.speculative_draft_model_path is not None
         and is_runai_obj_uri(cfg.speculative_draft_model_path)
