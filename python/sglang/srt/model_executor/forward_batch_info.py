@@ -853,6 +853,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 and cached_pos.stride(0) == positions.stride(0)
                 and positions.shape[0] <= cached_pos.shape[0]
             ):
+                # A leading slice of the cached positions (graph-padded rows trimmed off);
+                # positions are never written in place during the forward.
                 return cached_log1p[: positions.shape[0]]
         return torch.log1p(positions.to(torch.float32))
 
