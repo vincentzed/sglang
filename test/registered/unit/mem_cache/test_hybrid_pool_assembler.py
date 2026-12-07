@@ -535,7 +535,10 @@ class TestKvHostPoolRow(CustomTestCase):
                 hybrid_pool_assembler,
                 "get_memory",
                 return_value=SimpleNamespace(
-                    hicache_ratio=2, hicache_size=0, hicache_mem_layout="page_first"
+                    hicache_ratio=2,
+                    hicache_size=0,
+                    hicache_mem_layout="page_first",
+                    hicache_io_backend="kernel",
                 ),
             ),
             patch.object(
