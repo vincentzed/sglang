@@ -373,6 +373,14 @@ class TestDSASharedKVElision(CustomTestCase):
             self._elided_layers(enable_hierarchical_cache=True), _ML4_CONSUMER_LAYERS
         )
 
+    def test_hicache_unified_key_scheme_keeps_consumers(self):
+        """The unified key scheme rejects a host pool whose layer count skips elided layers."""
+        self.assertIsNone(
+            self._elided_layers(
+                enable_hierarchical_cache=True, hicache_storage_key_scheme="unified"
+            )
+        )
+
 
 if __name__ == "__main__":
     import unittest
