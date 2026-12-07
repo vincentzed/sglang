@@ -643,8 +643,10 @@ class AsyncContextProjOverlap:
             if len(args) > self._aux_pos
             else kwargs.get("aux_hidden_states")
         )
+        # No stacked kv_a weight (no _buf): nothing to project, so do not fork.
         if (
             aux is None
+            or self._buf is None
             or not metadata.forward_mode.is_target_verify()
             or not get_is_capture_mode()
         ):
@@ -657,8 +659,6 @@ class AsyncContextProjOverlap:
             latent_pe = self._draft_model.project_context_latent_pe(
                 pack_aux_hidden_states(aux)
             )
-            if latent_pe is None:
-                return
             n = latent_pe.shape[0]
             self._buf[:n].copy_(latent_pe)
             self._proj_done.record()
