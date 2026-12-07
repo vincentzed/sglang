@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Optional
 
@@ -606,20 +607,42 @@ class AsyncContextProjOverlap:
         device,
         draft_model,
     ) -> None:
+        from sglang.srt.layers.logits_processor import LogitsProcessor
+
         self._max_rows = max_bs * stride
         self._device = device
         self._draft_model = draft_model
-        self._buf: Optional[torch.Tensor] = None
+        # Allocated before any capture, whatever the warmup forwards carried.
+        stacked_w = draft_model._stacked_kv_a_weight
+        self._buf: Optional[torch.Tensor] = (
+            None
+            if stacked_w is None
+            else stacked_w.new_zeros((self._max_rows, stacked_w.shape[0]))
+        )
+        # Set once a captured projection writes _buf; until then readers get None.
+        self._buf_written = False
         self._proj_stream: Optional[torch.cuda.Stream] = None
         self._proj_done: Optional[torch.cuda.Event] = None
         self._unjoined = False
+        # Positions of LogitsProcessor.forward's args, read from its signature.
+        params = list(inspect.signature(LogitsProcessor.forward).parameters)[1:]
+        self._metadata_pos = params.index("logits_metadata")
+        self._aux_pos = params.index("aux_hidden_states")
 
     def logits_pre_hook(self, module, args, kwargs) -> None:
         from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
         from sglang.srt.model_executor.runner import get_is_capture_mode
 
-        metadata = args[3] if len(args) > 3 else kwargs.get("logits_metadata")
-        aux = args[4] if len(args) > 4 else kwargs.get("aux_hidden_states")
+        metadata = (
+            args[self._metadata_pos]
+            if len(args) > self._metadata_pos
+            else kwargs.get("logits_metadata")
+        )
+        aux = (
+            args[self._aux_pos]
+            if len(args) > self._aux_pos
+            else kwargs.get("aux_hidden_states")
+        )
         if (
             aux is None
             or not metadata.forward_mode.is_target_verify()
@@ -636,15 +659,10 @@ class AsyncContextProjOverlap:
             )
             if latent_pe is None:
                 return
-            if self._buf is None:
-                assert not (
-                    torch.cuda.is_available()
-                    and torch.cuda.is_current_stream_capturing()
-                ), "AsyncContextProjOverlap buffer must be allocated during warmup"
-                self._buf = latent_pe.new_zeros((self._max_rows, latent_pe.shape[1]))
             n = latent_pe.shape[0]
             self._buf[:n].copy_(latent_pe)
             self._proj_done.record()
+        self._buf_written = True
         self._unjoined = True
 
     def join(self, n: int) -> Optional[torch.Tensor]:
@@ -652,10 +670,10 @@ class AsyncContextProjOverlap:
             return None
         torch.cuda.current_stream().wait_event(self._proj_done)
         self._unjoined = False
-        return None if self._buf is None else self._buf[:n]
+        return self.read_buf(n)
 
     def read_buf(self, n: int) -> Optional[torch.Tensor]:
-        return None if self._buf is None else self._buf[:n]
+        return self._buf[:n] if self._buf_written else None
 
 
 class DsparkVerifyEpilogue:
