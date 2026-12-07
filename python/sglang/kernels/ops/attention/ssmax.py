@@ -17,22 +17,29 @@ def _ssmax_scale_q_kernel(
     out_s0,
     out_s1,
     lp_s0,
+    H,
     D: tl.constexpr,
+    BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
-    h = tl.program_id(1).to(tl.int64)
+    h_start = tl.program_id(1) * BLOCK_H
+    h = h_start + tl.arange(0, BLOCK_H)
+    h_mask = h < H
+    d = tl.arange(0, BLOCK_D)
+    d_mask = d < D
+    mask = h_mask[:, None] & d_mask[None, :]
 
     lp = tl.load(log1p_ptr + t * lp_s0).to(tl.float32)
-    s_val = tl.load(s_ptr + h).to(tl.float32)
-    b_val = tl.load(b_ptr + h).to(tl.float32)
+    s_val = tl.load(s_ptr + h, mask=h_mask, other=0.0).to(tl.float32)
+    b_val = tl.load(b_ptr + h, mask=h_mask, other=0.0).to(tl.float32)
 
-    offs = tl.arange(0, BLOCK_D)
-    mask = offs < D
-    q_val = tl.load(q_ptr + t * q_s0 + h * q_s1 + offs, mask=mask)
-    factor_q = (lp * s_val + b_val).to(q_val.dtype)
+    q_ptrs = q_ptr + t * q_s0 + h[:, None].to(tl.int64) * q_s1 + d[None, :]
+    q_val = tl.load(q_ptrs, mask=mask)
+    factor_q = (lp * s_val + b_val).to(q_val.dtype)[:, None]
     scaled = (q_val.to(tl.float32) * factor_q.to(tl.float32)).to(q_val.dtype)
-    tl.store(out_ptr + t * out_s0 + h * out_s1 + offs, scaled, mask=mask)
+    out_ptrs = out_ptr + t * out_s0 + h[:, None].to(tl.int64) * out_s1 + d[None, :]
+    tl.store(out_ptrs, scaled, mask=mask)
 
 
 def ssmax_scale_q(
@@ -52,7 +59,10 @@ def ssmax_scale_q(
     if num_tokens == 0 or num_heads == 0 or head_dim == 0:
         return q if inplace else q.clone()
     out = q if inplace else torch.empty_like(q)
-    _ssmax_scale_q_kernel[(num_tokens, num_heads)](
+    block_h = min(16, triton.next_power_of_2(num_heads))
+    block_d = triton.next_power_of_2(head_dim)
+    grid = (num_tokens, triton.cdiv(num_heads, block_h))
+    _ssmax_scale_q_kernel[grid](
         q,
         out,
         log1p_pos,
@@ -63,9 +73,11 @@ def ssmax_scale_q(
         out.stride(0),
         out.stride(1),
         log1p_pos.stride(0),
+        num_heads,
         D=head_dim,
-        BLOCK_D=triton.next_power_of_2(head_dim),
-        num_warps=2 if head_dim <= 128 else 4,
+        BLOCK_H=block_h,
+        BLOCK_D=block_d,
+        num_warps=4 if block_h * block_d >= 1024 else 2,
     )
     return out
 
