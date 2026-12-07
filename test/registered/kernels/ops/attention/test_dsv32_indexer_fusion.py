@@ -549,7 +549,7 @@ def test_k_nope_store_dispatch_skips_hadamard_for_non_neox():
     torch.testing.assert_close(deq_fused, deq_unfused, rtol=0.1, atol=0.15)
 
 
-def test_k_nope_store_dispatch_without_fusion_keeps_main_store():
+def test_k_nope_store_dispatch_without_fusion_uses_unfused_store():
     """A NoPE indexer without fusion (Kimi K3.1) must store index K through
     _store_index_k_cache, not the fused NoPE store sized for ML4's FP8 pages."""
     from types import SimpleNamespace

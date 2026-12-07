@@ -551,8 +551,8 @@ def _ml4_model_with_nope_indexer(*, is_sm100: bool) -> Indexer:
 
 class TestMistralLarge4NopeIndexer(CustomTestCase):
     def test_nope_indexer_layers_take_skip_rope_only_on_sm100(self):
-        """Off SM100 a NoPE indexer layer with SSMax must build with main's identity rope;
-        the skip_rope path it took on every GPU needs the SM100-only fused indexer."""
+        """Off SM100 a NoPE indexer layer with SSMax keeps an identity rope;
+        skip_rope needs the SM100-only fused NoPE indexer and raises without it."""
         for is_sm100 in (False, True):
             with self.subTest(is_sm100=is_sm100):
                 indexer = _ml4_model_with_nope_indexer(is_sm100=is_sm100)
