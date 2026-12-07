@@ -42,7 +42,7 @@ from sglang.srt.models.deepseek_v2 import (
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
-from sglang.srt.utils import get_device_sm, is_cuda, is_hip
+from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_gfx95_supported
 
 _LEROPE_ALPHA = "model.lerope_alpha"
@@ -417,21 +417,19 @@ class MistralLarge4Model(DeepseekV2Model):
             forward_batch.ssmax_log1p_positions = prev_ssmax_cache
 
     def _configure_moe_layers(self) -> None:
+        is_sm100 = get_platform().is_sm100
         routed_quant_stream = (
             torch.cuda.Stream()
-            if is_cuda()
-            and get_platform().is_blackwell
-            and get_moe_runner_backend().is_flashinfer_trtllm()
+            if is_sm100 and get_moe_runner_backend().is_flashinfer_trtllm()
             else None
         )
-        widen_tiny_router_gemm = is_cuda() and get_device_sm() >= 100
         for layer in self.layers[self.start_layer : self.end_layer]:
             mlp = layer.mlp
             if not isinstance(mlp, DeepseekV2MoE):
                 continue
             mlp.routed_quant_stream = routed_quant_stream
             # Picked, not measured: tiny_gemm for the 128x6144 router up to 64 rows.
-            if widen_tiny_router_gemm and mlp.gate.tiny_router_gemm_max_tokens > 0:
+            if is_sm100 and mlp.gate.tiny_router_gemm_max_tokens > 0:
                 mlp.gate.tiny_router_gemm_max_tokens = 64
 
     def local_attention_layers(self) -> list[MistralLarge4AttentionMLA]:
