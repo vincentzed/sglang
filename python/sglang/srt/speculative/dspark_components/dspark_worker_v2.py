@@ -595,10 +595,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 self._verify_epilogue.capture_hook
             )
             if (
-                (
-                    envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
-                    or self._ring_static
-                )
+                (envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get() or self._ring_static)
                 and static_epilogue_supported
                 and is_cuda()
             ):
