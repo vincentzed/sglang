@@ -451,8 +451,8 @@ def test_k_nope_store_matches_identity_rope(hadamard, neox, tokens):
     assert torch.equal(out_cache, ref_cache)
 
 
-def test_k_nope_store_dispatch_skips_hadamard_when_apply_hadamard_false():
-    """NoPE index-K dispatch must not Hadamard-rotate K when apply_hadamard=False (Kimi K3.1)."""
+def test_k_nope_store_dispatch_skips_hadamard_for_non_neox():
+    """ML4's NoPE index-K fused store (non-neox, apply_hadamard=True) must not Hadamard-rotate K."""
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -477,13 +477,14 @@ def test_k_nope_store_dispatch_skips_hadamard_when_apply_hadamard_false():
     key = torch.randn(tokens, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=g)
     positions = torch.arange(tokens, dtype=torch.int64, device=dev)
 
-    # Kimi K3.1 shape: NoPE (skip_rope), neox (fused_indexer_hadamard=True), apply_hadamard=False.
+    # ML4 shape: NoPE (skip_rope) with fusion, not neox (fused_indexer_hadamard=False).
     indexer = object.__new__(Indexer)
     torch.nn.Module.__init__(indexer)
     indexer.skip_rope = True
-    indexer.is_neox_style = True
-    indexer.apply_hadamard = False
-    indexer.fused_indexer_hadamard = True
+    indexer.use_dsa_indexer_fusion = True
+    indexer.is_neox_style = False
+    indexer.apply_hadamard = True
+    indexer.fused_indexer_hadamard = False
     indexer.fp4_index_k = False
     indexer.k_norm = LayerNorm(HEAD_DIM, eps=EPS, dtype=torch.float32).to(dev)
     with torch.no_grad():
