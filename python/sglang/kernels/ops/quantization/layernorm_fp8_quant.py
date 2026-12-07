@@ -8,6 +8,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.quantization.fp8_kernel import (
+    create_per_token_group_quant_fp8_output_scale,
+)
+
 
 @triton.jit
 def _layernorm_fp8_quant_ue8m0_kernel(
@@ -20,7 +24,6 @@ def _layernorm_fp8_quant_ue8m0_kernel(
     stride_q_m,
     aligned_m,
     eps,
-    K: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     BLOCK_G: tl.constexpr,
     PACKED_GROUPS: tl.constexpr,
@@ -28,6 +31,7 @@ def _layernorm_fp8_quant_ue8m0_kernel(
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
 ):
+    K = NUM_GROUPS * 128
     row = tl.program_id(0).to(tl.int64)
     x_row_ptr = x_ptr + row * stride_x_m
     q_row_ptr = q_out_ptr + row * stride_q_m
@@ -69,7 +73,9 @@ def _layernorm_fp8_quant_ue8m0_kernel(
     shifts = (tl.arange(0, 4) * 8)[None, :]
     packed = tl.sum(exp_4 << shifts, axis=1)
     p = tl.arange(0, BLOCK_PG)
-    tl.store(s_out_ptr + p.to(tl.int64) * aligned_m + row, packed, mask=p < PACKED_GROUPS)
+    tl.store(
+        s_out_ptr + p.to(tl.int64) * aligned_m + row, packed, mask=p < PACKED_GROUPS
+    )
 
 
 def fused_layernorm_fp8_quant_ue8m0(
@@ -82,7 +88,8 @@ def fused_layernorm_fp8_quant_ue8m0(
 
     Returns ``(q_fp8 [M, K] float8_e4m3fn, packed_scales [M, ceil(K/512)] int32)``
     with TMA-aligned column-major scale stride ``(1, ceil_align(M, 4))`` for SM100
-    DeepGEMM block-FP8 GEMM.
+    DeepGEMM block-FP8 GEMM. One program holds a whole row in registers, and
+    ``tl.float8e4nv`` makes the kernel NVIDIA-only.
     """
     m, k = x.shape
     assert k % 128 == 0, f"K must be divisible by 128, got {k}"
@@ -90,10 +97,16 @@ def fused_layernorm_fp8_quant_ue8m0(
     block_g = max(4, triton.next_power_of_2(num_groups))
     packed_groups = (num_groups + 3) // 4
     block_pg = block_g // 4
-    aligned_m = ((m + 3) // 4) * 4
 
     q_out = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
-    s_buf = torch.empty((packed_groups, aligned_m), dtype=torch.int32, device=x.device)
+    s_out = create_per_token_group_quant_fp8_output_scale(
+        x.shape,
+        x.device,
+        128,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
     if m > 0:
         num_warps = 8 if block_g >= 32 else 4
         _layernorm_fp8_quant_ue8m0_kernel[(m,)](
@@ -101,12 +114,11 @@ def fused_layernorm_fp8_quant_ue8m0(
             weight if weight is not None else x,
             bias if bias is not None else x,
             q_out,
-            s_buf,
+            s_out,
             x.stride(0),
             q_out.stride(0),
-            aligned_m,
+            s_out.stride(1),
             eps,
-            K=k,
             NUM_GROUPS=num_groups,
             BLOCK_G=block_g,
             PACKED_GROUPS=packed_groups,
@@ -115,4 +127,4 @@ def fused_layernorm_fp8_quant_ue8m0(
             HAS_BIAS=bias is not None,
             num_warps=num_warps,
         )
-    return q_out, s_buf.transpose(-1, -2)[:m, :]
+    return q_out, s_out
