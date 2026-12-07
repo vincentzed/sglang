@@ -946,7 +946,7 @@ class TestPrepareServerArgs(CustomTestCase):
         )
 
     def test_modelopt_mixed_nvfp4_experts_scoped_to_ml4_on_sm100(self):
-        """Other modelopt_mixed NVFP4-expert checkpoints keep main's MoE resolution."""
+        """Only ML4 on SM100 resolves modelopt_mixed NVFP4 experts as NVFP4 MoE."""
         from sglang.srt.configs.quant_utils import has_modelopt_mixed_nvfp4_experts
 
         quant = {
