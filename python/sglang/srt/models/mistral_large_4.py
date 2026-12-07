@@ -67,9 +67,6 @@ def _kv_readers_are_nope(config: PretrainedConfig, layer_id: int) -> bool:
 
 
 class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
-    dcp_v_preproject = True
-    fuse_bmm_without_q_lora = True
-
     def __init__(
         self,
         config: PretrainedConfig,
@@ -99,6 +96,10 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             **kwargs,
         )
         self.has_rope = has_rope
+        # The alt-stream Q/latent overlap, DCP V pre-projection and BMM+attention
+        # fusion are validated on SM100 only.
+        self._sm100_fast_paths = get_platform().is_sm100
+        self.dcp_v_preproject = self.fuse_bmm_without_q_lora = self._sm100_fast_paths
         self.kv_source_layer_id = kv_source_layer_ids(config)[layer_id]
         if not has_rope:
             self._build_nope_projections(quant_config=quant_config, prefix=prefix)
@@ -215,7 +216,8 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         run_indexer = self.use_dsa and self.should_run_indexer(prev_topk_indices)
         if (
-            not run_indexer
+            self._sm100_fast_paths
+            and not run_indexer
             and self.save_kv_cache
             and self.alt_stream is not None
             and get_is_capture_mode()
@@ -270,7 +272,8 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
                 fusion_plan=fusion_plan,
             )
         if (
-            self.alt_stream is not None
+            self._sm100_fast_paths
+            and self.alt_stream is not None
             and get_is_capture_mode()
             and self.use_dsa
             and self.should_run_indexer(prev_topk_indices)
@@ -374,7 +377,10 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
 
 class MistralLarge4DecoderLayer(DeepseekV2DecoderLayer):
     attention_cls = MistralLarge4AttentionMLA
-    enable_silu_fp8_down_fusion = True
+
+    @property
+    def enable_silu_fp8_down_fusion(self) -> bool:
+        return get_platform().is_sm100
 
 
 class MistralLarge4Model(DeepseekV2Model):
