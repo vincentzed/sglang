@@ -155,8 +155,8 @@ def _get_workspace(*, hidden: int, eps: float, tp_group) -> Optional[_LamportWor
 def warmup_ml4_lamport_workspace(
     *, hidden: int, eps: float, tp_group
 ) -> Optional[_LamportWorkspace]:
-    """Opt tp_group in and build the Lamport workspace eagerly (outside CUDA graph
-    capture); a no-op when the path does not apply (hidden size, TP size, flag or GPU)."""
+    """Opt tp_group in and build the Lamport workspace now, outside CUDA graph capture;
+    a no-op when the path does not apply (hidden size, TP size, flag or GPU)."""
     if tp_group is None or not _lamport_supported(
         hidden=int(hidden), world_size=tp_group.world_size
     ):
