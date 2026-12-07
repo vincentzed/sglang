@@ -1446,6 +1446,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     commit_lens=accept.accept_lens,
                     bs=bs,
                     run_compact=run_compact,
+                    can_run_cuda_graph=can_run_cuda_graph,
                 )
         logits_output.hidden_states = None
 
