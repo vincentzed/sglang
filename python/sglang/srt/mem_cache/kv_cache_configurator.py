@@ -168,19 +168,17 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # HiSparse copies every latent layer, so it keeps the consumers' latent
-    # buffers even where index keys are elided. MoRI / Ascend do not register or
-    # skip 0-row KV entries; Mooncake / NIXL / fake PD and non-NPU HiCache do
-    # (NPU + HiCache is gated in _should_elide_dsa_index_k).
+    # HiSparse copies every latent layer, so it keeps the consumers' latent buffers;
+    # MoRI / Ascend PD do not skip 0-row KV entries (NPU HiCache: _should_elide_dsa_index_k).
+    memory_config = get_memory()
     disagg = get_disagg()
-    pd_supported = (
-        disagg.disaggregation_mode == "null"
-        or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
-    )
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
-        and not get_memory().enable_hisparse
-        and pd_supported
+        and not memory_config.enable_hisparse
+        and (
+            disagg.disaggregation_mode == "null"
+            or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
+        )
     )
 
 
