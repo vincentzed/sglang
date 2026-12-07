@@ -492,7 +492,7 @@ _ML4_SCOPING_CASES = {
 }
 
 
-def _build_single_group_moe(arch_fields: dict):
+def _build_single_group_moe(arch_fields: dict, *, topk=None):
     """A DeepseekV2MoE with ML4's routing shape: one group, no bias, no fused shared."""
     config = SimpleNamespace(
         routed_scaling_factor=1.0,
@@ -543,6 +543,11 @@ def _build_single_group_moe(arch_fields: dict):
             return_value=SimpleNamespace(e_score_correction_bias=None),
         ),
         patch.object(deepseek_v2_mod, "get_moe_impl_class", return_value=_experts_cls),
+        (
+            patch.object(deepseek_v2_mod, "TopK", return_value=topk)
+            if topk is not None
+            else contextlib.nullcontext()
+        ),
         patch.object(
             deepseek_v2_mod,
             "SboFlags",
@@ -604,21 +609,15 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
     def test_routed_nvfp4_prequant_scoped_to_ml4(self):
         for is_ml4 in (False, True):
             with self.subTest(is_ml4=is_ml4):
-                moe = object.__new__(DeepseekV2MoE)
-                nn.Module.__init__(moe)
-                moe.is_mistral_large_4 = is_ml4
-                moe._routed_mxfp8_prequant_static_enabled = False
-                moe._enable_a2a_moe = False
-                moe._fuse_shared_experts_inside_sbo = False
-                moe._shared_expert_tp1 = False
-                moe._deferred_finalize_max_tokens = 0
-                moe.num_fused_shared_experts = 0
-                moe.routed_scaling_factor = 1.0
-                moe._maybe_quant_moe_input_once = lambda h: None
-                moe.gate = lambda h, alloc: torch.zeros(h.shape[0], 2)
-                moe.topk = lambda h, r: SimpleNamespace(
-                    format=deepseek_v2_mod.TopKOutputFormat.STANDARD
+                moe, _ = _build_single_group_moe(
+                    _ML4_TEXT if is_ml4 else _ML3_TEXT,
+                    topk=MagicMock(
+                        return_value=SimpleNamespace(
+                            format=deepseek_v2_mod.TopKOutputFormat.STANDARD
+                        )
+                    ),
                 )
+                moe.gate = lambda h, alloc: torch.zeros(h.shape[0], 2)
                 moe._forward_shared_experts = lambda h, *args, **kwargs: h * 2.0
 
                 alt_stream = SimpleNamespace(wait_stream=MagicMock())
@@ -722,15 +721,7 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
     def test_eager_shared_expert_overlap_scoped_to_ml4(self):
         for is_ml4 in (False, True):
             with self.subTest(is_ml4=is_ml4):
-                moe = object.__new__(DeepseekV2MoE)
-                nn.Module.__init__(moe)
-                moe.is_mistral_large_4 = is_ml4
-                moe.shared_experts = None
-                moe.num_fused_shared_experts = 0
-                moe._fuse_shared_experts_inside_sbo = False
-                moe.routed_scaling_factor = 1.0
-                moe._shared_expert_tp1 = False
-                moe._maybe_quant_moe_input_once = lambda h: None
+                moe, _ = _build_single_group_moe(_ML4_TEXT if is_ml4 else _ML3_TEXT)
                 moe.gate_and_topk = lambda *args, **kwargs: object()
 
                 alt_stream = SimpleNamespace(wait_stream=MagicMock())
