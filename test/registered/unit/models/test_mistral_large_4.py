@@ -2,6 +2,7 @@
 the scoping of ML4-only MoE/MLP paths, and KV-sharing-aware pipeline stages."""
 
 import contextlib
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -18,7 +19,6 @@ import sglang.srt.models.dspark_mla as dspark_mla_mod
 from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.distributed.utils import (
-    _validate_pp_kv_sharing_partition,
     get_pp_indices,
 )
 from sglang.srt.environ import envs
@@ -837,34 +837,41 @@ class TestMistralLarge4PipelineParallel(CustomTestCase):
 
     def test_custom_valid_partition_accepted(self):
         for partitions in ([35, 37], [34, 38], [16, 19, 37]):
-            with self.subTest(partitions=partitions):
-                _validate_pp_kv_sharing_partition(
-                    partitions,
-                    _ML4_KV_SOURCES,
-                    ",".join(map(str, partitions)),
-                )
-
-    def test_custom_invalid_partition_names_provider_and_consumers(self):
-        for partitions, expected_consumer in (
-            ([36, 36], 39),
-            ([24, 24, 24], 51),
-            ([18, 18, 18, 18], 39),
-        ):
             part = ",".join(map(str, partitions))
             with (
                 self.subTest(partition=part),
+                patch.dict(os.environ, {"SGLANG_PP_LAYER_PARTITION": part}),
+            ):
+                self.assertEqual(
+                    get_pp_indices(
+                        _ML4_NUM_LAYERS,
+                        len(partitions) - 1,
+                        len(partitions),
+                        kv_source_layers=_ML4_KV_SOURCES,
+                    ),
+                    (_ML4_NUM_LAYERS - partitions[-1], _ML4_NUM_LAYERS),
+                )
+
+    def test_custom_partition_splitting_kv_sharing_layers_raises(self):
+        for part in ("36,36", "24,24,24", "18,18,18,18"):
+            with (
+                self.subTest(partition=part),
+                patch.dict(os.environ, {"SGLANG_PP_LAYER_PARTITION": part}),
                 self.assertRaisesRegex(
                     ValueError,
-                    rf"SGLANG_PP_LAYER_PARTITION=.*{expected_consumer}.*provider layer 35",
+                    r"SGLANG_PP_LAYER_PARTITION=.*KV-sharing layers 35-71",
                 ),
             ):
-                _validate_pp_kv_sharing_partition(partitions, _ML4_KV_SOURCES, part)
+                get_pp_indices(
+                    _ML4_NUM_LAYERS,
+                    0,
+                    len(part.split(",")),
+                    kv_source_layers=_ML4_KV_SOURCES,
+                )
 
-    def test_pp_size_exceeding_atomic_spans_raises_clear_error(self):
-        # ML4 has 36 indivisible spans ([0]..[34], [35..71]).
-        with self.assertRaisesRegex(
-            ValueError, r"at most 36 stages.*provider layer 35"
-        ):
+    def test_pp_size_exceeding_layer_groups_raises(self):
+        # ML4 has 36 layer groups: [0]..[34] and [35..71].
+        with self.assertRaisesRegex(ValueError, r"Cannot split 36 .* into 37"):
             get_pp_indices(_ML4_NUM_LAYERS, 0, 37, kv_source_layers=_ML4_KV_SOURCES)
 
 
