@@ -352,6 +352,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         indexer_nope_flags = getattr(config, "indexer_nope_layer_flags", None)
         if indexer_nope_flags is not None and indexer_nope_flags[layer_id]:
             rope_head_dim = 0
+            # Unrounded FP32 Q scale, matching the NoPE fused K store kernel.
+            scale_fmt = None
         self.skip_rope = rope_head_dim == 0
         self.apply_hadamard = getattr(config, "index_apply_hadamard", True)
         self.bf16_head_gate = getattr(config, "index_bf16_head_gate", False)
@@ -898,6 +900,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 input_scale=x_scale,
             )
         return self.wq_b(self._norm_q_lora(q_lora))[0]
+
     def _fused_k_weights(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1535,7 +1538,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q.contiguous(),
                 weights_raw,
                 self.softmax_scale,
-                self.scale_fmt if self.bf16_head_gate else None,
+                self.scale_fmt,
                 bf16_head_gate=self.bf16_head_gate,
                 ssmax_log1p_pos=ssmax_log1p_pos,
                 ssmax_s=self.ssmax_scaling_s,
