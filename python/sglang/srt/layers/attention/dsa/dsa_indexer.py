@@ -28,6 +28,7 @@ from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_fp8_fnuz
 from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_dcp import (
     dcp_all_gather_rows_,
@@ -510,6 +511,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Prefill extends with at least this many rows split the indexer (logits and
         # top-k) across the attention-TP ranks; None never splits.
         self.tp_split_min_rows: Optional[int] = None
+        self._split_lite_topk_rows = get_platform().is_sm100 and is_mistral_large_4(
+            config
+        )
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -664,7 +668,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
         allow_per_layer_nope = (
-            not is_neox_style
+            get_platform().is_sm100
+            and not is_neox_style
             and getattr(config, "indexer_nope_layer_flags", None) is not None
         )
         return (
@@ -1361,7 +1366,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return
         if self.skip_rope:
             if (
-                not _is_fp8_fnuz
+                _is_cuda
                 and not self.fp4_index_k
                 and out_cache_loc is not None
                 and not dsa_shards_index_k()
@@ -2190,10 +2195,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
         ):
-            tp_split = self._indexer_tp_split(
-                forward_batch=forward_batch, q_offset=q_offset
+            tp_split = (
+                self._indexer_tp_split(forward_batch=forward_batch, q_offset=q_offset)
+                if self._split_lite_topk_rows
+                else None
             )
-            if tp_split is not None and not _use_aiter_gfx95:
+            if tp_split is not None:
                 row_lo, row_hi = tp_split.row_lo, tp_split.row_hi
                 dst = torch.empty(
                     (row_hi - row_lo, self.index_topk),
@@ -2886,7 +2893,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if self.use_gfx950_fused_indexer:
             fused_topk = self._gfx950_fused_decode(
                 x,
-                self._norm_q_lora(q_lora),
+                q_lora,
                 positions,
                 forward_batch,
                 layer_id,
@@ -2938,7 +2945,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora
         ):
             q_fp8, weights = self.rocm_nope_prologue.forward(
-                self, x, self._norm_q_lora(q_lora), forward_batch, layer_id, act_quant
+                self, x, q_lora, forward_batch, layer_id, act_quant
             )
         elif is_graph_dsa_split_op_surface(forward_batch):
             # Prefill under PCG/BCG (including CP) runs the whole indexer as one eager,
