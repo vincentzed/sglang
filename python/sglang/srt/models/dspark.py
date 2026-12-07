@@ -616,6 +616,8 @@ class DSparkDraftMixin:
     # --speculative-dspark-lm-head-dtype also quantizes the markov_w2 bias projection.
     quantize_markov_bias = False
     rnn_head_cls: type[RNNHead] = RNNHead
+    # forward embeds the draft block itself, so the proposer passes no input embeds.
+    owns_block_embedding = False
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)

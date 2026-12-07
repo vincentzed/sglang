@@ -179,6 +179,7 @@ class Ernie5_5DSparkStage(Ernie5_5DecoderLayer):
 class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
     # The draft embeds and projects through the target's vocabulary modules.
     uses_own_vocab_modules = False
+    owns_block_embedding = False
 
     def __init__(
         self,
