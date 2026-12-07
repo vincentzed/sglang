@@ -1634,11 +1634,8 @@ class TestDflashDraftKvBudget(CustomTestCase):
         )
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-        runner = _make_model_runner(
-            self,
-            page_size=page_size,
-            **{"speculative_num_draft_tokens": 8, **publish},
-        )
+        publish.setdefault("speculative_num_draft_tokens", 8)
+        runner = _make_model_runner(self, page_size=page_size, **publish)
         draft = SimpleNamespace(
             dtype=torch.bfloat16,
             kv_lora_rank=512,
