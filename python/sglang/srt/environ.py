@@ -639,6 +639,8 @@ class Envs:
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
+    # Run the Mistral Large 4 DSpark draft's BF16 projections as block-FP8 copies
+    # built at load (SM100 DeepGEMM UE8M0).
     SGLANG_DSPARK_DRAFT_FP8 = EnvBool(True)
     SGLANG_ML4_LAMPORT_AR = EnvBool(True)
     # Walk a vanilla rank-256 markov head with the fused int8 kernel in the folded
