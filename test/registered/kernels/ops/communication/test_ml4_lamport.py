@@ -162,7 +162,12 @@ def test_lamport_declines_other_shapes() -> None:
 def test_lamport_declines_unwarmed_group() -> None:
     """A TP group no model warmed up (every model but ML4) takes the generic path at ML4's shape."""
     coord = _init_world()
-    unwarmed = SimpleNamespace(world_size=coord.world_size)
+    # The real group's ranks and process group under another identity: only the opt-in differs.
+    unwarmed = SimpleNamespace(
+        rank_in_group=coord.rank_in_group,
+        world_size=coord.world_size,
+        device_group=coord.device_group,
+    )
     partial, residual = _inputs(4, step=0)
     assert (
         maybe_lamport_allreduce_add_rmsnorm(
