@@ -705,11 +705,11 @@ def _plain_yarn_rope(config) -> DeepseekScalingRotaryEmbedding:
 class _MistralLarge4DSparkMLP(DFlashMLP):
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
-        self._gate_up_fp8: Optional[_Fp8BlockDraftWeight] = None
+        self._gate_up_proj_fp8: Optional[_Fp8BlockDraftWeight] = None
         self._down_proj_fp8: Optional[_Fp8BlockDraftWeight] = None
 
     def build_fp8_weight_copies(self) -> None:
-        self._gate_up_fp8 = (
+        self._gate_up_proj_fp8 = (
             _Fp8BlockDraftWeight.maybe_pack(self.gate_up_proj.weight)
             if isinstance(self.gate_up_proj.quant_method, UnquantizedLinearMethod)
             and self.gate_up_proj.bias is None
@@ -723,7 +723,9 @@ class _MistralLarge4DSparkMLP(DFlashMLP):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up = _fp8_linear(x, self._gate_up_fp8, lambda t: self.gate_up_proj(t)[0])
+        gate_up = _fp8_linear(
+            x, self._gate_up_proj_fp8, lambda t: self.gate_up_proj(t)[0]
+        )
         return _fp8_linear(
             self.act_fn(gate_up),
             self._down_proj_fp8,
@@ -1032,9 +1034,9 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             for name, weight in weights
             if (target := mistral_large_4_dspark_weight_name(name)) is not None
         )
-        self._build_fp8_draft_copies()
+        self._build_fp8_weight_copies()
 
-    def _build_fp8_draft_copies(self) -> None:
+    def _build_fp8_weight_copies(self) -> None:
         if not _dspark_draft_fp8_available():
             return
         for layer in self.layers:
