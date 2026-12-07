@@ -1358,6 +1358,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> None:
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
+        if self.skip_rope and not self.use_dsa_indexer_fusion:
+            self._store_index_k_cache(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                key=self.k_norm(key_raw),
+                act_quant=act_quant,
+                out_cache_loc=out_cache_loc,
+            )
+            return
         pool = get_token_to_kv_pool()
         page_size = pool.index_page_size
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
