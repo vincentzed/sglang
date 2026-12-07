@@ -406,25 +406,16 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         """Update in place so existing cache references see the LeRoPE frequencies."""
         assert lerope_alpha.shape == (self.rotary_dim // 2,), lerope_alpha.shape
         assert not _is_npu, "LeRoPE does not rebuild the NPU cos/sin tables"
-        device = self.cos_sin_cache.device
-        self.lerope_alpha = lerope_alpha.detach().to(device=device, dtype=torch.float32)
+        self.lerope_alpha = lerope_alpha.detach().to(
+            device=self.cos_sin_cache.device, dtype=torch.float32
+        )
         with torch.no_grad():
-            inv_freq = self._compute_inv_freq(self.scaling_factor).to(
-                device=device, dtype=torch.float32
+            cache = self._compute_cos_sin_cache()
+            assert cache.shape == self.cos_sin_cache.shape, (
+                cache.shape,
+                self.cos_sin_cache.shape,
             )
-            num_pos, cache_dim = self.cos_sin_cache.shape
-            assert cache_dim == self.rotary_dim, (cache_dim, self.rotary_dim)
-            # Picked, not measured: 64K-row chunks keep the fp32 temporaries to a few MB.
-            chunk_size = 65536
-            for start in range(0, num_pos, chunk_size):
-                t = torch.arange(
-                    start,
-                    min(start + chunk_size, num_pos),
-                    device=device,
-                    dtype=torch.float32,
-                )
-                _, rows = self._cos_sin_rows(t, inv_freq)
-                self.cos_sin_cache[start : start + t.numel()].copy_(rows)
+            self.cos_sin_cache.copy_(cache)
         self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
@@ -504,15 +495,6 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         )
         return inv_freq
 
-    def _cos_sin_rows(
-        self, t: torch.Tensor, inv_freq: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """(freqs, [cos | sin] * mscale) for positions t."""
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos() * self.mscale
-        sin = freqs.sin() * self.mscale
-        return freqs, torch.cat((cos, sin), dim=-1)
-
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         inv_freq = self._compute_inv_freq(self.scaling_factor)
         t = torch.arange(
@@ -520,7 +502,10 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             device=self.device,
             dtype=torch.float32,
         )
-        freqs, cache = self._cos_sin_rows(t, inv_freq)
+        freqs = torch.einsum("i,j -> ij", t, inv_freq)
+        cos = freqs.cos() * self.mscale
+        sin = freqs.sin() * self.mscale
+        cache = torch.cat((cos, sin), dim=-1)
         if _is_npu:
             emb = torch.cat((freqs, freqs), dim=-1)
             self.cos_cached_total = torch.cos(emb) * self.mscale
