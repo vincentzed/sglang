@@ -21,55 +21,55 @@ def _layernorm_fp8_quant_ue8m0_kernel(
     aligned_m,
     eps,
     K: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    PACKED_GROUPS: tl.constexpr,
+    BLOCK_PG: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
-    PACKED_GROUPS: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     x_row_ptr = x_ptr + row * stride_x_m
     q_row_ptr = q_out_ptr + row * stride_q_m
-    offs_g = tl.arange(0, 128)
 
-    # Pass 1: mean and variance in FP32 over the full row.
-    sum_x = tl.zeros((), dtype=tl.float32)
-    sum_x2 = tl.zeros((), dtype=tl.float32)
-    num_groups: tl.constexpr = K // 128
-    for g in tl.static_range(0, num_groups):
-        cols = g * 128 + offs_g
-        vals = tl.load(x_row_ptr + cols).to(tl.float32)
-        sum_x += tl.sum(vals, axis=0)
-        sum_x2 += tl.sum(vals * vals, axis=0)
+    g = tl.arange(0, BLOCK_G)[:, None]
+    c = tl.arange(0, 128)[None, :]
+    g_mask = g < NUM_GROUPS
+    cols = g * 128 + c
 
-    mean = sum_x / K
-    var = tl.maximum(sum_x2 / K - mean * mean, 0.0)
+    # Single vectorized HBM load of the entire row [BLOCK_G, 128].
+    vals = tl.load(x_row_ptr + cols, mask=g_mask, other=0.0).to(tl.float32)
+
+    mean = tl.sum(vals) / K
+    diff = tl.where(g_mask, vals - mean, 0.0)
+    var = tl.sum(diff * diff) / K
     rstd = tl.rsqrt(var + eps)
 
-    # Pass 2: normalize, quantize each 128-wide group to E4M3 with UE8M0 scale,
-    # and pack 4 consecutive group exponents per int32 in TMA column-major order.
-    for p in tl.static_range(0, PACKED_GROUPS):
-        packed = tl.zeros((), dtype=tl.int32)
-        for sub in tl.static_range(0, 4):
-            g = p * 4 + sub
-            if g < num_groups:
-                cols = g * 128 + offs_g
-                vals = tl.load(x_row_ptr + cols).to(tl.float32)
-                y = (vals - mean) * rstd
-                if HAS_WEIGHT:
-                    y = y * tl.load(w_ptr + cols).to(tl.float32)
-                if HAS_BIAS:
-                    y = y + tl.load(b_ptr + cols).to(tl.float32)
+    y = diff * rstd
+    if HAS_WEIGHT:
+        w = tl.load(w_ptr + cols, mask=g_mask, other=0.0).to(tl.float32)
+        y = y * w
+    if HAS_BIAS:
+        b = tl.load(b_ptr + cols, mask=g_mask, other=0.0).to(tl.float32)
+        y = y + b
 
-                amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-4)
-                sf = amax / 448.0
-                sf_bits = sf.to(tl.int32, bitcast=True)
-                exp_u8 = tl.minimum(
-                    tl.maximum(((sf_bits + 0x7FFFFF) >> 23) & 0xFF, 1), 254
-                )
-                scale_f32 = (exp_u8 << 23).to(tl.float32, bitcast=True)
-                q_vals = tl.clamp(y / scale_f32, -448.0, 448.0).to(tl.float8e4nv)
-                tl.store(q_row_ptr + cols, q_vals)
-                packed = packed | (exp_u8 << (sub * 8))
-        tl.store(s_out_ptr + p * aligned_m + row, packed)
+    # Per-128-element UE8M0 block scale across all groups simultaneously.
+    amax = tl.maximum(tl.max(tl.abs(y), axis=1), 1e-4)
+    sf = amax / 448.0
+    sf_bits = sf.to(tl.int32, bitcast=True)
+    exp_u8 = tl.minimum(tl.maximum(((sf_bits + 0x7FFFFF) >> 23) & 0xFF, 1), 254)
+    scale_f32 = (exp_u8 << 23).to(tl.float32, bitcast=True)
+
+    q_vals = tl.clamp(y / scale_f32[:, None], -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(q_row_ptr + cols, q_vals, mask=g_mask)
+
+    # Pack 4 consecutive UE8M0 exponents per int32 in TMA column-major order.
+    exp_masked = tl.where(tl.arange(0, BLOCK_G) < NUM_GROUPS, exp_u8, 0)
+    exp_4 = tl.reshape(exp_masked, [BLOCK_PG, 4])
+    shifts = (tl.arange(0, 4) * 8)[None, :]
+    packed = tl.sum(exp_4 << shifts, axis=1)
+    p = tl.arange(0, BLOCK_PG)
+    tl.store(s_out_ptr + p.to(tl.int64) * aligned_m + row, packed, mask=p < PACKED_GROUPS)
 
 
 def fused_layernorm_fp8_quant_ue8m0(
@@ -86,12 +86,16 @@ def fused_layernorm_fp8_quant_ue8m0(
     """
     m, k = x.shape
     assert k % 128 == 0, f"K must be divisible by 128, got {k}"
-    packed_groups = (k // 128 + 3) // 4
+    num_groups = k // 128
+    block_g = max(4, triton.next_power_of_2(num_groups))
+    packed_groups = (num_groups + 3) // 4
+    block_pg = block_g // 4
     aligned_m = ((m + 3) // 4) * 4
 
     q_out = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
     s_buf = torch.empty((packed_groups, aligned_m), dtype=torch.int32, device=x.device)
     if m > 0:
+        num_warps = 8 if block_g >= 32 else 4
         _layernorm_fp8_quant_ue8m0_kernel[(m,)](
             x,
             weight if weight is not None else x,
@@ -103,9 +107,12 @@ def fused_layernorm_fp8_quant_ue8m0(
             aligned_m,
             eps,
             K=k,
+            NUM_GROUPS=num_groups,
+            BLOCK_G=block_g,
+            PACKED_GROUPS=packed_groups,
+            BLOCK_PG=block_pg,
             HAS_WEIGHT=weight is not None,
             HAS_BIAS=bias is not None,
-            PACKED_GROUPS=packed_groups,
-            num_warps=4,
+            num_warps=num_warps,
         )
     return q_out, s_buf.transpose(-1, -2)[:m, :]
