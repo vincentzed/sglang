@@ -57,6 +57,28 @@ def layer_flag(config: PretrainedConfig, name: str, layer_id: int) -> bool:
     return flags is not None and bool(flags[layer_id])
 
 
+class IdentityRotaryEmbedding(nn.Module):
+    """A cos=1, sin=0 table: the fused indexer kernels then leave the rope slice as is."""
+
+    def __init__(self, like: DeepseekScalingRotaryEmbedding):
+        super().__init__()
+        rows, width = like.cos_sin_cache.shape
+        cache = torch.cat(
+            [
+                torch.ones(rows, width // 2, dtype=torch.float32),
+                torch.zeros(rows, width // 2, dtype=torch.float32),
+            ],
+            dim=-1,
+        ).to(like.cos_sin_cache.device)
+        self.register_buffer("cos_sin_cache", cache, persistent=False)
+        self.head_size = like.head_size
+        self.rotary_dim = like.rotary_dim
+        self.is_neox_style = like.is_neox_style
+
+    def forward(self, positions, query, key, *args, **kwargs):
+        return query, key
+
+
 def _kv_readers_are_nope(config: PretrainedConfig, layer_id: int) -> bool:
     # A provider's consumers attend through its attn_mqa, so all of them count.
     return all(
@@ -399,6 +421,9 @@ class MistralLarge4Model(DeepseekV2Model):
                 requires_grad=False,
             )
         self._share_provider_attention()
+        # On SM100 the Indexer builds these layers with skip_rope instead.
+        if not get_platform().is_sm100:
+            self._skip_rope_on_nope_indexers()
         self._configure_moe_layers()
 
     def forward(
@@ -463,6 +488,17 @@ class MistralLarge4Model(DeepseekV2Model):
             # Under DCP every DSA attention call goes through this module.
             if hasattr(provider, "attn_mqa_for_dcp_decode"):
                 attn.attn_mqa_for_dcp_decode = provider.attn_mqa_for_dcp_decode
+
+    def _skip_rope_on_nope_indexers(self) -> None:
+        identity = None
+        for attn in self.local_attention_layers():
+            if attn.indexer is None or not layer_flag(
+                self.config, "indexer_nope_layer_flags", attn.layer_id
+            ):
+                continue
+            if identity is None:
+                identity = IdentityRotaryEmbedding(attn.indexer.rotary_emb)
+            attn.indexer.rotary_emb = identity
 
 
 _ML3_REMAPPING = {
@@ -687,7 +723,9 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
                 attn.rotary_emb,
                 attn.indexer.rotary_emb if attn.indexer is not None else None,
             ):
-                if rotary_emb is None:
+                if rotary_emb is None or isinstance(
+                    rotary_emb, IdentityRotaryEmbedding
+                ):
                     continue
                 if not isinstance(rotary_emb, DeepseekScalingRotaryEmbedding):
                     raise NotImplementedError(
