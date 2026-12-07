@@ -195,9 +195,12 @@ def concat_and_cast_q_fp8_heads(out, q_nope, q_rope=None):
     of two (ROPE may be 0; ``q_rope=None`` writes a zero tail)."""
     num_tokens, num_heads, nope_dim = q_nope.shape
     zero_rope = q_rope is None
-    rope_dim = out.shape[2] - nope_dim
     assert out.dtype == torch.float8_e4m3fn and out.shape[1] >= num_heads
-    assert zero_rope or q_rope.shape[-1] == rope_dim
+    assert out.shape[2] >= nope_dim, f"out {tuple(out.shape)} vs q_nope {nope_dim=}"
+    rope_dim = out.shape[2] - nope_dim
+    assert zero_rope or q_rope.shape[-1] == rope_dim, (
+        f"out {tuple(out.shape)} != q_nope {nope_dim=} + q_rope {tuple(q_rope.shape)}"
+    )
     if num_tokens == 0:
         return out
     block_h = 8
