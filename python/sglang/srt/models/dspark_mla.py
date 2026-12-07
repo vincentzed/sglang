@@ -267,9 +267,36 @@ class MistralDSparkMLAAttention(nn.Module):
     def assemble_k(self, k_nope: torch.Tensor, k_pe: torch.Tensor) -> torch.Tensor:
         return torch.cat([k_nope, k_pe.expand(-1, self.num_heads, -1)], dim=-1)
 
+    def _can_use_fused_qkv_rope_pad(self, x: torch.Tensor) -> bool:
+        return (
+            x.is_cuda
+            and self.rotary_emb is not None
+            and hasattr(self.rotary_emb, "cos_sin_cache")
+            and self.rotary_emb.cos_sin_cache.is_cuda
+            and self.qk_rope_head_dim > 0
+            and (self.qk_rope_head_dim & (self.qk_rope_head_dim - 1)) == 0
+            and not torch.compiler.is_compiling()
+        )
+
     def context_kv_from_latent_pe(
         self, positions: torch.Tensor, latent_pe: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self._can_use_fused_qkv_rope_pad(latent_pe):
+            from sglang.kernels.ops.speculative.dspark_mla_qkv_rope_pad import (
+                fused_dspark_mla_context_kv,
+            )
+
+            kv, k_pe = self._project_kv_raw(latent_pe)
+            return fused_dspark_mla_context_kv(
+                kv,
+                k_pe,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                v_head_dim=self.v_head_dim,
+                is_neox_style=self.rotary_emb.is_neox_style,
+            )
         k_nope, k_pe, v = self._project_kv_from_latent_pe(latent_pe)
         dummy_q = k_pe.new_empty(k_pe.shape)
         _, k_pe = self.rotary_emb(positions, dummy_q, k_pe)
@@ -315,11 +342,29 @@ class MistralDSparkMLAAttention(nn.Module):
         else:
             q = self.project_q(hidden_states)
             latent_pe, _ = self.kv_a_proj_with_mqa(hidden_states)
-        k_nope, k_pe, v = self._project_kv_from_latent_pe(latent_pe)
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], -1)
-        q_pe, k_pe = self.rotary_emb(positions, q_pe.contiguous(), k_pe)
-        q = torch.cat([q_nope, q_pe], dim=-1)
-        k = self.assemble_k(k_nope, k_pe)
+        if self._can_use_fused_qkv_rope_pad(hidden_states):
+            from sglang.kernels.ops.speculative.dspark_mla_qkv_rope_pad import (
+                fused_dspark_mla_qkv_rope_pad,
+            )
+
+            kv, k_pe = self._project_kv_raw(latent_pe)
+            q, k, v = fused_dspark_mla_qkv_rope_pad(
+                q,
+                kv,
+                k_pe,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                v_head_dim=self.v_head_dim,
+                is_neox_style=self.rotary_emb.is_neox_style,
+            )
+        else:
+            k_nope, k_pe, v = self._project_kv_from_latent_pe(latent_pe)
+            q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], -1)
+            q_pe, k_pe = self.rotary_emb(positions, q_pe.contiguous(), k_pe)
+            q = torch.cat([q_nope, q_pe], dim=-1)
+            k = self.assemble_k(k_nope, k_pe)
         attn_output = self.attn(q, k, v, forward_batch)
         if self.v_head_dim < self.head_dim:
             attn_output = attn_output.view(-1, self.num_heads, self.head_dim)[
