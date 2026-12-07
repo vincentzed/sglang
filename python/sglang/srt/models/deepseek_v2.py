@@ -764,6 +764,11 @@ def _scale_routed_and_add_shared(
     return routed
 
 
+# Picked, not measured: only eager (non-graph) ML4 forwards reach it; larger
+# batches keep the shared expert on the main stream.
+_DEFERRED_SHARED_OVERLAP_MAX_TOKENS = 512
+
+
 class DeepseekV2MoE(nn.Module):
     def __init__(
         self,
@@ -1733,8 +1738,7 @@ class DeepseekV2MoE(nn.Module):
             and self.alt_stream is not None
             and self.num_fused_shared_experts == 0
             and not self._fuse_shared_experts_inside_sbo
-            # Picked, not measured: larger batches keep the shared expert on the main stream.
-            and 0 < hidden_states.shape[0] <= 512
+            and 0 < hidden_states.shape[0] <= _DEFERRED_SHARED_OVERLAP_MAX_TOKENS
             and not is_in_breakable_cuda_graph()
             and not is_in_tc_piecewise_cuda_graph()
             and not torch.compiler.is_compiling()
