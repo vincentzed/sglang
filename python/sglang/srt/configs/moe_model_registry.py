@@ -2,7 +2,8 @@
 
 External model packages register architecture names before server-argument
 validation, without adding private architecture names to SGLang core.
-Only the primary architecture selects the model policy.
+Only the primary architecture selects the model policy, or for a Pixtral
+wrapper, its text_config's primary architecture.
 """
 
 from __future__ import annotations
