@@ -4,7 +4,7 @@ the K head dim) because the draft pool indexed by target ids is an MHA pool."""
 from __future__ import annotations
 
 import re
-from typing import Iterable, NamedTuple, Optional, Tuple, Union
+from typing import Callable, Iterable, NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -84,7 +84,7 @@ class _Fp8BlockDraftWeight:
         self.scale = scale
 
     @classmethod
-    def maybe_pack(cls, weight: torch.Tensor) -> Optional["_Fp8BlockDraftWeight"]:
+    def maybe_pack(cls, weight: torch.Tensor) -> Optional[_Fp8BlockDraftWeight]:
         if (
             not _dspark_draft_fp8_available()
             or weight.ndim != 2
@@ -102,6 +102,21 @@ class _Fp8BlockDraftWeight:
         return deepgemm_w8a8_block_fp8_linear_with_fallback(
             x, self.weight, [128, 128], self.scale
         )
+
+
+def _fp8_linear(
+    x: torch.Tensor,
+    fp8_copy: Optional[_Fp8BlockDraftWeight],
+    fallback: Callable[[torch.Tensor], torch.Tensor],
+    *,
+    all_reduce: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+) -> torch.Tensor:
+    """fallback(x), run on the block-FP8 copy for a CUDA BF16 x; all_reduce then
+    stands in for the reduction a row-parallel fallback does itself."""
+    if fp8_copy is None or not x.is_cuda or x.dtype != torch.bfloat16:
+        return fallback(x)
+    out = fp8_copy.linear(x)
+    return out if all_reduce is None else all_reduce(out)
 
 
 class MistralDSparkMLAAttention(nn.Module):
@@ -327,14 +342,12 @@ class MistralDSparkMLAAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if self._q_kv_a_fp8 is not None and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16:
-            q_kv_a = self._q_kv_a_fp8.linear(hidden_states)
-            q_flat, latent_pe = q_kv_a.split(
-                [self.q_size, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
+        if self._q_kv_a_weight is not None:
+            q_kv_a = _fp8_linear(
+                hidden_states,
+                self._q_kv_a_fp8,
+                lambda x: F.linear(x, self._q_kv_a_weight),
             )
-            q = q_flat.view(-1, self.num_heads, self.head_dim)
-        elif self._q_kv_a_weight is not None:
-            q_kv_a = F.linear(hidden_states, self._q_kv_a_weight)
             q_flat, latent_pe = q_kv_a.split(
                 [self.q_size, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
             )
@@ -371,17 +384,16 @@ class MistralDSparkMLAAttention(nn.Module):
                 ..., : self.v_head_dim
             ]
         attn_flat = attn_output.reshape(-1, self.num_heads * self.v_head_dim)
-        if (
-            self._o_proj_fp8 is not None
-            and attn_flat.is_cuda
-            and attn_flat.dtype == torch.bfloat16
-        ):
-            output = self._o_proj_fp8.linear(attn_flat)
-            if self.o_proj.reduce_results and self.o_proj.tp_size > 1:
-                output = get_parallel().attn_tp_group.all_reduce(output)
-            return output
-        output, _ = self.o_proj(attn_flat)
-        return output
+        return _fp8_linear(
+            attn_flat,
+            self._o_proj_fp8,
+            lambda x: self.o_proj(x)[0],
+            all_reduce=(
+                get_parallel().attn_tp_group.all_reduce
+                if self.o_proj.reduce_results and self.o_proj.tp_size > 1
+                else None
+            ),
+        )
 
 
 class MistralDSparkMLADecoderLayer(DFlashDecoderLayer):
@@ -535,16 +547,13 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
             if target_hidden_is_projected
             else self.project_target_hidden(target_hidden)
         )
-        stacked_w = self._stacked_kv_a_weight
-        if (
-            self._stacked_kv_a_fp8 is not None
-            and ctx_hidden.is_cuda
-            and ctx_hidden.dtype == torch.bfloat16
-        ):
-            return self._stacked_kv_a_fp8.linear(ctx_hidden)
-        if stacked_w is not None:
-            return F.linear(ctx_hidden, stacked_w)
-        return None
+        if self._stacked_kv_a_weight is None:
+            return None
+        return _fp8_linear(
+            ctx_hidden,
+            self._stacked_kv_a_fp8,
+            lambda x: F.linear(x, self._stacked_kv_a_weight),
+        )
 
     def write_target_hidden_kv(
         self,
@@ -568,17 +577,15 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
                 if target_hidden_is_projected
                 else self.project_target_hidden(target_hidden)
             )
-            stacked_w = self._stacked_kv_a_weight
-            if (
-                self._stacked_kv_a_fp8 is not None
-                and ctx_hidden.is_cuda
-                and ctx_hidden.dtype == torch.bfloat16
-            ):
-                latent_pe_all = self._stacked_kv_a_fp8.linear(ctx_hidden)
-            else:
-                latent_pe_all = (
-                    F.linear(ctx_hidden, stacked_w) if stacked_w is not None else None
+            latent_pe_all = (
+                None
+                if self._stacked_kv_a_weight is None
+                else _fp8_linear(
+                    ctx_hidden,
+                    self._stacked_kv_a_fp8,
+                    lambda x: F.linear(x, self._stacked_kv_a_weight),
                 )
+            )
         kv_a_width = self._stacked_kv_a_width
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
@@ -716,26 +723,17 @@ class _MistralLarge4DSparkMLP(DFlashMLP):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if (
-            self._gate_up_fp8 is not None
-            and x.is_cuda
-            and x.dtype == torch.bfloat16
-        ):
-            gate_up = self._gate_up_fp8.linear(x)
-        else:
-            gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
-        if (
-            self._down_proj_fp8 is not None
-            and x.is_cuda
-            and x.dtype == torch.bfloat16
-        ):
-            out = self._down_proj_fp8.linear(x)
-            if self.down_proj.reduce_results and self.down_proj.tp_size > 1:
-                out = tensor_model_parallel_all_reduce(out)
-            return out
-        x, _ = self.down_proj(x)
-        return x
+        gate_up = _fp8_linear(x, self._gate_up_fp8, lambda t: self.gate_up_proj(t)[0])
+        return _fp8_linear(
+            self.act_fn(gate_up),
+            self._down_proj_fp8,
+            lambda t: self.down_proj(t)[0],
+            all_reduce=(
+                tensor_model_parallel_all_reduce
+                if self.down_proj.reduce_results and self.down_proj.tp_size > 1
+                else None
+            ),
+        )
 
 
 class _MistralLarge4DSparkMLAAttention(MistralDSparkMLAAttention):
@@ -745,7 +743,16 @@ class _MistralLarge4DSparkMLAAttention(MistralDSparkMLAAttention):
 class _MistralLarge4DSparkMLADecoderLayer(MistralDSparkMLADecoderLayer):
     attention_cls = _MistralLarge4DSparkMLAAttention
 
-    def __init__(self, config, layer_id, attention_cls, *args, quant_config=None, prefix="", **kwargs):
+    def __init__(
+        self,
+        config,
+        layer_id,
+        attention_cls,
+        *args,
+        quant_config=None,
+        prefix="",
+        **kwargs,
+    ):
         super().__init__(
             config,
             layer_id,
@@ -915,13 +922,7 @@ class MistralLarge4DSparkModel(MLADSparkModel):
                 layer.mlp.down_proj.reduce_results = False
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        if self._fc_gatherer is None:
-            if (
-                self._fc_fp8 is not None
-                and target_hidden.is_cuda
-                and target_hidden.dtype == torch.bfloat16
-            ):
-                return self.hidden_norm(self._fc_fp8.linear(target_hidden))
+        if self._fc_gatherer is None and self._fc_fp8 is None:
             return super().project_target_hidden(target_hidden)
         if (
             target_hidden.ndim != 2
@@ -932,15 +933,10 @@ class MistralLarge4DSparkModel(MLADSparkModel):
                 f"Expected shape [N, {self.fc.input_size}], "
                 f"but got shape={tuple(target_hidden.shape)}."
             )
-        if (
-            self._fc_fp8 is not None
-            and target_hidden.is_cuda
-            and target_hidden.dtype == torch.bfloat16
-        ):
-            fc_out = self._fc_fp8.linear(target_hidden)
-        else:
-            fc_out = self.fc(target_hidden)[0]
-        return self.hidden_norm(self._fc_gatherer(fc_out))
+        fc_out = _fp8_linear(target_hidden, self._fc_fp8, lambda x: self.fc(x)[0])
+        if self._fc_gatherer is not None:
+            fc_out = self._fc_gatherer(fc_out)
+        return self.hidden_norm(fc_out)
 
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
