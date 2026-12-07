@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CuTe DSL 1-shot Lamport TP4/TP8 AllReduce + Residual Add + RMSNorm for SM100/SM103.
 
-Adapted from TensorRT-LLM's ``mistral_large4/kernels/_lamport.py`` for low-M decode
+Adapted from TensorRT-LLM's ``mistral_large4/kernels/_lamport.py`` and
+``_tp4_allreduce_fused_rms_kernel.py`` (https://github.com/NVIDIA/TensorRT-LLM/pull/21693) for low-M decode
 and DSpark verify steps (``rows <= 48``, where 1-shot Lamport beats FlashInfer
 ``trtllm_allreduce_fusion`` by 1.34x-1.74x on 4x B300). Larger batches fall back to
 FlashInfer (``<= 2048``) and NCCL (``> 2048``).
