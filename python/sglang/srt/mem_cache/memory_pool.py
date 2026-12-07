@@ -5790,10 +5790,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
             dcp_replicated=dcp_replicated,
         )
         self.kv_scale_ue8m0 = kv_scale_ue8m0
-        # Only the raw fp8 layout (no fp8_ds_mla tiles) casts on write; Triton needs SM89+.
+        # Only the raw fp8 layout (no fp8_ds_mla tiles) casts on write, on SM90+.
         self.fp8_cast_on_write = (
             fp8_cast_on_write
-            and current_arch().is_sm_at_least(8, 9)
+            and current_arch().is_sm_at_least(9, 0)
             and dtype == torch.float8_e4m3fn
             and not self.dsa_kv_cache_store_fp8
         )
