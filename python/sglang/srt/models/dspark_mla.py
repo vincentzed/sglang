@@ -112,8 +112,8 @@ class _Fp8BlockDraftWeight:
         qweight, scale = quant_weight_ue8m0(weight.detach().contiguous(), [128, 128])
         scale = transform_scale_ue8m0(scale, mn=qweight.shape[-2], block_mn=128)
         if into is not None:
-            qweight = _reuse_storage(into.weight, qweight)
-            scale = _reuse_storage(into.scale, scale)
+            qweight = _reuse_storage(old=into.weight, new=qweight)
+            scale = _reuse_storage(old=into.scale, new=scale)
         return cls(qweight, scale)
 
     def linear(self, x: torch.Tensor) -> torch.Tensor:
@@ -261,7 +261,7 @@ class MistralDSparkMLAAttention(nn.Module):
             == (self.kv_lora_rank + self.qk_rope_head_dim, self.hidden_size)
         ):
             merged = _reuse_storage(
-                previous, torch.cat([qw.data, kw.data], dim=0).contiguous()
+                old=previous, new=torch.cat([qw.data, kw.data], dim=0).contiguous()
             )
             self.q_proj.weight.data = merged[: self.q_size]
             self.kv_a_proj_with_mqa.weight.data = merged[self.q_size :]
@@ -536,7 +536,7 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
             dtype = w.dtype
             weights.append(w.data)
         self._stacked_kv_a_weight = _reuse_storage(
-            self._stacked_kv_a_weight, torch.cat(weights, dim=0).contiguous()
+            old=self._stacked_kv_a_weight, new=torch.cat(weights, dim=0).contiguous()
         )
         self._stacked_kv_a_width = int(width)
 
