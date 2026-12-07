@@ -198,7 +198,9 @@ def handle_flashinfer_a2a_dispatch_type(server_args: Any):
         cfg.quantization == "modelopt_fp4"
         or model_config.nvfp4_moe_meta is not None
         or has_modelopt_mixed_nvfp4_experts(
-            model_config.hf_quant_config, cfg.quantization
+            hf_config=model_config.hf_config,
+            hf_quant_config=model_config.hf_quant_config,
+            quantization=cfg.quantization,
         )
     )
     if dispatch_type == "auto":
@@ -300,7 +302,9 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
 
     quantization = resolved_view(server_args).quantization
     mixed_nvfp4_experts = has_modelopt_mixed_nvfp4_experts(
-        model_config.hf_quant_config, quantization
+        hf_config=model_config.hf_config,
+        hf_quant_config=model_config.hf_quant_config,
+        quantization=quantization,
     )
     supports_megamoe_quantization = (
         quantization in ("mxfp8", "modelopt_fp4")
@@ -609,7 +613,9 @@ def handle_a2a_moe(server_args: Any):
                     quantization == "modelopt_fp4"
                     or model_config.nvfp4_moe_meta is not None
                     or has_modelopt_mixed_nvfp4_experts(
-                        model_config.hf_quant_config, quantization
+                        hf_config=model_config.hf_config,
+                        hf_quant_config=model_config.hf_quant_config,
+                        quantization=quantization,
                     )
                 )
             ):
