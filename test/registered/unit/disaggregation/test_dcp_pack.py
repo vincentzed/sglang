@@ -6,7 +6,6 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.dcp_pack import (
     dcp_pack_buffer_bytes,
     try_pack_dcp_src,
@@ -16,7 +15,7 @@ from sglang.srt.disaggregation.common.utils import (
     dcp_pack_windows,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.nixl.conn import NixlKVManager, NixlKVSender
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.test.ci.ci_register import register_cpu_ci

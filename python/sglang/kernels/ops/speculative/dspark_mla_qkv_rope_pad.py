@@ -52,7 +52,9 @@ def _dspark_mla_qkv_rope_pad_kernel(
 
     offs_half = tl.arange(0, HALF_ROPE)
     cos = tl.load(cos_sin_ptr + pos * stride_cs_p + offs_half).to(tl.float32)
-    sin = tl.load(cos_sin_ptr + pos * stride_cs_p + HALF_ROPE + offs_half).to(tl.float32)
+    sin = tl.load(cos_sin_ptr + pos * stride_cs_p + HALF_ROPE + offs_half).to(
+        tl.float32
+    )
 
     # Rotate shared k_pe
     kpe_row = k_pe_ptr + t * stride_kpe_t
