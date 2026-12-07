@@ -2468,7 +2468,9 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "speculative-adaptive"):
                 validate_hisparse(server_args)
 
-    def _validate_hisparse_with_spec(self, algorithm):
+    def _validate_hisparse_with_spec(
+        self, algorithm, arch="GlmMoeDsaForCausalLM", sm100=False
+    ):
         server_args = ServerArgs(
             model_path="dummy",
             enable_hisparse=True,
@@ -2476,12 +2478,10 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
             speculative_algorithm=algorithm,
             speculative_eagle_topk=1,
         )
-        model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
-        )
+        model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch]))
 
         with (
-            override_platform(is_xpu=False),
+            override_platform(is_xpu=False, is_sm100=sm100),
             patch(
                 "sglang.srt.arg_groups.hisparse_hook.model_config_of",
                 return_value=model_config,
@@ -2499,6 +2499,16 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
     def test_hisparse_rejects_unvalidated_speculation(self):
         with self.assertRaisesRegex(ValueError, "has not validated"):
             self._validate_hisparse_with_spec("NGRAM")
+
+    def test_hisparse_accepts_dspark_only_for_mistral_large_4_on_sm100(self):
+        ml4 = "MistralLarge4ForCausalLM"
+        self._validate_hisparse_with_spec("DSPARK", arch=ml4, sm100=True)
+        for arch, sm100 in ((ml4, False), ("GlmMoeDsaForCausalLM", True)):
+            with (
+                self.subTest(arch=arch, sm100=sm100),
+                self.assertRaisesRegex(ValueError, "has not validated"),
+            ):
+                self._validate_hisparse_with_spec("DSPARK", arch=arch, sm100=sm100)
 
 
 class TestFa4PageSizeAutoForce(CustomTestCase):
@@ -2672,6 +2682,7 @@ class TestFlashinferA2ADispatchType(CustomTestCase):
         server_args._model_config = SimpleNamespace(
             nvfp4_moe_meta=None,
             hf_config=SimpleNamespace(architectures=["Qwen3MoeForCausalLM"]),
+            hf_quant_config={},
         )
         return server_args
 
@@ -2828,6 +2839,7 @@ class TestFlashinferMegaMoeConfig(CustomTestCase):
         )
         server_args._model_config = SimpleNamespace(
             hf_config=SimpleNamespace(architectures=[architecture]),
+            hf_quant_config={},
             is_fp4_experts=is_fp4_experts,
             nvfp4_moe_meta=nvfp4_moe_meta,
         )
@@ -2859,6 +2871,16 @@ class TestFlashinferMegaMoeConfig(CustomTestCase):
             "not validated for model architectures.*UnsupportedMoeForCausalLM",
         ):
             handle_a2a_moe(self._make_args("UnsupportedMoeForCausalLM"))
+
+    @patch("sglang.srt.arg_groups.moe_hook.is_sm100_supported", return_value=True)
+    def test_megamoe_accepts_pixtral_only_around_mistral_large_4(self, _):
+        with self.assertRaisesRegex(ValueError, "not validated"):
+            handle_a2a_moe(self._make_args("PixtralForConditionalGeneration"))
+        server_args = self._make_args("PixtralForConditionalGeneration")
+        server_args._model_config.hf_config.text_config = SimpleNamespace(
+            architectures=["MistralLarge4ForCausalLM"]
+        )
+        handle_a2a_moe(server_args)
 
     @patch("sglang.srt.arg_groups.moe_hook.is_sm100_supported", return_value=True)
     def test_megamoe_accepts_supported_quantization_formats(self, _):

@@ -9,6 +9,7 @@ if TYPE_CHECKING:
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
+from sglang.srt.configs.quant_utils import has_modelopt_mixed_nvfp4_experts
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
@@ -73,10 +74,11 @@ def mega_moe_needs_token_budget(
     model_arch: str, hf_quant_config: dict, quantization: str | None
 ) -> bool:
     # NVFP4 experts are repacked into the mega layout at load: no fallback.
-    nvfp4_experts = quantization in (
-        "modelopt_fp4",
-        "minimax_m3_nvfp4",
-    ) or "FP4" in str(hf_quant_config.get("quant_algo", ""))
+    nvfp4_experts = (
+        quantization in ("modelopt_fp4", "minimax_m3_nvfp4")
+        or has_modelopt_mixed_nvfp4_experts(hf_quant_config, quantization)
+        or "FP4" in str(hf_quant_config.get("quant_algo", ""))
+    )
     return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
 
 
