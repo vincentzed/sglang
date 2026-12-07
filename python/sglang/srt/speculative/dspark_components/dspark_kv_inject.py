@@ -1,3 +1,4 @@
+from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
@@ -260,12 +261,13 @@ class TargetHiddenKvInjector:
         if swa_loc is not None:
             swa_loc = swa_loc.to(device=device, dtype=torch.int64, non_blocking=True)
         with torch.inference_mode():
-            extra_kwargs = (
-                {"precomputed_latent_pe": precomputed_latent_pe}
-                if precomputed_latent_pe is not None
-                else {}
-            )
-            self.draft_model.write_target_hidden_kv(
+            write_kv = self.draft_model.write_target_hidden_kv
+            if precomputed_latent_pe is not None:
+                # Only the MLA DSpark draft (models/dspark_mla.py) takes this argument.
+                write_kv = partial(
+                    write_kv, precomputed_latent_pe=precomputed_latent_pe
+                )
+            write_kv(
                 target_hidden=target_hidden,
                 pool=pool,
                 positions=positions,
@@ -274,7 +276,6 @@ class TargetHiddenKvInjector:
                 commit_lens=commit_lens,
                 target_hidden_is_projected=target_hidden_is_projected,
                 swa_loc=swa_loc,
-                **extra_kwargs,
             )
 
     @in_draft_model_scope
