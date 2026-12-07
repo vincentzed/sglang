@@ -326,7 +326,7 @@ def _ml4_configurator() -> SimpleNamespace:
 
 
 class TestDSASharedKVElision(CustomTestCase):
-    def _elided_layers(self, *, is_npu: bool = False, **server_args):
+    def _elided_layers(self, **server_args):
         server_args = (
             dict(
                 disaggregation_mode="null",
@@ -339,7 +339,6 @@ class TestDSASharedKVElision(CustomTestCase):
         )
         with (
             get_context().override_server_args(**server_args),
-            patch.object(kcc, "_is_npu", is_npu),
             patch.object(
                 cp_utils_mod,
                 "get_glm_dsa_cp_layer_shard_info",
@@ -360,7 +359,7 @@ class TestDSASharedKVElision(CustomTestCase):
                         ),
                         _ML4_CONSUMER_LAYERS,
                     )
-            # MoRI forbids 0-row non-state buffers; NPU PD slices KV positionally.
+            # MoRI forbids 0-row non-state buffers.
             with self.subTest(mode=mode, backend="mori"):
                 self.assertIsNone(
                     self._elided_layers(
@@ -368,17 +367,10 @@ class TestDSASharedKVElision(CustomTestCase):
                         disaggregation_transfer_backend="mori",
                     )
                 )
-            with self.subTest(mode=mode, backend="mooncake", is_npu=True):
-                self.assertIsNone(
-                    self._elided_layers(is_npu=True, disaggregation_mode=mode)
-                )
 
-    def test_hicache_elides_consumers_except_on_npu(self):
+    def test_hicache_elides_consumers(self):
         self.assertEqual(
             self._elided_layers(enable_hierarchical_cache=True), _ML4_CONSUMER_LAYERS
-        )
-        self.assertIsNone(
-            self._elided_layers(enable_hierarchical_cache=True, is_npu=True)
         )
 
 
