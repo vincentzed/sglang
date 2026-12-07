@@ -1294,6 +1294,8 @@ class LogitsProcessor(nn.Module):
                 self._can_defer_plain_gather(
                     logits, local_hidden_states, lm_head, logits_metadata
                 )
+                # A deferred shard is softcapped later by deferred_argmax or
+                # finish_deferred_gather, both of which take bf16/fp16 logits.
                 or self._can_gather_softcap_fused(
                     logits,
                     local_hidden_states,
