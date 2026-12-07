@@ -1050,7 +1050,8 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         )
         self._fc_fp8 = (
             _Fp8BlockDraftWeight.maybe_pack(self.fc.weight)
-            if isinstance(self.fc.quant_method, UnquantizedLinearMethod)
+            if isinstance(self.fc, LinearBase)
+            and isinstance(self.fc.quant_method, UnquantizedLinearMethod)
             and self.fc.bias is None
             else None
         )
