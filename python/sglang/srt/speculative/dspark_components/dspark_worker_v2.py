@@ -1,5 +1,4 @@
 import logging
-import os
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
@@ -499,8 +498,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             and is_cuda()
             and get_spec().speculative_dflash_draft_kv_ring
             and hasattr(self.draft_model, "project_context_latent_pe")
-            and os.environ.get("SGLANG_ML4_DSPARK_STATIC_RUNTIME", "1")
-            not in ("0", "false", "False")
+            and envs.SGLANG_ML4_DSPARK_STATIC_RUNTIME.get()
         )
         if self._ring_static:
             self._prepare_inputs_once = True
