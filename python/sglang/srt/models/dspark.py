@@ -250,7 +250,8 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
 class VanillaMarkov(BaseDSparkMarkovHead):
     # This rank's lm_head vocab rows of markov_w2; None biases the whole vocab.
     _w2_rows: Optional[slice] = None
-    _bias_quant_dtype: Optional[str] = None
+    # "fp8" / "mxfp8" quantizes the markov_w2 bias projection; None keeps it as is.
+    bias_quant_dtype: Optional[str] = None
 
     def __init__(self, *, vocab_size: int, markov_rank: int) -> None:
         super().__init__()
@@ -303,16 +304,13 @@ class VanillaMarkov(BaseDSparkMarkovHead):
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_w1(token_ids.long())
 
-    def set_bias_quant_dtype(self, dtype: Optional[str]) -> None:
-        self._bias_quant_dtype = dtype
-
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
         weight = (
             self.markov_w2.weight
             if self._w2_rows is None
             else self.markov_w2.weight[self._w2_rows]
         )
-        dtype = self._bias_quant_dtype
+        dtype = self.bias_quant_dtype
         if (
             dtype is not None
             and latent_states.is_cuda
@@ -695,8 +693,8 @@ class DSparkDraftMixin:
         if not self.is_nemotron_35_draft:
             self.embed_tokens = embed_tokens
         self.lm_head = lm_head
-        if self.quantize_markov_bias:
-            self.markov_head.set_bias_quant_dtype(
+        if self.quantize_markov_bias and isinstance(self.markov_head, VanillaMarkov):
+            self.markov_head.bias_quant_dtype = (
                 get_spec().speculative_dspark_lm_head_dtype
             )
         if (
