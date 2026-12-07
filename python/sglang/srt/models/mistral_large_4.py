@@ -691,7 +691,7 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
             warmup_ml4_lamport_workspace,
         )
 
-        # Every loader reaches this before CUDA graph capture, load_weights or not.
+        # Dummy, sharded and remote loaders skip load_weights but still call this.
         warmup_ml4_lamport_workspace(
             hidden=self.config.hidden_size,
             eps=self.config.rms_norm_eps,
