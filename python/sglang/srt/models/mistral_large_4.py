@@ -57,7 +57,7 @@ def layer_flag(config: PretrainedConfig, name: str, layer_id: int) -> bool:
     return flags is not None and bool(flags[layer_id])
 
 
-def kv_readers_are_nope(config: PretrainedConfig, layer_id: int) -> bool:
+def _kv_readers_are_nope(config: PretrainedConfig, layer_id: int) -> bool:
     # A provider's consumers attend through its attn_mqa, so all of them count.
     return all(
         layer_flag(config, "nope_layer_flags", reader)
@@ -95,7 +95,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             quant_config=quant_config,
             prefix=prefix,
             skip_rope=skip_rope or not has_rope,
-            is_nope_layer=not has_rope and kv_readers_are_nope(config, layer_id),
+            is_nope_layer=not has_rope and _kv_readers_are_nope(config, layer_id),
             **kwargs,
         )
         self.has_rope = has_rope
