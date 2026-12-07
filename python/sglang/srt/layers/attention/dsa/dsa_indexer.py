@@ -878,7 +878,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         )
 
-    def _project_q(self, q_lora: torch.Tensor) -> torch.Tensor:
+    def _project_q(
+        self, q_lora: torch.Tensor, *, num_tokens: Optional[int] = None
+    ) -> torch.Tensor:
+        # num_tokens slices before the input norm when there is one, else after wq_b.
+        if num_tokens is not None and self.q_input_norm is not None:
+            return self._project_q(q_lora[:num_tokens])
         if self._can_fuse_q_input_norm_fp8(q_lora):
             from sglang.kernels.ops.quantization.layernorm_fp8_quant import (
                 fused_layernorm_fp8_quant_ue8m0,
@@ -904,7 +909,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 weight_scale,
                 input_scale=x_scale,
             )
-        return self.wq_b(self._norm_q_lora(q_lora))[0]
+        q = self.wq_b(self._norm_q_lora(q_lora))[0]
+        return q if num_tokens is None else q[:num_tokens]
 
     def _fused_k_weights(
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
@@ -959,7 +965,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         *,
         num_tokens: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        query = self._project_q(q_lora if num_tokens is None else q_lora[:num_tokens])
+        query = self._project_q(q_lora)
         query = query.view(-1, self.n_heads, self.head_dim)
         if self.use_dsa_indexer_fusion:
             key, weights_raw = self._fused_k_weights(x)
@@ -969,6 +975,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         out_cache_loc = forward_batch.out_cache_loc
         if num_tokens is not None:
+            query = query[:num_tokens]
             key = key[:num_tokens]
             weights_raw = weights_raw[:num_tokens]
             positions = positions[:num_tokens]
@@ -1490,9 +1497,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 act_quant,
                 out_cache_loc=out_cache_loc,
             )
-            q = self._project_q(
-                q_lora if num_tokens is None else q_lora[:num_tokens]
-            ).view(-1, self.n_heads, self.head_dim)
+            q = self._project_q(q_lora, num_tokens=num_tokens).view(
+                -1, self.n_heads, self.head_dim
+            )
             return self._fused_q_quant(q, weights_raw, positions, forward_batch)
 
         # Two overlap stages: wq_b GEMM (alt) || wk_weights_proj GEMM (current),
@@ -1509,9 +1516,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):
-            q = self._project_q(
-                q_lora if num_tokens is None else q_lora[:num_tokens]
-            ).view(-1, self.n_heads, self.head_dim)
+            q = self._project_q(q_lora, num_tokens=num_tokens).view(
+                -1, self.n_heads, self.head_dim
+            )
 
         if not fuse_ssmax_in_q:
             weights_raw = self._apply_ssmax_to_head_gates(
