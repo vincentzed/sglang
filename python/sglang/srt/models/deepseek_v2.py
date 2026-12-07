@@ -1445,7 +1445,17 @@ class DeepseekV2MoE(nn.Module):
                 ready = self.routed_quant_stream.record_event()
             routed_pre_quant_input = Mxfp8RoutedInputPreQuant(x_q, x_sf, ready)
         elif should_quant_routed_input_nvfp4:
-            routed_pre_quant_input = self._quant_routed_input_nvfp4(hidden_states)
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                Nvfp4RoutedInputPreQuant,
+                quantize_hidden_states_fp4,
+            )
+
+            with torch.cuda.stream(self.routed_quant_stream):
+                x_q, x_sf = quantize_hidden_states_fp4(
+                    hidden_states, self.experts.w13_input_scale_quant, enable_pdl=False
+                )
+                ready = self.routed_quant_stream.record_event()
+            routed_pre_quant_input = Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
         deferred_finalize = (
             has_shared_output
             and not self._shared_expert_tp1
@@ -2215,34 +2225,27 @@ class DeepseekV2MoE(nn.Module):
 
         return mega_gate_supported(self)
 
-    def _compute_routed_mxfp8_prequant_enabled(self) -> Tuple[bool, str]:
+    def _routed_prequant_blocker(self) -> Optional[str]:
+        """Why routed_quant_stream cannot pre-quantize the routed input, or None."""
         from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
 
         if not _is_cuda:
-            return False, "not CUDA"
+            return "not CUDA"
         if self.routed_quant_stream is None:
-            return False, "no routed_quant_stream"
+            return "no routed_quant_stream"
         if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
-            return False, "a2a MoE or SBO shared-expert fusion"
-        if not self.moe_runner_backend.is_flashinfer_mxfp4():
-            return False, "MoE runner backend not flashinfer_mxfp4"
-        experts = self.experts
-        if not isinstance(experts, FusedMoE):
-            return False, "experts not FusedMoE"
-        quant_method = experts.quant_method
-        if not isinstance(quant_method, Mxfp4FlashinferTrtllmMoEMethod):
-            return False, "experts quant method not Mxfp4FlashinferTrtllmMoEMethod"
-        if quant_method.flashinfer_mxfp4_moe_precision != "default":
-            return False, "flashinfer_mxfp4_moe_precision not default (no MXFP8 quant)"
+            return "a2a MoE or SBO shared-expert fusion"
+        if not isinstance(self.experts, FusedMoE):
+            return "experts not FusedMoE"
         # The pre-quant must describe exactly the tensor apply() receives: the
         # standard dispatcher passes hidden_states through, the fp4 all-gather does not.
-        if not isinstance(experts.dispatcher, StandardDispatcher):
-            return False, "dispatcher not StandardDispatcher"
+        if not isinstance(self.experts.dispatcher, StandardDispatcher):
+            return "dispatcher not StandardDispatcher"
         if should_use_flashinfer_cutlass_moe_fp4_allgather():
-            return False, "flashinfer cutlass fp4 all-gather dispatch"
-        return True, "ok"
+            return "flashinfer cutlass fp4 all-gather dispatch"
+        return None
 
-    def _should_quant_routed_input_mxfp8(self, hidden_states: torch.Tensor) -> bool:
+    def _routed_prequant_applies(self, hidden_states: torch.Tensor) -> bool:
         return (
             # Capture-only: graph-pool tensors need no record_stream.
             torch.cuda.is_current_stream_capturing()
@@ -2250,67 +2253,51 @@ class DeepseekV2MoE(nn.Module):
             and not is_in_tc_piecewise_cuda_graph()
             and hidden_states.shape[0] > 0
             and hidden_states.dtype == torch.bfloat16
+        )
+
+    def _compute_routed_mxfp8_prequant_enabled(self) -> Tuple[bool, str]:
+        blocker = self._routed_prequant_blocker()
+        if blocker is not None:
+            return False, blocker
+        if not self.moe_runner_backend.is_flashinfer_mxfp4():
+            return False, "MoE runner backend not flashinfer_mxfp4"
+        quant_method = self.experts.quant_method
+        if not isinstance(quant_method, Mxfp4FlashinferTrtllmMoEMethod):
+            return False, "experts quant method not Mxfp4FlashinferTrtllmMoEMethod"
+        if quant_method.flashinfer_mxfp4_moe_precision != "default":
+            return False, "flashinfer_mxfp4_moe_precision not default (no MXFP8 quant)"
+        return True, "ok"
+
+    def _should_quant_routed_input_mxfp8(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            self._routed_prequant_applies(hidden_states)
             and self._routed_mxfp8_prequant_static_enabled
         )
 
     @cached_property
     def _routed_nvfp4_prequant_static_enabled(self) -> bool:
-        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
         from sglang.srt.layers.quantization.modelopt_quant import (
             ModelOptNvFp4FusedMoEMethod,
         )
 
-        if (
-            not _is_cuda
-            or not self.is_mistral_large_4
-            or self.routed_quant_stream is None
-        ):
-            return False
-        if self._enable_a2a_moe or self._fuse_shared_experts_inside_sbo:
+        if not self.is_mistral_large_4 or self._routed_prequant_blocker() is not None:
             return False
         if not get_moe_runner_backend().is_flashinfer_trtllm():
             return False
         experts = self.experts
-        if not isinstance(experts, FusedMoE):
-            return False
         quant_method = experts.quant_method
-        if not isinstance(quant_method, ModelOptNvFp4FusedMoEMethod):
-            return False
-        if not quant_method._moe_runner_backend.is_flashinfer_trtllm():
-            return False
-        if quant_method.quant_config.use_per_token_activation:
-            return False
-        if getattr(experts, "trtllm_padded_hidden_size", None) is not None:
-            return False
-        if experts._mega_moe_nvfp4:
-            return False
-        if getattr(experts, "w13_input_scale_quant", None) is None:
-            return False
-        if not isinstance(experts.dispatcher, StandardDispatcher):
-            return False
-        if should_use_flashinfer_cutlass_moe_fp4_allgather():
-            return False
-        return True
-
-    def _quant_routed_input_nvfp4(self, hidden_states: torch.Tensor):
-        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-            Nvfp4RoutedInputPreQuant,
-            quantize_hidden_states_fp4,
+        return (
+            isinstance(quant_method, ModelOptNvFp4FusedMoEMethod)
+            and quant_method._moe_runner_backend.is_flashinfer_trtllm()
+            and not quant_method.quant_config.use_per_token_activation
+            and getattr(experts, "trtllm_padded_hidden_size", None) is None
+            and not experts._mega_moe_nvfp4
+            and getattr(experts, "w13_input_scale_quant", None) is not None
         )
-
-        with torch.cuda.stream(self.routed_quant_stream):
-            x_q, x_sf = quantize_hidden_states_fp4(
-                hidden_states, self.experts.w13_input_scale_quant, enable_pdl=False
-            )
-            ready = self.routed_quant_stream.record_event()
-        return Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
 
     def _should_quant_routed_input_nvfp4(self, hidden_states: torch.Tensor) -> bool:
         return (
-            torch.cuda.is_current_stream_capturing()
-            and not is_in_tc_piecewise_cuda_graph()
-            and hidden_states.shape[0] > 0
-            and hidden_states.dtype == torch.bfloat16
+            self._routed_prequant_applies(hidden_states)
             and self._routed_nvfp4_prequant_static_enabled
         )
 
