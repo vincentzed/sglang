@@ -40,7 +40,6 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
     set_kv_buffer_prefix_valid_tiled,
@@ -5790,10 +5789,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
             dcp_replicated=dcp_replicated,
         )
         self.kv_scale_ue8m0 = kv_scale_ue8m0
-        # Only the raw fp8 layout (no fp8_ds_mla tiles) casts on write, on SM90+.
+        # Only the raw fp8 layout (no fp8_ds_mla tiles) casts on write.
         self.fp8_cast_on_write = (
             fp8_cast_on_write
-            and current_arch().is_sm_at_least(9, 0)
+            and _is_cuda
             and dtype == torch.float8_e4m3fn
             and not self.dsa_kv_cache_store_fp8
         )
