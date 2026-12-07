@@ -390,7 +390,6 @@ class TargetVerifyExecutor:
         commit_lens: torch.Tensor,
         bs: int,
         run_compact: bool,
-        can_run_cuda_graph: bool = False,
     ) -> None:
         assert self.kv_injector is not None, "commit_hidden needs a kv_injector"
         if run_compact:
@@ -421,15 +420,6 @@ class TargetVerifyExecutor:
         cache_loc = verify_window.draft_ring_locs
         if cache_loc is None:
             cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
-        precomputed_latent_pe = None
-        if (
-            can_run_cuda_graph
-            and self.verify_epilogue is not None
-            and self.verify_epilogue.async_ctx_proj is not None
-        ):
-            precomputed_latent_pe = self.verify_epilogue.async_ctx_proj.read_buf(
-                bs * self.verify_num_draft_tokens
-            )
         self.kv_injector.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -438,7 +428,6 @@ class TargetVerifyExecutor:
             commit_lens=commit_lens,
             state_slot=state_slot,
             iteration_ids=verify_window.iteration_ids,
-            precomputed_latent_pe=precomputed_latent_pe,
         )
 
     def _run_ragged(
