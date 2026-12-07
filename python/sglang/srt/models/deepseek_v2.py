@@ -1743,7 +1743,7 @@ class DeepseekV2MoE(nn.Module):
     def _fork_alt_stream(
         self,
         hidden_states: torch.Tensor,
-        pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        pre_quant_input: Optional[tuple[torch.Tensor, ...]],
     ) -> None:
         self.alt_stream.wait_stream(torch.cuda.current_stream())
         if not torch.cuda.is_current_stream_capturing():
@@ -1756,7 +1756,7 @@ class DeepseekV2MoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         gemm_output_zero_allocator: BumpAllocator,
-        pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        pre_quant_input: Optional[tuple[torch.Tensor, ...]],
     ) -> Optional[torch.Tensor]:
         current_stream = torch.cuda.current_stream()
         with torch.cuda.stream(self.alt_stream):
