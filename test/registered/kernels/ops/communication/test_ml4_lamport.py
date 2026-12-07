@@ -17,7 +17,7 @@ import torch.distributed as dist
 
 import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
-from sglang.kernels.ops.comm.ml4_lamport import (
+from sglang.kernels.ops.communication.ml4_lamport import (
     MAX_LAMPORT_ROWS,
     maybe_lamport_allreduce_add_rmsnorm,
     warmup_ml4_lamport_workspace,

@@ -242,7 +242,7 @@ def _forward_with_allreduce_fusion(
                     return fused_result
             else:
                 if use_attn_tp_group:
-                    from sglang.kernels.ops.comm.ml4_lamport import (
+                    from sglang.kernels.ops.communication.ml4_lamport import (
                         lamport_applicable,
                         maybe_lamport_allreduce_add_rmsnorm,
                     )
