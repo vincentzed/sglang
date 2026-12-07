@@ -34,11 +34,13 @@ from dataclasses import KW_ONLY, dataclass, fields
 from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
+import msgspec
 import numpy as np
 import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
     set_kv_buffer_prefix_valid_tiled,
@@ -5242,7 +5244,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         kv_data_ptrs = [self.kv_buffer[i].data_ptr() for i in range(self.layer_num)]
         kv_data_lens = [self.kv_buffer[i].nbytes for i in range(self.layer_num)]
         kv_item_lens = [
-            self.kv_buffer[i][0].nbytes * self.page_size for i in range(self.layer_num)
+            self.kv_buffer[i][0].nbytes * self.page_size
+            if self.kv_buffer[i].shape[0] > 0
+            else 0
+            for i in range(self.layer_num)
         ]
         return kv_data_ptrs, kv_data_lens, kv_item_lens
 
@@ -5785,10 +5790,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
             dcp_replicated=dcp_replicated,
         )
         self.kv_scale_ue8m0 = kv_scale_ue8m0
-        # Only the raw fp8 layout (no fp8_ds_mla tiles) casts on write.
+        # Only the raw fp8 layout (no fp8_ds_mla tiles) casts on write, on SM90+.
         self.fp8_cast_on_write = (
             fp8_cast_on_write
-            and _is_cuda
+            and current_arch().is_sm_at_least(9, 0)
             and dtype == torch.float8_e4m3fn
             and not self.dsa_kv_cache_store_fp8
         )
@@ -5898,6 +5903,40 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
     def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
         return not self.skip_topk_layers[local_layer_idx]
+
+    def _mla_buffer_info(self):
+        info = super()._mla_buffer_info()
+        skip_kv_layers = self.skip_kv_layers
+        if not any(skip_kv_layers):
+            return info
+        active_positions = [
+            pos
+            for pos, layer in enumerate(info.layer_indices)
+            if not skip_kv_layers[layer]
+        ]
+        if len(active_positions) == len(info.layer_indices):
+            return info
+        # PyTorch CUDA has no uint64 indexing, so gather through an int64 view.
+        data_ptrs = (
+            None
+            if info.data_ptrs is None
+            else info.data_ptrs.view(torch.int64)[
+                torch.tensor(
+                    active_positions, dtype=torch.long, device=info.data_ptrs.device
+                )
+            ].view(info.data_ptrs.dtype)
+        )
+        return msgspec.structs.replace(
+            info,
+            buffers=tuple(info.buffers[pos] for pos in active_positions),
+            data_ptrs=data_ptrs,
+            layer_indices=tuple(info.layer_indices[pos] for pos in active_positions),
+            scales=(
+                None
+                if info.scales is None
+                else tuple(info.scales[pos] for pos in active_positions)
+            ),
+        )
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         from sglang.srt.mem_cache.device_pool_info import (
