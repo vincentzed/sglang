@@ -441,7 +441,6 @@ class TestDcpDraftHeadTransfer(unittest.TestCase):
                 manager = MooncakeKVManager.__new__(MooncakeKVManager)
                 manager.__dict__.update(
                     is_mla_backend=pure_mla,
-                    is_hybrid_mla_backend=False,
                     kv_args=SimpleNamespace(
                         page_size=page_size,
                         kv_layer_ids=[47, 93, 93],
@@ -557,7 +556,6 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
         manager = MooncakeKVManager.__new__(MooncakeKVManager)
         manager.__dict__.update(
             is_mla_backend=True,
-            is_hybrid_mla_backend=False,
             kv_args=SimpleNamespace(
                 page_size=page_size,
                 kv_layer_ids=[],
@@ -662,7 +660,6 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                 manager = MooncakeKVManager.__new__(MooncakeKVManager)
                 manager.__dict__.update(
                     is_mla_backend=False,
-                    is_hybrid_mla_backend=False,
                     kv_args=SimpleNamespace(
                         page_size=page_size,
                         kv_layer_ids=[],
@@ -869,7 +866,6 @@ class TestMooncakeEarlySend(CustomTestCase):
             _get_dsa_cache_transfer_skip_flags=lambda reg: (False, False),
             kv_args=SimpleNamespace(kv_data_ptrs=[1]),
             is_mla_backend=True,
-            is_hybrid_mla_backend=False,
             send_kvcache=MagicMock(return_value=0),
             _maybe_ack_drained_abort=MagicMock(),
             validate_aux_buffers=MagicMock(),

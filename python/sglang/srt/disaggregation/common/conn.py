@@ -243,6 +243,7 @@ class CommonKVManager(BaseKVManager):
     # under it; a transport adds Header Ver 1 once it gains a v1 codec.
     supported_versions: SupportedVersions = LEGACY_VERSIONS
     defer_decode_allocation: bool = False
+    is_hybrid_mla_backend: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()

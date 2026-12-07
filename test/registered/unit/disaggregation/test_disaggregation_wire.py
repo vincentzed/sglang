@@ -1673,7 +1673,6 @@ class TestQwen4StateWire(unittest.TestCase):
             with self.subTest(src_lens=src_lens, dst_lens=dst_lens):
                 manager = object.__new__(MooncakeKVManager)
                 manager.is_mla_backend = True
-                manager.is_hybrid_mla_backend = False
                 manager.pp_size = 1
                 manager.state_strides_validated = set()
                 manager.kv_args = SimpleNamespace(
@@ -1730,7 +1729,6 @@ class TestQwen4StateWire(unittest.TestCase):
     def test_mooncake_dcp_skips_elided_shared_kv_layers(self):
         manager = object.__new__(MooncakeKVManager)
         manager.is_mla_backend = True
-        manager.is_hybrid_mla_backend = False
         manager.pp_size = 1
         manager.kv_args = SimpleNamespace(
             page_size=64,
@@ -1993,6 +1991,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
                 memory[dst : dst + length] = memory[src : src + length]
             return 0
 
+        prefill.is_hybrid_mla_backend = False
         prefill.enable_deferred_decode_kv_release = False
         attach_mooncake_transport(
             prefill,
@@ -2048,7 +2047,6 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         prefill = object.__new__(backend)
         prefill.attn_tp_size = prefill_tp
         prefill.is_mla_backend = False
-        prefill.is_hybrid_mla_backend = False
         prefill.pp_size = 1
         prefill.kv_args = SimpleNamespace(
             engine_rank=src_rank,
