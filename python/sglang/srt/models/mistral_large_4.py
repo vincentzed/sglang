@@ -116,6 +116,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.indexer.q_input_norm = LayerNorm(
                 self.hidden_size, eps=config.indexer_norm_eps
             )
+            # Same as Kimi-K3 (kimi_k3.py): 64 measured on MI355X, 1024 not measured.
             self.indexer.tp_split_min_rows = 64 if is_gfx95_supported() else 1024
             if (
                 not envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.is_set()
@@ -428,7 +429,8 @@ class MistralLarge4Model(DeepseekV2Model):
             if not isinstance(mlp, DeepseekV2MoE):
                 continue
             mlp.routed_quant_stream = routed_quant_stream
-            # Picked, not measured: tiny_gemm for the 128x6144 router up to 64 rows.
+            # Picked, not measured: the default caps tiny_gemm at 16 rows; ML4's 128x6144
+            # router keeps it up to 64 (decode and verify batches).
             if is_sm100 and mlp.gate.tiny_router_gemm_max_tokens > 0:
                 mlp.gate.tiny_router_gemm_max_tokens = 64
 
