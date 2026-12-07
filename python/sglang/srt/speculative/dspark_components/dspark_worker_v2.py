@@ -492,7 +492,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             and get_parallel().pp_size == 1
         )
         dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
-        self._ring_static = (
+        self._enable_ring_static_epilogue = (
             static_mode
             and not dsv41_static
             and is_cuda()
@@ -500,7 +500,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             and hasattr(self.draft_model, "project_context_latent_pe")
             and envs.SGLANG_ML4_DSPARK_STATIC_RUNTIME.get()
         )
-        if self._ring_static:
+        if self._enable_ring_static_epilogue:
             self._prepare_inputs_once = True
             if self._rejection_noise is None:
                 self._rejection_noise = make_rejection_noise(
@@ -511,11 +511,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._static_epilogue_needs_draft_fold = (
             static_mode
             and not dsv41_static
-            and not self._ring_static
+            and not self._enable_ring_static_epilogue
             and getattr(self.draft_model, "folds_static_verify_commit", False)
         )
         static_epilogue_supported = (
-            dsv41_static or self._static_epilogue_needs_draft_fold or self._ring_static
+            dsv41_static
+            or self._static_epilogue_needs_draft_fold
+            or self._enable_ring_static_epilogue
         )
         # ROCm (V4.1 target only): inside a HIP graph the accept-site TP broadcasts
         # need the group's pynccl communicator
@@ -536,7 +538,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             async_ctx_proj = None
             if (
-                self._ring_static
+                self._enable_ring_static_epilogue
                 and self._deferred_draft_kv is None
                 and hasattr(self.model_runner.model, "logits_processor")
             ):
@@ -557,7 +559,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 fused_accept_tail=(
-                    envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get() or self._ring_static
+                    envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get()
+                    or self._enable_ring_static_epilogue
                 ),
                 accept_tail_min_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS.get(),
                 accept_tail_max_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS.get(),
@@ -567,7 +570,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     static_epilogue_supported
                     and (
                         envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
-                        or self._ring_static
+                        or self._enable_ring_static_epilogue
                     )
                 ),
                 commit_ctx=CommitInjectCtx(
@@ -593,7 +596,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 self._verify_epilogue.capture_hook
             )
             if (
-                (envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get() or self._ring_static)
+                (
+                    envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
+                    or self._enable_ring_static_epilogue
+                )
                 and static_epilogue_supported
                 and is_cuda()
             ):
@@ -849,7 +855,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             acceptance_estimator=self._acceptance_estimator,
-            fold_verify_ids=self._ring_static,
+            fold_verify_ids=self._enable_ring_static_epilogue,
         )
 
     def clear_cache_pool(self):
