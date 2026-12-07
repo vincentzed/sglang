@@ -794,12 +794,12 @@ class MistralLarge4RNNHead(RNNHead):
         if cached is not None and cached[0] == key:
             return cached[1], cached[2], cached[3]
         r = self.markov_rank
-        w_sp = w[:, : 2 * r].contiguous()
-        w_prev = w_sp[:, r : 2 * r].contiguous()
+        w_state_prev = w[:, : 2 * r].contiguous()
+        w_prev = w_state_prev[:, r : 2 * r].contiguous()
         w_hidden = w[:, 2 * r :].contiguous()
         if not (w.is_cuda and torch.cuda.is_current_stream_capturing()):
-            self._split_joint_weights = (key, w_sp, w_prev, w_hidden)
-        return w_sp, w_prev, w_hidden
+            self._split_joint_weights = (key, w_state_prev, w_prev, w_hidden)
+        return w_state_prev, w_prev, w_hidden
 
     def init_state(
         self, hidden_states: Optional[torch.Tensor]
@@ -838,14 +838,14 @@ class MistralLarge4RNNHead(RNNHead):
                 prev_tokens, hidden_states=hidden_states, state=state
             )
         prev_emb = self.get_prev_embeddings(prev_tokens)
-        w_sp, w_prev, _ = self._get_split_joint_weights()
+        w_state_prev, w_prev, _ = self._get_split_joint_weights()
         hidden_proj = state.hidden_proj[:, state.step]
         if state.state is None:
             proj = torch.addmm(hidden_proj, prev_emb, w_prev.t())
             rnn_state = proj.new_zeros(proj.shape[0], self.markov_rank)
         else:
             rnn_in = torch.cat([state.state, prev_emb], dim=-1)
-            proj = torch.addmm(hidden_proj, rnn_in, w_sp.t())
+            proj = torch.addmm(hidden_proj, rnn_in, w_state_prev.t())
             rnn_state = state.state
         new_state, latent = self._gates(proj, rnn_state)
         next_state = state._replace(state=new_state, step=state.step + 1)
