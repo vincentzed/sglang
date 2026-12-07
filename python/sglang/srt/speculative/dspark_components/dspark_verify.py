@@ -583,70 +583,6 @@ class StaticVerifyIO(msgspec.Struct, frozen=True):
     positions: torch.Tensor
 
 
-class AsyncContextProjOverlap:
-    """Overlaps MLA draft context projection (project_target_hidden + stacked kv_a)
-    with the target LM head inside static verify CUDA graphs."""
-
-    def __init__(
-        self,
-        *,
-        max_bs: int,
-        stride: int,
-        device,
-        draft_model,
-    ) -> None:
-        self._max_rows = max_bs * stride
-        self._device = device
-        self._draft_model = draft_model
-        self._buf: Optional[torch.Tensor] = None
-        self._proj_stream: Optional[torch.cuda.Stream] = None
-        self._proj_done: Optional[torch.cuda.Event] = None
-        self._unjoined = False
-
-    def logits_pre_hook(self, module, args, kwargs) -> None:
-        from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
-        from sglang.srt.model_executor.runner import get_is_capture_mode
-
-        metadata = args[3] if len(args) > 3 else kwargs.get("logits_metadata")
-        aux = args[4] if len(args) > 4 else kwargs.get("aux_hidden_states")
-        if (
-            aux is None
-            or not metadata.forward_mode.is_target_verify()
-            or not get_is_capture_mode()
-        ):
-            return
-        if self._proj_stream is None:
-            self._proj_stream = torch.cuda.Stream(device=self._device)
-            self._proj_done = torch.cuda.Event()
-        self._proj_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(self._proj_stream), torch.inference_mode():
-            latent_pe = self._draft_model.project_context_latent_pe(
-                pack_aux_hidden_states(aux)
-            )
-            if latent_pe is None:
-                return
-            if self._buf is None:
-                assert not (
-                    torch.cuda.is_available()
-                    and torch.cuda.is_current_stream_capturing()
-                ), "AsyncContextProjOverlap buffer must be allocated during warmup"
-                self._buf = latent_pe.new_zeros((self._max_rows, latent_pe.shape[1]))
-            n = latent_pe.shape[0]
-            self._buf[:n].copy_(latent_pe)
-            self._proj_done.record()
-        self._unjoined = True
-
-    def join(self, n: int) -> Optional[torch.Tensor]:
-        if not self._unjoined:
-            return None
-        torch.cuda.current_stream().wait_event(self._proj_done)
-        self._unjoined = False
-        return None if self._buf is None else self._buf[:n]
-
-    def read_buf(self, n: int) -> Optional[torch.Tensor]:
-        return None if self._buf is None else self._buf[:n]
-
-
 class DsparkVerifyEpilogue:
     def __init__(
         self,
@@ -662,7 +598,6 @@ class DsparkVerifyEpilogue:
         accept_tail_min_bs: int = 1,
         accept_tail_max_bs: int = 0,
         deferred_draft_kv: Optional[DeferredDraftKVStore] = None,
-        async_ctx_proj: Optional[AsyncContextProjOverlap] = None,
         post_fold: bool = False,
     ) -> None:
         self.max_bs = int(max_bs)
@@ -673,7 +608,6 @@ class DsparkVerifyEpilogue:
         # SGLANG_DSPARK_DEFER_CONTEXT_KV: static graphs join its forked projection and
         # stage its stores; the next draft forward runs them.
         self.deferred_draft_kv = deferred_draft_kv
-        self.async_ctx_proj = async_ctx_proj
         # SGLANG_SIMULATE_ACC_LEN with a sampled bonus inside the graph too: the bonus
         # is drawn at the simulated num_correct_drafts from these buffers, which
         # begin_sim_bonus writes before replay (<= 0 temperature: argmax).
@@ -838,14 +772,6 @@ class DsparkVerifyEpilogue:
         )
         if self._post_fold:
             self._scatter_future_relay(io.req_pool_indices, bs)
-        precomputed_latent_pe = None
-        if self.async_ctx_proj is not None:
-            n_rows = bs * self.stride
-            precomputed_latent_pe = (
-                self.async_ctx_proj.read_buf(n_rows)
-                if kv_projected
-                else self.async_ctx_proj.join(n_rows)
-            )
         if not folds:
             return committed_engram
         if self._draft_folds_static_commit:
@@ -857,13 +783,7 @@ class DsparkVerifyEpilogue:
                     stride=self.stride,
                     valid=gated_commit_lens > 0,
                 )
-        draft_kv_ring = self.commit_ctx.kv_injector.draft_kv_ring
-        if draft_kv_ring is not None:
-            cache_loc = draft_kv_ring.block_locs(
-                io.req_pool_indices, io.positions, self.stride
-            )
-        else:
-            cache_loc = io.out_cache_loc
+        cache_loc = io.out_cache_loc
         state_slot = None
         if self.commit_ctx.kv_injector.swa_ring_size is not None:
             state_slot = (
@@ -890,7 +810,6 @@ class DsparkVerifyEpilogue:
             positions=io.positions,
             commit_lens=gated_commit_lens,
             state_slot=state_slot,
-            precomputed_latent_pe=precomputed_latent_pe,
         )
         return committed_engram
 
@@ -1075,12 +994,7 @@ class DsparkVerifyEpilogue:
     def folds_static_commit(self) -> bool:
         if self._folds_static_commit_cache is None:
             self._folds_static_commit_cache = (
-                self.folds_commit
-                or self._draft_folds_static_commit
-                or (
-                    self.commit_ctx is not None
-                    and self.commit_ctx.kv_injector.draft_kv_ring is not None
-                )
+                self.folds_commit or self._draft_folds_static_commit
             )
         return self._folds_static_commit_cache
 

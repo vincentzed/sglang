@@ -524,28 +524,6 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
 
     prune_to_ctx_kv_injection = DSparkDraftModel.prune_to_ctx_kv_injection
 
-    def project_context_latent_pe(
-        self,
-        target_hidden: torch.Tensor,
-        *,
-        target_hidden_is_projected: bool = False,
-    ) -> Optional[torch.Tensor]:
-        ctx_hidden = (
-            target_hidden
-            if target_hidden_is_projected
-            else self.project_target_hidden(target_hidden)
-        )
-        stacked_w = self._stacked_kv_a_weight
-        if (
-            self._stacked_kv_a_fp8 is not None
-            and ctx_hidden.is_cuda
-            and ctx_hidden.dtype == torch.bfloat16
-        ):
-            return self._stacked_kv_a_fp8.linear(ctx_hidden)
-        if stacked_w is not None:
-            return F.linear(ctx_hidden, stacked_w)
-        return None
-
     def write_target_hidden_kv(
         self,
         *,
@@ -557,28 +535,23 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
         commit_lens: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         swa_loc: Optional[torch.Tensor] = None,
-        precomputed_latent_pe: Optional[torch.Tensor] = None,
     ) -> None:
-        if precomputed_latent_pe is not None:
-            latent_pe_all = precomputed_latent_pe
-            ctx_hidden = None
+        ctx_hidden = (
+            target_hidden
+            if target_hidden_is_projected
+            else self.project_target_hidden(target_hidden)
+        )
+        stacked_w = self._stacked_kv_a_weight
+        if (
+            self._stacked_kv_a_fp8 is not None
+            and ctx_hidden.is_cuda
+            and ctx_hidden.dtype == torch.bfloat16
+        ):
+            latent_pe_all = self._stacked_kv_a_fp8.linear(ctx_hidden)
         else:
-            ctx_hidden = (
-                target_hidden
-                if target_hidden_is_projected
-                else self.project_target_hidden(target_hidden)
+            latent_pe_all = (
+                F.linear(ctx_hidden, stacked_w) if stacked_w is not None else None
             )
-            stacked_w = self._stacked_kv_a_weight
-            if (
-                self._stacked_kv_a_fp8 is not None
-                and ctx_hidden.is_cuda
-                and ctx_hidden.dtype == torch.bfloat16
-            ):
-                latent_pe_all = self._stacked_kv_a_fp8.linear(ctx_hidden)
-            else:
-                latent_pe_all = (
-                    F.linear(ctx_hidden, stacked_w) if stacked_w is not None else None
-                )
         kv_a_width = self._stacked_kv_a_width
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
