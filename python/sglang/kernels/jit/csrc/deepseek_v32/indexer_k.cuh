@@ -469,6 +469,7 @@ struct FusedKIndexerNormRopeStoreKernel {
     if (params.batch_size == 0) return;
 
     const auto num_blocks = div_ceil(params.batch_size, kFusedKIndexerNumWarps);
+    // kSkipRope never reads positions, so PosT = int32_t is an arbitrary instantiation.
     LaunchKernel(num_blocks, kFusedKIndexerBlockSize, device_.unwrap())  //
         .enable_pdl(kUsePDL)(kernel<int32_t>, params);
   }
