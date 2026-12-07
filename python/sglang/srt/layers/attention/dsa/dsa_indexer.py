@@ -351,7 +351,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if index_rope_dim is not None:
             rope_head_dim = index_rope_dim
         indexer_nope_flags = getattr(config, "indexer_nope_layer_flags", None)
-        if indexer_nope_flags is not None and indexer_nope_flags[layer_id]:
+        # Off SM100, Mistral Large 4 swaps an identity rope into these layers instead.
+        if (
+            indexer_nope_flags is not None
+            and indexer_nope_flags[layer_id]
+            and get_platform().is_sm100
+        ):
             rope_head_dim = 0
             # Unrounded FP32 Q scale, matching the NoPE fused K store kernel.
             scale_fmt = None
