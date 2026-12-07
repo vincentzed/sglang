@@ -24,6 +24,9 @@ from sglang.srt.runtime_context import get_platform
 logger = logging.getLogger(__name__)
 
 MAX_LAMPORT_ROWS = 48
+# Mistral-Large-4's hidden size; the path is enabled only for that model.
+_LAMPORT_HIDDEN = 6144
+_LAMPORT_WORLD_SIZES = (4, 8)
 _PING_PONG = 3
 _NEG_ZERO_BF16 = -32768
 
@@ -45,8 +48,22 @@ class _LamportWorkspace(msgspec.Struct, frozen=True, kw_only=True):
 _WORKSPACES: Dict[Tuple[int, int, float], Optional[_LamportWorkspace]] = {}
 
 
-def _lamport_enabled() -> bool:
-    return envs.SGLANG_ML4_LAMPORT_AR.get() and get_platform().is_sm100
+def _lamport_supported(*, hidden: int, world_size: int) -> bool:
+    return (
+        hidden == _LAMPORT_HIDDEN
+        and world_size in _LAMPORT_WORLD_SIZES
+        and envs.SGLANG_ML4_LAMPORT_AR.get()
+        and get_platform().is_sm100
+    )
+
+
+def lamport_applicable(x: torch.Tensor, *, world_size: int) -> bool:
+    """Whether a ``[rows, hidden]`` all-reduce input over ``world_size`` ranks can take this path."""
+    return (
+        x.ndim == 2
+        and 0 < x.shape[0] <= MAX_LAMPORT_ROWS
+        and _lamport_supported(hidden=x.shape[1], world_size=world_size)
+    )
 
 
 def _build_workspace(
@@ -57,8 +74,6 @@ def _build_workspace(
     max_rows: int = MAX_LAMPORT_ROWS,
 ) -> Optional[_LamportWorkspace]:
     world = tp_group.world_size
-    if world not in (4, 8):
-        return None
     rank = tp_group.rank_in_group
     pg = tp_group.device_group
     if pg is None:
@@ -124,20 +139,25 @@ def _build_workspace(
     )
 
 
+def _get_workspace(*, hidden: int, eps: float, tp_group) -> Optional[_LamportWorkspace]:
+    key = (id(tp_group), hidden, eps)
+    if key not in _WORKSPACES:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        _WORKSPACES[key] = _build_workspace(hidden=hidden, eps=eps, tp_group=tp_group)
+    return _WORKSPACES[key]
+
+
 def warmup_ml4_lamport_workspace(
     *, hidden: int, eps: float, tp_group
 ) -> Optional[_LamportWorkspace]:
-    """Build and compile the Lamport workspace eagerly (outside CUDA graph capture)."""
-    if not _lamport_enabled() or tp_group is None or tp_group.world_size not in (4, 8):
+    """Build and compile the Lamport workspace eagerly (outside CUDA graph capture);
+    a no-op when the path does not apply (hidden size, TP size, flag or GPU)."""
+    if tp_group is None or not _lamport_supported(
+        hidden=int(hidden), world_size=tp_group.world_size
+    ):
         return None
-    if torch.cuda.is_current_stream_capturing():
-        return None
-    key = (id(tp_group), int(hidden), float(eps))
-    if key not in _WORKSPACES:
-        _WORKSPACES[key] = _build_workspace(
-            hidden=int(hidden), eps=float(eps), tp_group=tp_group
-        )
-    return _WORKSPACES[key]
+    return _get_workspace(hidden=int(hidden), eps=float(eps), tp_group=tp_group)
 
 
 def maybe_lamport_allreduce_add_rmsnorm(
@@ -148,16 +168,12 @@ def maybe_lamport_allreduce_add_rmsnorm(
     *,
     tp_group,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """Run 1-shot Lamport AR + Residual Add + RMSNorm when applicable, else None."""
+    """Run 1-shot Lamport AR + Residual Add + RMSNorm when applicable, else None.
+    Returns ``(normed, residual)`` with the new residual written into ``residual``."""
     if (
-        not _lamport_enabled()
-        or tp_group is None
-        or tp_group.world_size not in (4, 8)
-        or partial.ndim != 2
-        or residual.ndim != 2
+        tp_group is None
+        or not lamport_applicable(partial, world_size=tp_group.world_size)
         or partial.shape != residual.shape
-        or partial.shape[0] <= 0
-        or partial.shape[0] > MAX_LAMPORT_ROWS
         or partial.dtype != torch.bfloat16
         or residual.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
@@ -167,17 +183,9 @@ def maybe_lamport_allreduce_add_rmsnorm(
         or not weight.is_contiguous()
     ):
         return None
-    key = (id(tp_group), int(partial.shape[1]), float(eps))
-    ws = _WORKSPACES.get(key)
+    ws = _get_workspace(hidden=int(partial.shape[1]), eps=float(eps), tp_group=tp_group)
     if ws is None:
-        if key in _WORKSPACES or torch.cuda.is_current_stream_capturing():
-            return None
-        ws = _build_workspace(
-            hidden=int(partial.shape[1]), eps=float(eps), tp_group=tp_group
-        )
-        _WORKSPACES[key] = ws
-        if ws is None:
-            return None
+        return None
 
     import cutlass
 
