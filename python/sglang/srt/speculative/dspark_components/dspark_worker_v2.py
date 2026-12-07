@@ -463,7 +463,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             sharded_accept=self._sharded_accept,
             dp_moe_sync=self._draft_is_moe and get_parallel().attn_dp_enabled,
             acceptance_estimator=self._acceptance_estimator,
-            mid_fold=self._ring_static,
         )
         self._verify_epilogue = None
         self._deferred_draft_kv: Optional[DeferredDraftKVStore] = None
