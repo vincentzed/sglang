@@ -1,0 +1,161 @@
+"""ML4 Lamport all-reduce + residual add + RMSNorm against torch all-reduce, add and RMSNorm.
+
+Usage::
+
+python test/registered/kernels/ops/communication/test_ml4_lamport.py --num-gpu 4   # relaunches under torchrun
+"""
+
+from __future__ import annotations
+
+import atexit
+import logging
+import os
+
+import pytest
+import torch
+import torch.distributed as dist
+
+import sglang.srt.distributed.parallel_state as ps
+from sglang.kernels.jit.utils import cache_once
+from sglang.kernels.ops.communication.ml4_lamport import (
+    MAX_LAMPORT_ROWS,
+    maybe_lamport_allreduce_add_rmsnorm,
+    warmup_ml4_lamport_workspace,
+)
+from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.utils import multigpu_pytest_main
+
+register_cuda_ci(est_time=150, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+
+HIDDEN = 6144  # Mistral-Large-4
+EPS = 1e-5
+# Row counts change between launches so a slot is re-armed after a larger launch.
+ROW_SEQUENCE = [1, 4, 48, 4, 1, 48, 48, 1]
+
+pytestmark = pytest.mark.skipif(
+    not get_platform().is_sm100, reason="the Lamport kernel is SM100-only"
+)
+
+
+def _device() -> torch.device:
+    return torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+
+
+@cache_once
+def _init_world():
+    torch.cuda.set_device(_device())
+    dist.init_process_group(backend="gloo")
+    world_size = int(os.environ["WORLD_SIZE"])
+    ps._WORLD = coord = ps.init_world_group(
+        ranks=list(range(world_size)),
+        local_rank=int(os.environ["LOCAL_RANK"]),
+        backend="nccl",
+    )
+    get_parallel().override_permanently(world_group=coord)
+    atexit.register(dist.destroy_process_group)
+    logging.disable(logging.INFO)
+    torch.cuda.set_stream(torch.cuda.Stream())
+    return coord
+
+
+@cache_once
+def _weight() -> torch.Tensor:
+    _init_world()
+    g = torch.Generator(device=_device()).manual_seed(0)
+    return 1.0 + 0.1 * torch.randn(
+        HIDDEN, generator=g, device=_device(), dtype=torch.bfloat16
+    )
+
+
+def _inputs(rows: int, step: int) -> tuple[torch.Tensor, torch.Tensor]:
+    rank = dist.get_rank()
+    g = torch.Generator(device=_device()).manual_seed(1000 * step + rank)
+    partial = torch.randn(rows, HIDDEN, generator=g, device=_device()).bfloat16()
+    # -0.0 is the not-ready sentinel; a real -0.0 input must not stall the peers.
+    partial.view(-1)[::101] = -0.0
+    # The residual is replicated across TP ranks.
+    g.manual_seed(1000 * step + 999)
+    residual = torch.randn(rows, HIDDEN, generator=g, device=_device()).bfloat16()
+    return partial, residual
+
+
+def _reference(partial, residual, weight, group):
+    parts = [torch.empty_like(partial) for _ in range(dist.get_world_size(group))]
+    dist.all_gather(parts, partial, group=group)
+    acc = torch.zeros_like(partial, dtype=torch.float32)
+    for part in parts:
+        acc = acc + part.float()
+    new_residual = (acc + residual.float()).bfloat16()
+    x = new_residual.float()
+    normed = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + EPS)
+    return (normed * weight.float()).bfloat16(), new_residual
+
+
+def _assert_matches(got, want) -> None:
+    for g, w in zip(got, want):
+        torch.testing.assert_close(g, w, rtol=1.6e-2, atol=1e-2)
+
+
+@torch.inference_mode()
+def test_lamport_matches_torch_eager() -> None:
+    coord = _init_world()
+    ws = warmup_ml4_lamport_workspace(hidden=HIDDEN, eps=EPS, tp_group=coord)
+    assert ws is not None, "Lamport workspace did not build"
+    for step, rows in enumerate(ROW_SEQUENCE):
+        partial, residual = _inputs(rows, step)
+        want = _reference(partial, residual, _weight(), coord.device_group)
+        got = maybe_lamport_allreduce_add_rmsnorm(
+            partial, residual, _weight(), EPS, tp_group=coord
+        )
+        assert got is not None, f"Lamport declined rows={rows}"
+        _assert_matches(got, want)
+
+
+@torch.inference_mode()
+def test_lamport_matches_torch_cuda_graph() -> None:
+    coord = _init_world()
+    assert warmup_ml4_lamport_workspace(hidden=HIDDEN, eps=EPS, tp_group=coord)
+    graphs = {}
+    for rows in sorted(set(ROW_SEQUENCE)):
+        partial, residual = _inputs(rows, step=0)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = maybe_lamport_allreduce_add_rmsnorm(
+                partial, residual, _weight(), EPS, tp_group=coord
+            )
+        assert out is not None, f"Lamport declined rows={rows} under capture"
+        graphs[rows] = (graph, partial, residual, out[0])
+
+    for step, rows in enumerate(ROW_SEQUENCE, start=1):
+        graph, partial, residual, normed = graphs[rows]
+        new_partial, new_residual = _inputs(rows, step)
+        want = _reference(new_partial, new_residual, _weight(), coord.device_group)
+        partial.copy_(new_partial)
+        residual.copy_(new_residual)
+        graph.replay()
+        _assert_matches((normed, residual), want)
+
+
+@torch.inference_mode()
+def test_lamport_declines_other_shapes() -> None:
+    """Non-ML4 hidden sizes and batches above MAX_LAMPORT_ROWS take the generic path."""
+    coord = _init_world()
+    assert warmup_ml4_lamport_workspace(hidden=7168, eps=EPS, tp_group=coord) is None
+    weight = torch.ones(7168, device=_device(), dtype=torch.bfloat16)
+    x = torch.randn(4, 7168, device=_device()).bfloat16()
+    assert (
+        maybe_lamport_allreduce_add_rmsnorm(x, x.clone(), weight, EPS, tp_group=coord)
+        is None
+    )
+    x = torch.randn(MAX_LAMPORT_ROWS + 1, HIDDEN, device=_device()).bfloat16()
+    assert (
+        maybe_lamport_allreduce_add_rmsnorm(
+            x, x.clone(), _weight(), EPS, tp_group=coord
+        )
+        is None
+    )
+
+
+if __name__ == "__main__":
+    multigpu_pytest_main(__name__, __file__, num_gpus=(4,))
