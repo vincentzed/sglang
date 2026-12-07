@@ -854,7 +854,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             acceptance_estimator=self._acceptance_estimator,
-            mid_fold=self._ring_static,
+            fold_verify_ids=self._ring_static,
         )
 
     def clear_cache_pool(self):
