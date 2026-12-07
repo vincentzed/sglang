@@ -7,38 +7,43 @@ import triton.language as tl
 
 @triton.jit
 def _ssmax_scale_q_kernel(
-    q_ptr,
-    out_ptr,
-    log1p_ptr,
-    s_ptr,
-    b_ptr,
-    q_s0,
-    q_s1,
-    out_s0,
-    out_s1,
-    lp_s0,
-    H,
-    D: tl.constexpr,
+    Q,
+    OUT,
+    LOG1P,
+    SSMAX_S,
+    SSMAX_B,
+    Q_STRIDE_T,
+    Q_STRIDE_H,
+    OUT_STRIDE_T,
+    OUT_STRIDE_H,
+    LOG1P_STRIDE,
+    HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    t = tl.program_id(0).to(tl.int64)
-    h_start = tl.program_id(1) * BLOCK_H
-    h = h_start + tl.arange(0, BLOCK_H)
-    h_mask = h < H
-    d = tl.arange(0, BLOCK_D)
-    d_mask = d < D
-    mask = h_mask[:, None] & d_mask[None, :]
+    tok = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    head_mask = head < HEADS
+    dim = tl.arange(0, BLOCK_D)
+    mask = head_mask[:, None] & (dim < HEAD_DIM)[None, :]
 
-    lp = tl.load(log1p_ptr + t * lp_s0).to(tl.float32)
-    s_val = tl.load(s_ptr + h, mask=h_mask, other=0.0).to(tl.float32)
-    b_val = tl.load(b_ptr + h, mask=h_mask, other=0.0).to(tl.float32)
+    lp = tl.load(LOG1P + tok * LOG1P_STRIDE).to(tl.float32)
+    s = tl.load(SSMAX_S + head, mask=head_mask, other=0.0).to(tl.float32)
+    b = tl.load(SSMAX_B + head, mask=head_mask, other=0.0).to(tl.float32)
 
-    q_ptrs = q_ptr + t * q_s0 + h[:, None].to(tl.int64) * q_s1 + d[None, :]
-    q_val = tl.load(q_ptrs, mask=mask)
-    factor_q = (lp * s_val + b_val).to(q_val.dtype)[:, None]
-    scaled = (q_val.to(tl.float32) * factor_q.to(tl.float32)).to(q_val.dtype)
-    out_ptrs = out_ptr + t * out_s0 + h[:, None].to(tl.int64) * out_s1 + d[None, :]
+    q_ptrs = (
+        Q + tok * Q_STRIDE_T + head[:, None].to(tl.int64) * Q_STRIDE_H + dim[None, :]
+    )
+    q = tl.load(q_ptrs, mask=mask)
+    factor = (lp * s + b).to(q.dtype)[:, None]
+    scaled = (q.to(tl.float32) * factor.to(tl.float32)).to(q.dtype)
+    out_ptrs = (
+        OUT
+        + tok * OUT_STRIDE_T
+        + head[:, None].to(tl.int64) * OUT_STRIDE_H
+        + dim[None, :]
+    )
     tl.store(out_ptrs, scaled, mask=mask)
 
 
@@ -73,8 +78,8 @@ def ssmax_scale_q(
         out.stride(0),
         out.stride(1),
         log1p_pos.stride(0),
-        num_heads,
-        D=head_dim,
+        HEADS=num_heads,
+        HEAD_DIM=head_dim,
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         num_warps=4 if block_h * block_d >= 1024 else 2,
@@ -84,26 +89,26 @@ def ssmax_scale_q(
 
 @triton.jit
 def _ssmax_scale_head_gates_kernel(
-    w_ptr,
-    out_ptr,
-    log1p_ptr,
-    s_ptr,
-    b_ptr,
-    w_s0,
-    out_s0,
-    lp_s0,
-    H: tl.constexpr,
+    G,
+    OUT,
+    LOG1P,
+    SSMAX_S,
+    SSMAX_B,
+    GATE_STRIDE,
+    OUT_STRIDE,
+    LOG1P_STRIDE,
+    HEADS: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    t = tl.program_id(0).to(tl.int64)
-    lp = tl.load(log1p_ptr + t * lp_s0).to(tl.float32)
-    h = tl.arange(0, BLOCK_H)
-    mask = h < H
-    s_val = tl.load(s_ptr + h, mask=mask, other=0.0).to(tl.float32)
-    b_val = tl.load(b_ptr + h, mask=mask, other=0.0).to(tl.float32)
-    w_val = tl.load(w_ptr + t * w_s0 + h, mask=mask, other=0.0)
-    scaled = (w_val.to(tl.float32) * (lp * s_val + b_val)).to(w_val.dtype)
-    tl.store(out_ptr + t * out_s0 + h, scaled, mask=mask)
+    tok = tl.program_id(0).to(tl.int64)
+    lp = tl.load(LOG1P + tok * LOG1P_STRIDE).to(tl.float32)
+    head = tl.arange(0, BLOCK_H)
+    mask = head < HEADS
+    s = tl.load(SSMAX_S + head, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(SSMAX_B + head, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(G + tok * GATE_STRIDE + head, mask=mask, other=0.0)
+    scaled = (gate.to(tl.float32) * (lp * s + b)).to(gate.dtype)
+    tl.store(OUT + tok * OUT_STRIDE + head, scaled, mask=mask)
 
 
 def ssmax_scale_head_gates(
@@ -132,7 +137,7 @@ def ssmax_scale_head_gates(
         weights.stride(0),
         out.stride(0),
         log1p_pos.stride(0),
-        H=num_heads,
+        HEADS=num_heads,
         BLOCK_H=triton.next_power_of_2(num_heads),
         num_warps=1 if num_heads <= 64 else 2,
     )
