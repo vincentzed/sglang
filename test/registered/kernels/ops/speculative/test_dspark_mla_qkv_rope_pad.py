@@ -22,6 +22,9 @@ DEV = "cuda"
 HEADS, KV_LORA_RANK = 16, 512
 # (qk_nope, qk_rope, v): ML4's draft, then a V narrower than the K head (zero tail).
 DIMS = ((64, 64, 128), (128, 64, 128))
+# Triton contracts x1 * cos - x2 * sin into an FMA; where the terms cancel the fp32
+# results differ by ~1e-7, many bf16 ULPs of a near-zero output.
+ROPE_ATOL = 1e-6
 
 
 def _yarn_rope(rope_dim: int, is_neox_style: bool) -> DeepseekScalingRotaryEmbedding:
@@ -93,7 +96,10 @@ class TestDSparkMlaQkvRopePad(CustomTestCase):
         self.assertTrue(torch.equal(k[..., :nope], k_nope))
         # One shared k_pe, broadcast to every head.
         assert_max_ulp(
-            k[..., nope:], k_rot.unsqueeze(1).expand(-1, HEADS, -1), max_ulp=1
+            k[..., nope:],
+            k_rot.unsqueeze(1).expand(-1, HEADS, -1),
+            max_ulp=1,
+            atol=ROPE_ATOL,
         )
         self.assertTrue(torch.equal(v, v_ref))
 
@@ -130,6 +136,7 @@ class TestDSparkMlaQkvRopePad(CustomTestCase):
                                 is_neox_style,
                             ),
                             max_ulp=1,
+                            atol=ROPE_ATOL,
                         )
                         self._check_k_v(
                             k, v, kv, k_pe, positions, rope, nope, rope_dim, v_dim
