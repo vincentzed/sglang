@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import weakref
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, Tuple
 
@@ -53,16 +54,27 @@ def _fp8_quant_per_row(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return x_fp8, scale
 
 
+# Quantized weight copies per owning module: (key, q, scale).
+_fp8_weight_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_mxfp8_weight_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _weight_cache_key(weight: torch.Tensor) -> tuple:
+    # A row slice of markov_w2 starts at a fixed offset into its base weight, so its
+    # data_ptr (and this key) stays the same across calls.
+    return weight.data_ptr(), weight.shape, weight._version
+
+
 def _fp8_weight_matmul(
     hidden: torch.Tensor, weight: torch.Tensor, owner: nn.Module
 ) -> torch.Tensor:
     """logits = hidden @ weight.T computed in fp8 via torch._scaled_mm."""
-    key = (weight.data_ptr(), weight.shape, weight._version)
-    cache = getattr(owner, "_fp8_weight_cache", None)
+    key = _weight_cache_key(weight)
+    cache = _fp8_weight_cache.get(owner)
     if cache is None or cache[0] != key:
         w_fp8, w_scale = _fp8_quant_per_row(weight)  # [N,K], [N,1]
         if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
-            owner._fp8_weight_cache = (key, w_fp8, w_scale)
+            _fp8_weight_cache[owner] = (key, w_fp8, w_scale)
     else:
         _, w_fp8, w_scale = cache
     h_fp8, h_scale = _fp8_quant_per_row(hidden)  # [M,K], [M,1]
@@ -86,8 +98,8 @@ def _mxfp8_weight_matmul(
 ) -> torch.Tensor:
     from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
 
-    key = (weight.data_ptr(), weight.shape, weight._version)
-    cache = getattr(owner, "_mxfp8_weight_cache", None)
+    key = _weight_cache_key(weight)
+    cache = _mxfp8_weight_cache.get(owner)
     if cache is None or cache[0] != key:
         n, k = weight.shape
         w_q, w_sf = mxfp8_quantize(
@@ -97,7 +109,7 @@ def _mxfp8_weight_matmul(
             w_sf.view(torch.uint8).reshape(n, k // 32).contiguous()
         ).contiguous()
         if not (weight.is_cuda and torch.cuda.is_current_stream_capturing()):
-            owner._mxfp8_weight_cache = (key, w_q, w_sf)
+            _mxfp8_weight_cache[owner] = (key, w_q, w_sf)
     else:
         _, w_q, w_sf = cache
     h_q, h_sf = mxfp8_quantize(hidden.to(torch.bfloat16), is_sf_swizzled_layout=True)
