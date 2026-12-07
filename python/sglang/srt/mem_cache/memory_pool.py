@@ -5916,6 +5916,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         ]
         if len(active_positions) == len(info.layer_indices):
             return info
+        # PyTorch CUDA has no uint64 indexing, so gather through an int64 view.
         data_ptrs = (
             None
             if info.data_ptrs is None
