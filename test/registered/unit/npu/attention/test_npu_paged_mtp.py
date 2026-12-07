@@ -292,6 +292,7 @@ def test_draft_preserves_cpu_lengths_unless_backend_opts_out(
         positions_2d=torch.arange(7).reshape(1, 7),
         verify_cache_loc_2d=torch.arange(7).reshape(1, 7),
         iteration_ids=SimpleNamespace(bind=Mock()),
+        draft_ring_locs=None,
     )
     kwargs = dict(
         batch=fb,
