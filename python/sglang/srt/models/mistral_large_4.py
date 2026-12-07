@@ -7,8 +7,12 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
+    is_fp8_indexer_supported,
+)
 from sglang.kernels.ops.attention.ssmax import ssmax_scale_q
 from sglang.srt.configs.model_config import dsa_kv_source_layers
+from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from sglang.srt.layers.moe import get_moe_runner_backend
@@ -39,6 +43,7 @@ from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.device import is_gfx95_supported
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
@@ -52,26 +57,13 @@ def layer_flag(config: PretrainedConfig, name: str, layer_id: int) -> bool:
     return flags is not None and bool(flags[layer_id])
 
 
-class IdentityRotaryEmbedding(nn.Module):
-    """A cos=1, sin=0 table: the fused indexer kernels then leave the rope slice as is."""
-
-    def __init__(self, like: DeepseekScalingRotaryEmbedding):
-        super().__init__()
-        rows, width = like.cos_sin_cache.shape
-        cache = torch.cat(
-            [
-                torch.ones(rows, width // 2, dtype=torch.float32),
-                torch.zeros(rows, width // 2, dtype=torch.float32),
-            ],
-            dim=-1,
-        ).to(like.cos_sin_cache.device)
-        self.register_buffer("cos_sin_cache", cache, persistent=False)
-        self.head_size = like.head_size
-        self.rotary_dim = like.rotary_dim
-        self.is_neox_style = like.is_neox_style
-
-    def forward(self, positions, query, key, *args, **kwargs):
-        return query, key
+def _kv_readers_are_nope(config: PretrainedConfig, layer_id: int) -> bool:
+    # A provider's consumers attend through its attn_mqa, so all of them count.
+    return all(
+        layer_flag(config, "nope_layer_flags", reader)
+        for reader, source in enumerate(kv_source_layer_ids(config))
+        if source == layer_id
+    )
 
 
 class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
@@ -100,6 +92,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             quant_config=quant_config,
             prefix=prefix,
             skip_rope=skip_rope or not has_rope,
+            is_nope_layer=not has_rope and _kv_readers_are_nope(config, layer_id),
             **kwargs,
         )
         self.has_rope = has_rope
@@ -123,6 +116,18 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.indexer.q_input_norm = LayerNorm(
                 self.hidden_size, eps=config.indexer_norm_eps
             )
+            # Same as Kimi-K3 (kimi_k3.py): 64 measured on MI355X, 1024 not measured.
+            self.indexer.tp_split_min_rows = 64 if is_gfx95_supported() else 1024
+            if (
+                not envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.is_set()
+                and envs.SGLANG_DSA_FUSE_TOPK.get()
+                and is_fp8_indexer_supported()
+                and self.indexer.n_heads in (32, 64)
+                and self.indexer.index_topk in (512, 1024, 2048)
+                and self.indexer.num_init_tokens == 0
+                and self.indexer.num_local_tokens == 0
+            ):
+                self.indexer.use_prefill_lite_topk = True
 
     def _build_nope_projections(
         self, *, quant_config: Optional[QuantizationConfig], prefix: str
@@ -354,7 +359,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             return maybe_capture_indexer_topk(self.layer_id, prev_topk_indices)
         return self.run_mla_indexer(
             hidden_states,
-            self.indexer.q_input_norm(hidden_states),
+            hidden_states,
             positions,
             forward_batch,
         )
@@ -394,7 +399,6 @@ class MistralLarge4Model(DeepseekV2Model):
                 requires_grad=False,
             )
         self._share_provider_attention()
-        self._skip_rope_on_nope_indexers()
         self._configure_moe_layers()
 
     def forward(
@@ -459,17 +463,6 @@ class MistralLarge4Model(DeepseekV2Model):
             # Under DCP every DSA attention call goes through this module.
             if hasattr(provider, "attn_mqa_for_dcp_decode"):
                 attn.attn_mqa_for_dcp_decode = provider.attn_mqa_for_dcp_decode
-
-    def _skip_rope_on_nope_indexers(self) -> None:
-        identity = None
-        for attn in self.local_attention_layers():
-            if attn.indexer is None or not layer_flag(
-                self.config, "indexer_nope_layer_flags", attn.layer_id
-            ):
-                continue
-            if identity is None:
-                identity = IdentityRotaryEmbedding(attn.indexer.rotary_emb)
-            attn.indexer.rotary_emb = identity
 
 
 _ML3_REMAPPING = {
@@ -694,9 +687,7 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
                 attn.rotary_emb,
                 attn.indexer.rotary_emb if attn.indexer is not None else None,
             ):
-                if rotary_emb is None or isinstance(
-                    rotary_emb, IdentityRotaryEmbedding
-                ):
+                if rotary_emb is None:
                     continue
                 if not isinstance(rotary_emb, DeepseekScalingRotaryEmbedding):
                     raise NotImplementedError(
