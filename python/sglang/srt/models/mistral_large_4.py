@@ -42,7 +42,7 @@ from sglang.srt.models.deepseek_v2 import (
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
-from sglang.srt.utils import get_device_sm, is_cuda
+from sglang.srt.utils import get_device_sm, is_cuda, is_hip
 from sglang.srt.utils.device import is_gfx95_supported
 
 _LEROPE_ALPHA = "model.lerope_alpha"
@@ -445,6 +445,11 @@ class MistralLarge4Model(DeepseekV2Model):
             source = attn.kv_source_layer_id
             if source == attn.layer_id:
                 continue
+            if source < self.start_layer:
+                raise NotImplementedError(
+                    f"Layer {attn.layer_id} reads the KV cache of layer {source}, "
+                    "which belongs to another pipeline stage."
+                )
             provider = self.layers[source].self_attn
             # Graph capture indexes attention modules by layer_id, so a consumer
             # must hold the provider's modules rather than equal copies.
@@ -607,6 +612,11 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
             raise NotImplementedError(
                 f"index_kv_dtype={config.index_kv_dtype!r} is not supported; "
                 "the DSA indexer cache is FP8."
+            )
+        if is_hip():
+            raise ValueError(
+                "Mistral Large 4 is not supported on ROCm: its KV-sharing "
+                "attention implements only the CUDA MLA path."
             )
         _check_context_parallel_layout()
         if isinstance(quant_config, ModelOptMixedPrecisionConfig):

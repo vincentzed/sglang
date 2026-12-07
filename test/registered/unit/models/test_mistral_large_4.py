@@ -607,6 +607,7 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                 moe = object.__new__(DeepseekV2MoE)
                 nn.Module.__init__(moe)
                 moe._is_mistral_large_4 = is_ml4
+                moe._routed_mxfp8_prequant_static_enabled = False
                 moe._enable_a2a_moe = False
                 moe._fuse_shared_experts_inside_sbo = False
                 moe._shared_expert_tp1 = False
@@ -730,7 +731,7 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                 moe.routed_scaling_factor = 1.0
                 moe._shared_expert_tp1 = False
                 moe._maybe_quant_moe_input_once = lambda h: None
-                moe._gate_and_topk = lambda *args: object()
+                moe.gate_and_topk = lambda *args, **kwargs: object()
 
                 alt_stream = SimpleNamespace(wait_stream=MagicMock())
                 main_stream = SimpleNamespace(wait_stream=MagicMock())

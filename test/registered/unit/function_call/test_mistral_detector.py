@@ -7,7 +7,17 @@ from sglang.srt.function_call.mistral_detector import MistralDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(1.0, "base-a-test-cpu")
+register_cpu_ci(2, "base-a-test-cpu")
+
+
+class _Vocab:
+    def __init__(self, tokens):
+        self._vocab = {token: i for i, token in enumerate(tokens)}
+        self.get_vocab_calls = 0
+
+    def get_vocab(self):
+        self.get_vocab_calls += 1
+        return self._vocab
 
 
 class _Vocab:

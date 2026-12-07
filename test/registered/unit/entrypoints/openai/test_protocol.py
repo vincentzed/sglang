@@ -42,7 +42,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestCompletionRequest(CustomTestCase):
@@ -342,6 +342,19 @@ class TestChatCompletionRequest(CustomTestCase):
                         }
                     ],
                 )
+
+    def test_assistant_reasoning_alias_folds_into_reasoning_content(self):
+        for role, fields, expected in [
+            ("assistant", {"reasoning": "r"}, "r"),
+            ("assistant", {"reasoning": "r", "reasoning_content": "c"}, "c"),
+            ("system", {"reasoning": "r"}, None),
+        ]:
+            with self.subTest(role=role, fields=fields):
+                request = ChatCompletionRequest(
+                    model="test-model",
+                    messages=[{"role": role, "content": "a", **fields}],
+                )
+                self.assertEqual(request.messages[0].reasoning_content, expected)
 
     def test_chat_completion_json_format(self):
         """Test chat completion json format"""

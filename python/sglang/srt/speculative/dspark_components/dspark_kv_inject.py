@@ -7,6 +7,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
     build_ring_commit_inject_layout,
 )
+from sglang.srt.configs.model_execution import in_draft_model_scope
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
@@ -189,6 +190,7 @@ class TargetHiddenKvInjector:
             precomputed_latent_pe=precomputed_latent_pe,
         )
 
+    @in_draft_model_scope
     def _inject(
         self,
         *,
@@ -275,6 +277,7 @@ class TargetHiddenKvInjector:
                 **extra_kwargs,
             )
 
+    @in_draft_model_scope
     def _inject_mla(
         self,
         *,
@@ -398,6 +401,7 @@ class TargetHiddenKvInjector:
             loc = torch.where(committed, loc, torch.full_like(loc, -1))
         return loc.to(torch.int32)
 
+    @in_draft_model_scope
     def inject_ragged(
         self,
         *,

@@ -69,6 +69,13 @@ def _has_args_token(tokenizer) -> bool:
     return "[ARGS]" in tokenizer.get_vocab()
 
 
+# get_vocab() materializes the full vocab dict, and parsers are created per request.
+# Keyed by tokenizer identity; tokenizers are not mutated after load.
+@functools.lru_cache(maxsize=8)
+def _has_args_token(tokenizer) -> bool:
+    return "[ARGS]" in tokenizer.get_vocab()
+
+
 class MistralDetector(BaseFormatDetector):
     """
     Detector for Mistral tool/function call formats.
