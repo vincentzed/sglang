@@ -18,6 +18,7 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
     MultimemAllGatherer,
     recommended_max_tokens,
 )
+from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers import deep_gemm_wrapper
@@ -409,7 +410,8 @@ class MistralDSparkMLAAttention(nn.Module):
             lambda x: self.o_proj(x)[0],
             all_reduce=(
                 get_parallel().attn_tp_group.all_reduce
-                if self.o_proj.reduce_results and self.o_proj.tp_size > 1
+                if self.o_proj.reduce_results
+                and get_group_rank_size(self.o_proj.tp_group)[1] > 1
                 else None
             ),
         )
@@ -757,7 +759,8 @@ class _MistralLarge4DSparkMLP(DFlashMLP):
             lambda t: self.down_proj(t)[0],
             all_reduce=(
                 tensor_model_parallel_all_reduce
-                if self.down_proj.reduce_results and self.down_proj.tp_size > 1
+                if self.down_proj.reduce_results
+                and get_group_rank_size(self.down_proj.tp_group)[1] > 1
                 else None
             ),
         )
