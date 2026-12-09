@@ -425,6 +425,35 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         self.assertEqual(attn.q_proj.weight.data_ptr(), first_ptr)
 
 
+class TestMistralLarge4DSparkRowParallelReduce(CustomTestCase):
+    def test_draft_mlp_reduces_through_tp_group_without_tp_size(self):
+        """A row-parallel down_proj exposes tp_group but no tp_size; under DP attention
+        reduce_results stays True and the draft MLP must still pick the all-reduce."""
+        mlp = object.__new__(dspark_mla_mod._MistralLarge4DSparkMLP)
+        nn.Module.__init__(mlp)
+        mlp._gate_up_proj_fp8 = mlp._down_proj_fp8 = None
+        mlp.gate_up_proj = lambda t: (t, None)
+        mlp.act_fn = lambda t: t
+
+        def _fp8_linear(x, fp8_copy, fallback, *, all_reduce=None):
+            return x
+
+        for world_size, expected in (
+            (4, dspark_mla_mod.tensor_model_parallel_all_reduce),
+            (1, None),
+        ):
+            with self.subTest(world_size=world_size):
+                mlp.down_proj = SimpleNamespace(
+                    reduce_results=True,
+                    tp_group=SimpleNamespace(rank_in_group=0, world_size=world_size),
+                )
+                with patch.object(
+                    dspark_mla_mod, "_fp8_linear", side_effect=_fp8_linear
+                ) as linear:
+                    mlp(torch.ones(2, 4))
+                self.assertIs(linear.call_args_list[-1].kwargs["all_reduce"], expected)
+
+
 class _FakeFp8Weight:
     ndim = 2
     dtype = torch.float8_e4m3fn
