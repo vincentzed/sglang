@@ -13,8 +13,10 @@ from torch import nn
 import sglang.srt.layers.attention.dsa.dsa_indexer as dsa_indexer_mod
 import sglang.srt.layers.linear as linear_mod
 import sglang.srt.layers.moe.moe_runner.flashinfer_trtllm as fi_trtllm_mod
+import sglang.srt.model_executor.forward_batch_info as forward_batch_info_mod
 import sglang.srt.model_loader.weight_utils as weight_utils_mod
 import sglang.srt.models.deepseek_v2 as deepseek_v2_mod
+import sglang.srt.models.mistral_large_4 as ml4_mod
 from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.distributed.utils import (
@@ -31,6 +33,9 @@ from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
 )
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
+from sglang.srt.layers.rotary_embedding.rope_variant import (
+    DeepseekScalingRotaryEmbedding,
+)
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2Model, DeepseekV2MoE
 from sglang.srt.models.mistral_large_4 import (
     IdentityRotaryEmbedding,
@@ -648,6 +653,107 @@ class TestMistralLarge4PipelineParallel(CustomTestCase):
         # ML4 has 36 layer groups: [0]..[34] and [35..71].
         with self.assertRaisesRegex(ValueError, r"Cannot split 36 .* into 37"):
             get_pp_indices(_ML4_NUM_LAYERS, 0, 37, kv_source_layers=_ML4_KV_SOURCES)
+
+
+def _post_load_model(attn, *, lerope_alpha=None):
+    """The smallest MistralLarge4ForCausalLM that runs post_load_weights over one layer."""
+    language_model = object.__new__(ml4_mod.MistralLarge4Model)
+    nn.Module.__init__(language_model)
+    language_model.layers = [SimpleNamespace(self_attn=attn)]
+    language_model.start_layer, language_model.end_layer = 0, 1
+    language_model.lerope_alpha = lerope_alpha
+    model = object.__new__(ml4_mod.MistralLarge4ForCausalLM)
+    nn.Module.__init__(model)
+    model.model = language_model
+    model.config = SimpleNamespace(max_position_embeddings=4096)
+    return model
+
+
+def _mla_stub(heads=2, qk_nope=3, v_dim=4, rank=5):
+    attn = object.__new__(MistralLarge4AttentionMLA)
+    nn.Module.__init__(attn)
+    attn.kv_b_proj = SimpleNamespace(
+        weight=torch.randn(heads * (qk_nope + v_dim), rank, dtype=torch.bfloat16),
+        quant_method=None,
+    )
+    attn.qk_nope_head_dim, attn.v_head_dim = qk_nope, v_dim
+    attn.w_kc = attn.w_vc = attn.w_scale = None
+    attn.indexer = None
+    return attn
+
+
+class TestMistralLarge4PostLoadRefresh(CustomTestCase):
+    def test_post_load_hook_refreshes_gathered_w_vc_in_place(self):
+        """A weight update that runs only post_load_weights (P2P/RDMA) must refresh the
+        gathered DCP W_UV buffer in place, at the address a captured graph reads."""
+        heads, qk_nope, v_dim = 2, 3, 4
+        attn = _mla_stub(heads=heads, qk_nope=qk_nope, v_dim=v_dim)
+        model = _post_load_model(attn)
+        # DCP2: the peer rank's heads follow this rank's.
+        dcp_group = SimpleNamespace(all_gather=lambda t, dim: torch.cat([t, -t], dim))
+
+        with patch.object(
+            ml4_mod, "get_parallel", return_value=SimpleNamespace(dcp_group=dcp_group)
+        ):
+            model.post_load_weights()
+            gathered = attn._prepare_dcp_v_weights(dcp_group)
+            address = gathered.data_ptr()
+            new_weight = torch.randn_like(attn.kv_b_proj.weight)
+            attn.kv_b_proj.weight.copy_(new_weight)
+            model.post_load_weights()
+
+        w_vc = new_weight.unflatten(0, (heads, qk_nope + v_dim))[:, qk_nope:]
+        w_vc = w_vc.transpose(1, 2)
+        self.assertEqual(attn._dcp_v_weights.data_ptr(), address)
+        self.assertTrue(torch.equal(attn._dcp_v_weights, torch.cat([w_vc, -w_vc])))
+
+    def test_post_load_hook_refreshes_lerope(self):
+        """A weight update that runs only post_load_weights (P2P/RDMA) must rebuild the
+        LeRoPE frequencies from the new lerope.alpha."""
+        rope = object.__new__(DeepseekScalingRotaryEmbedding)
+        nn.Module.__init__(rope)
+        attn = _mla_stub()
+        attn.rotary_emb = rope
+        alpha = nn.Parameter(torch.zeros(4), requires_grad=False)
+        model = _post_load_model(attn, lerope_alpha=alpha)
+        seen = []
+        with patch.object(
+            DeepseekScalingRotaryEmbedding,
+            "set_lerope_alpha",
+            lambda self, a: seen.append(a.clone()),
+        ):
+            alpha.data.fill_(0.5)
+            model.post_load_weights()
+
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(torch.equal(seen[0], torch.full((4,), 0.5)))
+
+
+class TestMistralLarge4IndexerSSMax(CustomTestCase):
+    def test_head_gate_ssmax_reads_the_forward_log1p_cache(self):
+        """The indexer's head-gate SSMax reads the log1p(positions) the model caches per
+        forward, also for a graph-trimmed leading slice, without its own log1p."""
+        s = torch.tensor([0.5, 1.0, 2.0])
+        b = torch.tensor([1.0, 0.5, 0.25])
+        indexer = object.__new__(Indexer)
+        nn.Module.__init__(indexer)
+        indexer.ssmax_scaling_s = nn.Parameter(s, requires_grad=False)
+        indexer.ssmax_scaling_b = nn.Parameter(b, requires_grad=False)
+        # The last two rows are CUDA graph padding.
+        positions = torch.tensor([0, 7, 300, 4095, 0, 0])
+        log1p_pos = torch.log1p(positions.to(torch.float32))
+        forward_batch = object.__new__(forward_batch_info_mod.ForwardBatch)
+        forward_batch.ssmax_log1p_positions = (positions, log1p_pos)
+        weights = torch.randn(4, 3, dtype=torch.bfloat16)
+
+        with patch.object(torch, "log1p", wraps=torch.log1p) as log1p:
+            out = indexer._apply_ssmax_to_head_gates(
+                weights, positions[:4], forward_batch
+            )
+
+        log1p.assert_not_called()
+        factor = log1p_pos[:4, None] * s + b
+        self.assertTrue(torch.equal(out, (weights.float() * factor).to(weights.dtype)))
 
 
 if __name__ == "__main__":
