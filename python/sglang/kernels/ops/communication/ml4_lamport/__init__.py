@@ -94,10 +94,10 @@ def _slot_rows(*, world: int, max_rows: int) -> int:
     return 2 * max(world * MAX_ONESHOT_ROWS, scatter_rows)
 
 
-def _all_ranks(flags: list, *, pg, dev) -> list:
-    """Each flag ANDed over the group."""
-    agreed = torch.tensor([int(flag) for flag in flags], dtype=torch.int32, device=dev)
-    dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=pg)
+def _all_ranks(flags: list, *, cpu_group) -> list:
+    """Each flag ANDed over the group, on its CPU group so a CUDA error cannot stop it."""
+    agreed = torch.tensor([int(flag) for flag in flags], dtype=torch.int32)
+    dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=cpu_group)
     return [bool(flag) for flag in agreed.tolist()]
 
 
@@ -136,13 +136,17 @@ def _build_workspace(
     tp_group,
     max_rows: int = MAX_LAMPORT_ROWS,
 ) -> Optional[_LamportWorkspace]:
-    """Collective over tp_group: the ranks build or fall back together, since a rank that
-    falls back alone hangs the peers polling for it."""
+    """Collective over tp_group: every rank runs the same collectives in the same order
+    (agree, rendezvous, agree, agree) and builds or falls back with the others, since a
+    rank that falls back alone hangs the peers polling for it. Each local step's failure
+    becomes a flag the next agreement reads; only a failure inside torch's rendezvous
+    before its handle exchange leaves the peers waiting for its store timeout."""
     world = tp_group.world_size
     rank = tp_group.rank_in_group
     pg = tp_group.device_group
     if pg is None:
         return None
+    cpu_group = tp_group.cpu_group
     dev = torch.device("cuda", torch.cuda.current_device())
     buffer = None
     try:
@@ -160,7 +164,7 @@ def _build_workspace(
         logger.debug("ML4 Lamport AR unavailable: %s", exc)
     except Exception as exc:  # noqa: BLE001
         logger.warning("ML4 Lamport AR workspace allocation failed: %s", exc)
-    if not _all_ranks([buffer is not None], pg=pg, dev=dev)[0]:
+    if not _all_ranks([buffer is not None], cpu_group=cpu_group)[0]:
         return None
 
     peer_buffers = None
@@ -177,7 +181,9 @@ def _build_workspace(
     except Exception as exc:  # noqa: BLE001
         logger.warning("ML4 Lamport AR rendezvous failed: %s", exc)
     # A multicast store reaches only the ranks whose buffer has the mapping: all or none.
-    mapped, use_mc = _all_ranks([peer_buffers is not None, mc != 0], pg=pg, dev=dev)
+    mapped, use_mc = _all_ranks(
+        [peer_buffers is not None, mc != 0], cpu_group=cpu_group
+    )
     if not mapped:
         return None
 
@@ -195,7 +201,7 @@ def _build_workspace(
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("ML4 Lamport AR kernel compile failed, falling back: %s", exc)
-    if not _all_ranks([kernels is not None], pg=pg, dev=dev)[0]:
+    if not _all_ranks([kernels is not None], cpu_group=cpu_group)[0]:
         return None
 
     logger.info(

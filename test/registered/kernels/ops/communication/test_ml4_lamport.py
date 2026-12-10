@@ -240,28 +240,63 @@ def test_lamport_nvfp4_out_quant_matches_fp4_quantize() -> None:
         _assert_fp4_quantize_matches(normed, x_fp4, x_sf)
 
 
+@pytest.mark.parametrize("stage", ["allocate", "rendezvous", "multicast", "compile"])
 @torch.inference_mode()
-def test_lamport_workspace_falls_back_on_every_rank(monkeypatch) -> None:
-    """A kernel compile failing on one rank makes every rank fall back: a rank falling
-    back alone leaves its peers polling forever for the data it never publishes."""
+def test_lamport_workspace_build_agrees_across_ranks(stage, monkeypatch) -> None:
+    """A setup step failing on one rank only makes every rank fall back (a missing
+    multicast mapping: every rank builds without multicast), and every rank finishes:
+    a rank falling back alone, or skipping a collective its peers enter, hangs them."""
+    import torch.distributed._symmetric_memory as symm_mem
+
     from sglang.kernels.ops.communication import ml4_lamport
     from sglang.kernels.ops.communication.ml4_lamport import (
         _tp4_allreduce_fused_rms_kernel as _ar,
     )
 
     coord = _init_world()
-    compile_twoshot = _ar.compile_fused_twoshot_for_rank
+    failing = coord.rank_in_group == 1
 
-    def fails_on_rank_1(**kwargs):
-        if kwargs["local_rank"] == 1:
-            raise RuntimeError("compile failed on rank 1 only")
-        return compile_twoshot(**kwargs)
+    def fail(*args, **kwargs):
+        raise RuntimeError(f"{stage} failed on rank 1 only")
 
-    monkeypatch.setattr(_ar, "compile_fused_twoshot_for_rank", fails_on_rank_1)
-    assert (
-        ml4_lamport._build_workspace(hidden=HIDDEN, eps=EPS, tp_group=coord, max_rows=4)
-        is None
+    rendezvous = symm_mem.rendezvous
+
+    class _NoMulticast:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def get_buffer(self, *args):
+            return self._handle.get_buffer(*args)
+
+        @property
+        def multicast_ptr(self):
+            fail()
+
+    def rendezvous_then_fail(tensor, group):
+        # The handle exchange completes on every rank; the mapping fails on one.
+        handle = rendezvous(tensor, group)
+        if failing:
+            fail()
+        return handle
+
+    if stage == "allocate" and failing:
+        monkeypatch.setattr(symm_mem, "empty", fail)
+    elif stage == "rendezvous":
+        monkeypatch.setattr(symm_mem, "rendezvous", rendezvous_then_fail)
+    elif stage == "multicast" and failing:
+        monkeypatch.setattr(
+            symm_mem, "rendezvous", lambda t, group: _NoMulticast(rendezvous(t, group))
+        )
+    elif stage == "compile" and failing:
+        monkeypatch.setattr(_ar, "compile_fused_twoshot_for_rank", fail)
+    ws = ml4_lamport._build_workspace(
+        hidden=HIDDEN, eps=EPS, tp_group=coord, max_rows=4
     )
+    if stage == "multicast":
+        assert ws is not None and ws.multicast_base == 0
+    else:
+        assert ws is None
+    dist.barrier(group=coord.cpu_group)
 
 
 @torch.inference_mode()
