@@ -136,8 +136,9 @@ def _build_workspace(
     tp_group,
     max_rows: int = MAX_LAMPORT_ROWS,
 ) -> Optional[_LamportWorkspace]:
-    """Collective over tp_group. Every rank runs the same collectives in the same order and
-    builds or falls back together: a rank that falls back hangs the peers polling for it."""
+    """Collective over tp_group: the ranks build or fall back together, since a rank that
+    falls back alone hangs the peers polling for it. A rendezvous that raises on some ranks
+    only still strands the others in the next one."""
     world = tp_group.world_size
     rank = tp_group.rank_in_group
     pg = tp_group.device_group
