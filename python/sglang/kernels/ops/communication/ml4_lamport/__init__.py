@@ -55,9 +55,7 @@ class _LamportWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     rank: int
     world: int
     buffer: torch.Tensor
-    flags: torch.Tensor
     peer_buffers: list
-    peer_flags: list
     state: torch.Tensor
     multicast_base: int
     fused: object
@@ -90,9 +88,10 @@ def lamport_applicable(x: torch.Tensor, *, world_size: int) -> bool:
 
 
 def _slot_rows(*, world: int, max_rows: int) -> int:
-    """A slot's rows: the world one-shot regions, or the two-shot staged rows, in its
-    first half and the two-shot sums in its second, so the sums never overlap a region."""
-    return 2 * max(world * MAX_ONESHOT_ROWS, max_rows)
+    """A slot's rows: the one-shot regions or the two-shot scatter regions (each rank's
+    rows of every owner) in its first half, the two-shot broadcast rows in its second."""
+    scatter_rows = world * ((max_rows + world - 1) // world)
+    return 2 * max(world * MAX_ONESHOT_ROWS, scatter_rows)
 
 
 def _all_ranks(flags: list, *, pg, dev) -> list:
@@ -111,6 +110,7 @@ def _compile_kernels(
     hidden: int,
     eps: float,
     multicast_publish: bool,
+    max_rows: int,
 ) -> dict:
     common = dict(
         local_rank=rank,
@@ -118,15 +118,13 @@ def _compile_kernels(
         device_id=device_id,
         n=hidden,
         eps=eps,
+        multicast_publish=multicast_publish,
         oneshot_rows=MAX_ONESHOT_ROWS,
+        twoshot_rows=max_rows,
     )
     return dict(
-        fused=kernel_module.compile_fused_for_rank(
-            multicast_publish=multicast_publish, **common
-        ),
-        fused_quant=kernel_module.compile_fused_out_quant_for_rank(
-            multicast_publish=multicast_publish, **common
-        ),
+        fused=kernel_module.compile_fused_for_rank(**common),
+        fused_quant=kernel_module.compile_fused_out_quant_for_rank(**common),
         fused_twoshot=kernel_module.compile_fused_twoshot_for_rank(**common),
     )
 
@@ -139,15 +137,14 @@ def _build_workspace(
     max_rows: int = MAX_LAMPORT_ROWS,
 ) -> Optional[_LamportWorkspace]:
     """Collective over tp_group: the ranks build or fall back together, since a rank that
-    falls back alone hangs the peers polling for it. A rendezvous that raises on some ranks
-    only still strands the others in the next one."""
+    falls back alone hangs the peers polling for it."""
     world = tp_group.world_size
     rank = tp_group.rank_in_group
     pg = tp_group.device_group
     if pg is None:
         return None
     dev = torch.device("cuda", torch.cuda.current_device())
-    buffer = flags = None
+    buffer = None
     try:
         import torch.distributed._symmetric_memory as symm_mem
 
@@ -159,37 +156,28 @@ def _build_workspace(
             device=dev,
         )
         buffer.view(torch.int16).fill_(_NEG_ZERO_BF16)
-        flags = symm_mem.empty(
-            (_PING_PONG, _ar.TWOSHOT_FLAG_REGIONS, max_rows),
-            dtype=torch.int32,
-            device=dev,
-        ).zero_()
     except ImportError as exc:
         logger.debug("ML4 Lamport AR unavailable: %s", exc)
     except Exception as exc:  # noqa: BLE001
         logger.warning("ML4 Lamport AR workspace allocation failed: %s", exc)
-    if not _all_ranks([flags is not None], pg=pg, dev=dev)[0]:
+    if not _all_ranks([buffer is not None], pg=pg, dev=dev)[0]:
         return None
 
-    peer_buffers = peer_flags = None
+    peer_buffers = None
     mc = 0
     try:
-        bh = symm_mem.rendezvous(buffer, group=pg)
-        fh = symm_mem.rendezvous(flags, group=pg)
+        handle = symm_mem.rendezvous(buffer, group=pg)
         peer_buffers = [
-            bh.get_buffer(peer, buffer.shape, buffer.dtype) for peer in range(world)
-        ]
-        peer_flags = [
-            fh.get_buffer(peer, flags.shape, flags.dtype) for peer in range(world)
+            handle.get_buffer(peer, buffer.shape, buffer.dtype) for peer in range(world)
         ]
         try:
-            mc = int(bh.multicast_ptr)
+            mc = int(handle.multicast_ptr)
         except Exception:  # noqa: BLE001
             mc = 0
     except Exception as exc:  # noqa: BLE001
         logger.warning("ML4 Lamport AR rendezvous failed: %s", exc)
     # A multicast store reaches only the ranks whose buffer has the mapping: all or none.
-    mapped, use_mc = _all_ranks([peer_flags is not None, mc != 0], pg=pg, dev=dev)
+    mapped, use_mc = _all_ranks([peer_buffers is not None, mc != 0], pg=pg, dev=dev)
     if not mapped:
         return None
 
@@ -203,6 +191,7 @@ def _build_workspace(
             hidden=hidden,
             eps=eps,
             multicast_publish=use_mc,
+            max_rows=max_rows,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("ML4 Lamport AR kernel compile failed, falling back: %s", exc)
@@ -225,9 +214,7 @@ def _build_workspace(
         rank=rank,
         world=world,
         buffer=buffer,
-        flags=flags,
         peer_buffers=peer_buffers,
-        peer_flags=peer_flags,
         state=torch.zeros(_ar._SIGNAL_STATE_SIZE, dtype=torch.int32, device=dev),
         multicast_base=mc if use_mc else 0,
         **kernels,
@@ -303,20 +290,8 @@ def maybe_lamport_allreduce_add_rmsnorm(
 
     out = torch.empty_like(partial)
     stream = torch.cuda.current_stream().cuda_stream
-    if partial.shape[0] > MAX_ONESHOT_ROWS:
-        ws.fused_twoshot(
-            partial,
-            residual,
-            weight,
-            out,
-            residual,
-            ws.peer_buffers,
-            ws.peer_flags,
-            ws.state,
-            stream,
-        )
-        return out, residual
-    ws.fused(
+    kernel = ws.fused_twoshot if partial.shape[0] > MAX_ONESHOT_ROWS else ws.fused
+    kernel(
         partial,
         residual,
         weight,
