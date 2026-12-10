@@ -26,8 +26,8 @@ from sglang.srt.runtime_context import get_platform
 logger = logging.getLogger(__name__)
 
 # One-shot rows, the size of each rank's one-shot region; above this two-shot runs,
-# moving 2(W-1)/W of the batch per rank instead of W-1. The old one-shot-only ceiling,
-# not a measured crossover (TRT-LLM switches at 3072 on GB300).
+# moving 2(W-1)/W of the batch per rank instead of W-1. Not a measured crossover
+# (TRT-LLM switches at 3072 on GB300).
 MAX_ONESHOT_ROWS = 48
 # The largest two-shot batch: DSpark verify at 128 requests x 4 rows. Arbitrary beyond
 # covering the c16-c64 decode steps (64-256 rows).
@@ -263,6 +263,7 @@ def _applicable_workspace(
     residual: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    *,
     tp_group,
 ) -> Optional[_LamportWorkspace]:
     if (
@@ -294,7 +295,7 @@ def maybe_lamport_allreduce_add_rmsnorm(
     """Run Lamport AR + Residual Add + RMSNorm when applicable, else None.
     Returns ``(normed, residual)`` with the new residual written into ``residual``;
     the two-shot rows round the reduced sum to BF16 before the residual add."""
-    ws = _applicable_workspace(partial, residual, weight, eps, tp_group)
+    ws = _applicable_workspace(partial, residual, weight, eps, tp_group=tp_group)
     if ws is None:
         return None
 
@@ -345,7 +346,7 @@ def maybe_lamport_allreduce_add_rmsnorm_nvfp4(
     ``fp4_quantize(normed, global_scale, 16)`` with its default recipe."""
     if not _FP4_RECIPE_MATCHES or partial.shape[0] > MAX_ONESHOT_ROWS:
         return None
-    ws = _applicable_workspace(partial, residual, weight, eps, tp_group)
+    ws = _applicable_workspace(partial, residual, weight, eps, tp_group=tp_group)
     if ws is None:
         return None
 
