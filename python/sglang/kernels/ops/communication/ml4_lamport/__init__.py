@@ -151,15 +151,12 @@ def _build_workspace(
 
         from . import _tp4_allreduce_fused_rms_kernel as _ar
 
-        flag_blocks = (
-            max_rows + _ar.TWOSHOT_ROWS_PER_CTA - 1
-        ) // _ar.TWOSHOT_ROWS_PER_CTA
         buffer = symm_mem.empty(
             (_PING_PONG, world, max_rows * hidden), dtype=torch.bfloat16, device=dev
         )
         buffer.view(torch.int16).fill_(_NEG_ZERO_BF16)
         flags = symm_mem.empty(
-            (_PING_PONG, _ar.TWOSHOT_FLAG_REGIONS, flag_blocks),
+            (_PING_PONG, _ar.TWOSHOT_FLAG_REGIONS, max_rows),
             dtype=torch.int32,
             device=dev,
         ).zero_()
@@ -314,7 +311,6 @@ def maybe_lamport_allreduce_add_rmsnorm(
             ws.peer_buffers,
             ws.peer_flags,
             ws.state,
-            cutlass.Int64(ws.multicast_base),
             stream,
         )
         return out, residual

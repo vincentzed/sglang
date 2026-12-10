@@ -163,55 +163,6 @@ def test_lamport_matches_torch_cuda_graph() -> None:
         _assert_matches((normed, residual), want)
 
 
-@torch.inference_mode()
-def test_lamport_twoshot_nvls_matches_torch() -> None:
-    """The NVLS two-shot variant (switch-reduced, in no fixed rank order) on the same
-    workspace, interleaved with the one-shot launches."""
-    import cutlass
-
-    from sglang.kernels.ops.communication.ml4_lamport import (
-        _tp4_allreduce_fused_rms_kernel as _ar,
-    )
-
-    coord = _init_world()
-    ws = warmup_ml4_lamport_workspace(hidden=HIDDEN, eps=EPS, tp_group=coord)
-    if ws.multicast_base == 0:
-        pytest.skip("no multicast address on this fabric")
-    nvls = _ar.compile_fused_twoshot_for_rank(
-        local_rank=ws.rank,
-        world_size=ws.world,
-        device_id=torch.cuda.current_device(),
-        n=HIDDEN,
-        eps=EPS,
-        nvls=True,
-    )
-    for step, rows in enumerate([49, 1, 512, 64, 48, 300, 2]):
-        partial, residual = _inputs(rows, step)
-        want = _reference(partial, residual, _weight(), coord.device_group)
-        if rows <= MAX_ONESHOT_ROWS:
-            got = maybe_lamport_allreduce_add_rmsnorm(
-                partial, residual, _weight(), EPS, tp_group=coord
-            )
-        else:
-            out = torch.empty_like(partial)
-            nvls(
-                partial,
-                residual,
-                _weight(),
-                out,
-                residual,
-                ws.peer_buffers,
-                ws.peer_flags,
-                ws.state,
-                cutlass.Int64(ws.multicast_base),
-                torch.cuda.current_stream().cuda_stream,
-            )
-            got = (out, residual)
-        for g, w in zip(got, want):
-            torch.testing.assert_close(g, w, rtol=1.6e-2, atol=1e-2)
-        _assert_same_on_all_ranks(got, coord.device_group)
-
-
 @cache_once
 def _nvfp4_global_scale() -> torch.Tensor:
     # 0-d fp32, as the MoE's w13_input_scale_quant.
