@@ -75,6 +75,34 @@ def lamport_applicable(x: torch.Tensor, *, world_size: int) -> bool:
     )
 
 
+def _all_ranks(flags: list, *, pg, dev) -> list:
+    """Each flag ANDed over the group."""
+    agreed = torch.tensor([int(flag) for flag in flags], dtype=torch.int32, device=dev)
+    dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=pg)
+    return [bool(flag) for flag in agreed.tolist()]
+
+
+def _compile_kernels(
+    kernel_module,
+    *,
+    rank: int,
+    world: int,
+    device_id: int,
+    hidden: int,
+    eps: float,
+    multicast_publish: bool,
+) -> dict:
+    common = dict(
+        local_rank=rank, world_size=world, device_id=device_id, n=hidden, eps=eps
+    )
+    return dict(
+        fused=kernel_module.compile_fused_for_rank(
+            multicast_publish=multicast_publish, **common
+        ),
+        fused_twoshot=kernel_module.compile_fused_twoshot_for_rank(**common),
+    )
+
+
 def _build_workspace(
     *,
     hidden: int,
@@ -82,25 +110,25 @@ def _build_workspace(
     tp_group,
     max_rows: int = MAX_LAMPORT_ROWS,
 ) -> Optional[_LamportWorkspace]:
+    """Collective over tp_group. Every rank runs the same collectives in the same order and
+    builds or falls back together: a rank that falls back hangs the peers polling for it."""
     world = tp_group.world_size
     rank = tp_group.rank_in_group
     pg = tp_group.device_group
     if pg is None:
         return None
+    dev = torch.device("cuda", torch.cuda.current_device())
+    buffer = flags = None
     try:
         import torch.distributed._symmetric_memory as symm_mem
 
         from . import _tp4_allreduce_fused_rms_kernel as _ar
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("ML4 Lamport AR unavailable: %s", exc)
-        return None
 
-    dev = torch.device("cuda", torch.cuda.current_device())
-    numel = max_rows * hidden
-    flag_blocks = (max_rows + _ar.TWOSHOT_ROWS_PER_CTA - 1) // _ar.TWOSHOT_ROWS_PER_CTA
-    try:
+        flag_blocks = (
+            max_rows + _ar.TWOSHOT_ROWS_PER_CTA - 1
+        ) // _ar.TWOSHOT_ROWS_PER_CTA
         buffer = symm_mem.empty(
-            (_PING_PONG, world, numel), dtype=torch.bfloat16, device=dev
+            (_PING_PONG, world, max_rows * hidden), dtype=torch.bfloat16, device=dev
         )
         buffer.view(torch.int16).fill_(_NEG_ZERO_BF16)
         flags = symm_mem.empty(
@@ -108,6 +136,16 @@ def _build_workspace(
             dtype=torch.int32,
             device=dev,
         ).zero_()
+    except ImportError as exc:
+        logger.debug("ML4 Lamport AR unavailable: %s", exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ML4 Lamport AR workspace allocation failed: %s", exc)
+    if not _all_ranks([flags is not None], pg=pg, dev=dev)[0]:
+        return None
+
+    peer_buffers = peer_flags = None
+    mc = 0
+    try:
         bh = symm_mem.rendezvous(buffer, group=pg)
         fh = symm_mem.rendezvous(flags, group=pg)
         peer_buffers = [
@@ -116,32 +154,31 @@ def _build_workspace(
         peer_flags = [
             fh.get_buffer(peer, flags.shape, flags.dtype) for peer in range(world)
         ]
-        state = torch.zeros(_ar._SIGNAL_STATE_SIZE, dtype=torch.int32, device=dev)
         try:
             mc = int(bh.multicast_ptr)
         except Exception:  # noqa: BLE001
             mc = 0
-        agreed = torch.tensor([1 if mc != 0 else 0], dtype=torch.int32, device=dev)
-        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=pg)
-        use_mc = bool(agreed.item())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ML4 Lamport AR rendezvous failed: %s", exc)
+    # A multicast store reaches only the ranks whose buffer has the mapping: all or none.
+    mapped, use_mc = _all_ranks([peer_flags is not None, mc != 0], pg=pg, dev=dev)
+    if not mapped:
+        return None
 
-        fused = _ar.compile_fused_for_rank(
-            local_rank=rank,
-            world_size=world,
+    kernels = None
+    try:
+        kernels = _compile_kernels(
+            _ar,
+            rank=rank,
+            world=world,
             device_id=dev.index,
-            n=hidden,
+            hidden=hidden,
             eps=eps,
             multicast_publish=use_mc,
         )
-        fused_twoshot = _ar.compile_fused_twoshot_for_rank(
-            local_rank=rank,
-            world_size=world,
-            device_id=dev.index,
-            n=hidden,
-            eps=eps,
-        )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("ML4 Lamport AR workspace init failed, falling back: %s", exc)
+        logger.warning("ML4 Lamport AR kernel compile failed, falling back: %s", exc)
+    if not _all_ranks([kernels is not None], pg=pg, dev=dev)[0]:
         return None
 
     logger.info(
@@ -163,10 +200,9 @@ def _build_workspace(
         flags=flags,
         peer_buffers=peer_buffers,
         peer_flags=peer_flags,
-        state=state,
+        state=torch.zeros(_ar._SIGNAL_STATE_SIZE, dtype=torch.int32, device=dev),
         multicast_base=mc if use_mc else 0,
-        fused=fused,
-        fused_twoshot=fused_twoshot,
+        **kernels,
     )
 
 

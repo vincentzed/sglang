@@ -213,6 +213,30 @@ def test_lamport_twoshot_nvls_matches_torch() -> None:
 
 
 @torch.inference_mode()
+def test_lamport_workspace_falls_back_on_every_rank(monkeypatch) -> None:
+    """A kernel compile failing on one rank makes every rank fall back: a rank falling
+    back alone leaves its peers polling forever for the data it never publishes."""
+    from sglang.kernels.ops.communication import ml4_lamport
+    from sglang.kernels.ops.communication.ml4_lamport import (
+        _tp4_allreduce_fused_rms_kernel as _ar,
+    )
+
+    coord = _init_world()
+    compile_twoshot = _ar.compile_fused_twoshot_for_rank
+
+    def fails_on_rank_1(**kwargs):
+        if kwargs["local_rank"] == 1:
+            raise RuntimeError("compile failed on rank 1 only")
+        return compile_twoshot(**kwargs)
+
+    monkeypatch.setattr(_ar, "compile_fused_twoshot_for_rank", fails_on_rank_1)
+    assert (
+        ml4_lamport._build_workspace(hidden=HIDDEN, eps=EPS, tp_group=coord, max_rows=4)
+        is None
+    )
+
+
+@torch.inference_mode()
 def test_lamport_declines_other_shapes() -> None:
     """Non-ML4 hidden sizes and batches above MAX_LAMPORT_ROWS take the generic path."""
     coord = _init_world()
