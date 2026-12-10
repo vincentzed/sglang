@@ -1285,13 +1285,7 @@ class DeepseekV2MoE(nn.Module):
                     self.layer_id,
                     fwd.mlp_reduce_scatter,
                 )
-            elif (
-                self.alt_stream is not None
-                and self.num_fused_shared_experts == 0
-                and hidden_states.shape[0] > 0
-                and get_is_capture_mode()
-                and not is_in_breakable_cuda_graph()
-            ):
+            elif self._dual_stream_capture(hidden_states):
                 return self.forward_normal_dual_stream(
                     hidden_states,
                     gemm_output_zero_allocator,
@@ -1393,10 +1387,9 @@ class DeepseekV2MoE(nn.Module):
             if use_flashinfer_trtllm_bypass
             else self._maybe_quant_moe_input_once(hidden_states)
         )
+        routed_nvfp4 = self._routed_nvfp4_prequant_applies(hidden_states)
         lamport_nvfp4 = (
-            self._take_lamport_nvfp4(hidden_states)
-            if not use_flashinfer_trtllm_bypass and pre_quant_input is None
-            else None
+            self._take_lamport_nvfp4(hidden_states) if routed_nvfp4 else None
         )
         self.alt_stream.wait_stream(current_stream)
         should_quant_routed_input_mxfp8 = (
@@ -1406,12 +1399,7 @@ class DeepseekV2MoE(nn.Module):
         )
         if should_quant_routed_input_mxfp8:
             self.routed_quant_stream.wait_stream(current_stream)
-        should_quant_routed_input_nvfp4 = (
-            lamport_nvfp4 is None
-            and not use_flashinfer_trtllm_bypass
-            and pre_quant_input is None
-            and self._should_quant_routed_input_nvfp4(hidden_states)
-        )
+        should_quant_routed_input_nvfp4 = routed_nvfp4 and lamport_nvfp4 is None
         if should_quant_routed_input_nvfp4:
             self.routed_quant_stream.wait_stream(current_stream)
         has_shared_output = (
@@ -2325,13 +2313,35 @@ class DeepseekV2MoE(nn.Module):
             return False, "flashinfer cutlass fp4 all-gather dispatch"
         return True, "ok"
 
+    def _dual_stream_capture(self, hidden_states: torch.Tensor) -> bool:
+        """forward() runs forward_normal_dual_stream unless the piecewise graph op does."""
+        return (
+            self.alt_stream is not None
+            and self.num_fused_shared_experts == 0
+            and hidden_states.shape[0] > 0
+            and get_is_capture_mode()
+            and not is_in_breakable_cuda_graph()
+        )
+
+    def _routed_nvfp4_prequant_applies(self, hidden_states: torch.Tensor) -> bool:
+        """forward_normal_dual_stream pre-quantizes this routed input to NVFP4: on the
+        side stream, or by taking the Lamport all-reduce's quant of it."""
+        return (
+            not get_forward().flashinfer_trtllm_bypass
+            and not self._moe_quant_once_enabled()
+            and self._should_quant_routed_input_nvfp4(hidden_states)
+        )
+
     def lamport_nvfp4_global_scale(
         self, hidden_states: torch.Tensor
     ) -> Optional[torch.Tensor]:
-        """The global scale when forward_normal_dual_stream would pre-quantize this input
-        to NVFP4; the Lamport all-reduce that produces it then emits the quant instead."""
-        if self._moe_quant_once_enabled() or not self._should_quant_routed_input_nvfp4(
-            hidden_states
+        """The global scale when forward() will pre-quantize this input to NVFP4 in
+        forward_normal_dual_stream; the all-reduce producing it then emits the quant."""
+        if (
+            self._enable_a2a_moe
+            or self._can_dual_stream_graph(hidden_states)
+            or not self._dual_stream_capture(hidden_states)
+            or not self._routed_nvfp4_prequant_applies(hidden_states)
         ):
             return None
         return self.experts.w13_input_scale_quant

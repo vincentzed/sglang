@@ -682,7 +682,7 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
         """ML4 pre-quantizes the routed input on its side stream, or takes the quant the
         Lamport all-reduce emitted for exactly this tensor (and then never forks the side
         stream, which a captured graph would leave unjoined); a quant of another tensor
-        is not taken."""
+        is not taken, and none is asked for where forward() would not run this path."""
         lamport_q = torch.zeros(4, 4, dtype=torch.uint8)
         lamport_sf = torch.zeros(4, 1, dtype=torch.uint8)
         for is_ml4, lamport in (
@@ -778,6 +778,9 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                         return_value=False,
                     ),
                     patch.object(
+                        deepseek_v2_mod, "get_is_capture_mode", return_value=True
+                    ),
+                    patch.object(
                         fi_trtllm_mod, "quantize_hidden_states_fp4", _fake_quant_fp4
                     ),
                     patch.object(
@@ -793,6 +796,11 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                         moe.lamport_nvfp4_global_scale(hidden_states),
                         experts.w13_input_scale_quant if is_ml4 else None,
                     )
+                    # forward() takes forward_normal there, which never reads a quant.
+                    with patch.object(
+                        deepseek_v2_mod, "is_in_breakable_cuda_graph", return_value=True
+                    ):
+                        self.assertIsNone(moe.lamport_nvfp4_global_scale(hidden_states))
                     if lamport is not None:
                         moe.accept_lamport_nvfp4(
                             hidden_states
