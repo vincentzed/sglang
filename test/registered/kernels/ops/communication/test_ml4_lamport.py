@@ -3,6 +3,7 @@
 Usage::
 
 python test/registered/kernels/ops/communication/test_ml4_lamport.py --num-gpu 4   # relaunches under torchrun
+python test/registered/kernels/ops/communication/test_ml4_lamport.py --num-gpu 8
 """
 
 from __future__ import annotations
@@ -20,19 +21,23 @@ import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication.ml4_lamport import (
     MAX_LAMPORT_ROWS,
+    MAX_ONESHOT_ROWS,
     maybe_lamport_allreduce_add_rmsnorm,
     warmup_ml4_lamport_workspace,
 )
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.kernels.utils import multigpu_pytest_main
+from sglang.test.kernels.utils import assert_max_ulp, multigpu_pytest_main
 
-register_cuda_ci(est_time=150, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=240, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 HIDDEN = 6144  # Mistral-Large-4
 EPS = 1e-5
-# Row counts change between launches so a slot is re-armed after a larger launch.
-ROW_SEQUENCE = [1, 4, 48, 4, 1, 48, 48, 1]
+# Launch i's slot is re-armed by launch i + 2 and reused by launch i + 3. The row counts
+# and paths change between launches so every (user, re-armer, next user) mix of one-shot
+# (<= 48 rows) and two-shot launches of other sizes occurs, the next user also one-shot.
+ROW_SEQUENCE = [1, 4, 48, 4, 1, 48, 48, 1, 64, 3, 48, 512, 1, 48, 49, 256, 2, 100]
+ROW_SEQUENCE += [48, 5, 512, 512, 1, 64, 2, 300, 1, 2, 48]
 
 pytestmark = pytest.mark.skipif(
     not get_platform().is_sm100, reason="the Lamport kernel is SM100-only"
@@ -87,6 +92,9 @@ def _reference(partial, residual, weight, group):
     acc = torch.zeros_like(partial, dtype=torch.float32)
     for part in parts:
         acc = acc + part.float()
+    if partial.shape[0] > MAX_ONESHOT_ROWS:
+        # Two-shot gathers the reduced rows as BF16, so the residual add rounds twice.
+        acc = acc.bfloat16().float()
     new_residual = (acc + residual.float()).bfloat16()
     x = new_residual.float()
     normed = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + EPS)
@@ -94,12 +102,26 @@ def _reference(partial, residual, weight, group):
 
 
 def _assert_matches(got, want) -> None:
-    for g, w in zip(got, want):
-        torch.testing.assert_close(g, w, rtol=1.6e-2, atol=1e-2)
+    """The residual is exact (fp32 rank-order sum, rounded as the path rounds); the
+    norm differs from torch by the kernel's fast rsqrt."""
+    torch.testing.assert_close(got[0], want[0], rtol=1.6e-2, atol=1e-2)
+    assert_max_ulp(got[1], want[1], max_ulp=0)
+
+
+def _assert_same_on_all_ranks(tensors, group) -> None:
+    """TP ranks must hold bit-identical residuals and norm outputs, or they diverge."""
+    for tensor in tensors:
+        copies = [torch.empty_like(tensor) for _ in range(dist.get_world_size(group))]
+        dist.all_gather(copies, tensor, group=group)
+        for copy in copies[1:]:
+            assert torch.equal(copy.view(torch.int16), copies[0].view(torch.int16))
 
 
 @torch.inference_mode()
 def test_lamport_matches_torch_eager() -> None:
+    """Back-to-back one-shot and two-shot calls of changing sizes on one workspace: a
+    slot re-armed short of what its last launch wrote hands the next one-shot a stale
+    payload (a residual mismatch) or a missing one (a hang)."""
     coord = _init_world()
     ws = warmup_ml4_lamport_workspace(hidden=HIDDEN, eps=EPS, tp_group=coord)
     assert ws is not None, "Lamport workspace did not build"
@@ -111,10 +133,13 @@ def test_lamport_matches_torch_eager() -> None:
         )
         assert got is not None, f"Lamport declined rows={rows}"
         _assert_matches(got, want)
+        _assert_same_on_all_ranks(got, coord.device_group)
 
 
 @torch.inference_mode()
 def test_lamport_matches_torch_cuda_graph() -> None:
+    """The same sequence replayed from one captured graph per row count: the slot comes
+    from the device signal state, not from capture."""
     coord = _init_world()
     assert warmup_ml4_lamport_workspace(hidden=HIDDEN, eps=EPS, tp_group=coord)
     graphs = {}
@@ -136,6 +161,55 @@ def test_lamport_matches_torch_cuda_graph() -> None:
         residual.copy_(new_residual)
         graph.replay()
         _assert_matches((normed, residual), want)
+
+
+@torch.inference_mode()
+def test_lamport_twoshot_nvls_matches_torch() -> None:
+    """The NVLS two-shot variant (switch-reduced, in no fixed rank order) on the same
+    workspace, interleaved with the one-shot launches."""
+    import cutlass
+
+    from sglang.kernels.ops.communication.ml4_lamport import (
+        _tp4_allreduce_fused_rms_kernel as _ar,
+    )
+
+    coord = _init_world()
+    ws = warmup_ml4_lamport_workspace(hidden=HIDDEN, eps=EPS, tp_group=coord)
+    if ws.multicast_base == 0:
+        pytest.skip("no multicast address on this fabric")
+    nvls = _ar.compile_fused_twoshot_for_rank(
+        local_rank=ws.rank,
+        world_size=ws.world,
+        device_id=torch.cuda.current_device(),
+        n=HIDDEN,
+        eps=EPS,
+        nvls=True,
+    )
+    for step, rows in enumerate([49, 1, 512, 64, 48, 300, 2]):
+        partial, residual = _inputs(rows, step)
+        want = _reference(partial, residual, _weight(), coord.device_group)
+        if rows <= MAX_ONESHOT_ROWS:
+            got = maybe_lamport_allreduce_add_rmsnorm(
+                partial, residual, _weight(), EPS, tp_group=coord
+            )
+        else:
+            out = torch.empty_like(partial)
+            nvls(
+                partial,
+                residual,
+                _weight(),
+                out,
+                residual,
+                ws.peer_buffers,
+                ws.peer_flags,
+                ws.state,
+                cutlass.Int64(ws.multicast_base),
+                torch.cuda.current_stream().cuda_stream,
+            )
+            got = (out, residual)
+        for g, w in zip(got, want):
+            torch.testing.assert_close(g, w, rtol=1.6e-2, atol=1e-2)
+        _assert_same_on_all_ranks(got, coord.device_group)
 
 
 @torch.inference_mode()
@@ -178,4 +252,4 @@ def test_lamport_declines_unwarmed_group() -> None:
 
 
 if __name__ == "__main__":
-    multigpu_pytest_main(__name__, __file__, num_gpus=(4,))
+    multigpu_pytest_main(__name__, __file__, num_gpus=(4, 8))
