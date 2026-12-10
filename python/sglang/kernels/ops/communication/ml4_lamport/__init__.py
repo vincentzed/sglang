@@ -25,11 +25,12 @@ from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
-# Above this two-shot runs, moving 2(W-1)/W of the batch per rank instead of W-1; the
-# one-shot-only ceiling, not a measured crossover (TRT-LLM switches at 3072 on GB300).
+# One-shot rows, the size of each rank's one-shot region; above this two-shot runs,
+# moving 2(W-1)/W of the batch per rank instead of W-1. The old one-shot-only ceiling,
+# not a measured crossover (TRT-LLM switches at 3072 on GB300).
 MAX_ONESHOT_ROWS = 48
-# What the workspace holds, so the largest batch either kernel takes: DSpark verify at
-# 128 requests x 4 rows. Arbitrary beyond covering the c16-c64 decode steps (64-256 rows).
+# The largest two-shot batch: DSpark verify at 128 requests x 4 rows. Arbitrary beyond
+# covering the c16-c64 decode steps (64-256 rows).
 MAX_LAMPORT_ROWS = 512
 # Mistral-Large-4's hidden size; only the TP groups ML4 warms up take the path.
 _LAMPORT_HIDDEN = 6144
@@ -98,6 +99,12 @@ def lamport_applicable(x: torch.Tensor, *, world_size: int) -> bool:
     )
 
 
+def _slot_rows(*, world: int, max_rows: int) -> int:
+    """A slot's rows: the world one-shot regions, or the two-shot staged rows, in its
+    first half and the two-shot sums in its second, so the sums never overlap a region."""
+    return 2 * max(world * MAX_ONESHOT_ROWS, max_rows)
+
+
 def _all_ranks(flags: list, *, pg, dev) -> list:
     """Each flag ANDed over the group."""
     agreed = torch.tensor([int(flag) for flag in flags], dtype=torch.int32, device=dev)
@@ -116,7 +123,12 @@ def _compile_kernels(
     multicast_publish: bool,
 ) -> dict:
     common = dict(
-        local_rank=rank, world_size=world, device_id=device_id, n=hidden, eps=eps
+        local_rank=rank,
+        world_size=world,
+        device_id=device_id,
+        n=hidden,
+        eps=eps,
+        oneshot_rows=MAX_ONESHOT_ROWS,
     )
     return dict(
         fused=kernel_module.compile_fused_for_rank(
@@ -152,7 +164,9 @@ def _build_workspace(
         from . import _tp4_allreduce_fused_rms_kernel as _ar
 
         buffer = symm_mem.empty(
-            (_PING_PONG, world, max_rows * hidden), dtype=torch.bfloat16, device=dev
+            (_PING_PONG, _slot_rows(world=world, max_rows=max_rows) * hidden),
+            dtype=torch.bfloat16,
+            device=dev,
         )
         buffer.view(torch.int16).fill_(_NEG_ZERO_BF16)
         flags = symm_mem.empty(
