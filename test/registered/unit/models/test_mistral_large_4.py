@@ -679,8 +679,19 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                     act_bad.assert_called_once()
 
     def test_routed_nvfp4_prequant_scoped_to_ml4(self):
-        for is_ml4 in (False, True):
-            with self.subTest(is_ml4=is_ml4):
+        """ML4 pre-quantizes the routed input on its side stream, or takes the quant the
+        Lamport all-reduce emitted for exactly this tensor (and then never forks the side
+        stream, which a captured graph would leave unjoined); a quant of another tensor
+        is not taken."""
+        lamport_q = torch.zeros(4, 4, dtype=torch.uint8)
+        lamport_sf = torch.zeros(4, 1, dtype=torch.uint8)
+        for is_ml4, lamport in (
+            (False, None),
+            (True, None),
+            (True, "same"),
+            (True, "other"),
+        ):
+            with self.subTest(is_ml4=is_ml4, lamport=lamport):
                 moe, _ = _build_single_group_moe(
                     _ML4_TEXT if is_ml4 else _ML3_TEXT,
                     topk=MagicMock(
@@ -777,11 +788,30 @@ class TestMistralLarge4MoEScoping(CustomTestCase):
                     ),
                     patch.object(torch.cuda, "stream", _fake_stream_ctx),
                 ):
+                    hidden_states = torch.ones(4, 8, dtype=torch.bfloat16)
+                    self.assertIs(
+                        moe.lamport_nvfp4_global_scale(hidden_states),
+                        experts.w13_input_scale_quant if is_ml4 else None,
+                    )
+                    if lamport is not None:
+                        moe.accept_lamport_nvfp4(
+                            hidden_states
+                            if lamport == "same"
+                            else hidden_states.clone(),
+                            lamport_q,
+                            lamport_sf,
+                        )
                     moe.forward_normal_dual_stream(
-                        torch.ones(4, 8, dtype=torch.bfloat16), return_moe_output=True
+                        hidden_states, return_moe_output=True
                     )
 
-                if is_ml4:
+                if lamport == "same":
+                    self.assertEqual(quant_streams, [])
+                    routed_quant_stream.wait_stream.assert_not_called()
+                    self.assertIs(seen_pre_quant[0].x_q, lamport_q)
+                    self.assertIs(seen_pre_quant[0].x_sf, lamport_sf)
+                    self.assertIsNone(seen_pre_quant[0].ready)
+                elif is_ml4:
                     self.assertEqual(quant_streams, [routed_quant_stream])
                     routed_quant_stream.wait_stream.assert_called_once_with(main_stream)
                     self.assertIsInstance(seen_pre_quant[0], Nvfp4RoutedInputPreQuant)

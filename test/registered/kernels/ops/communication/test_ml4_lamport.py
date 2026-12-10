@@ -212,6 +212,101 @@ def test_lamport_twoshot_nvls_matches_torch() -> None:
         _assert_same_on_all_ranks(got, coord.device_group)
 
 
+@cache_once
+def _nvfp4_global_scale() -> torch.Tensor:
+    # 0-d fp32, as the MoE's w13_input_scale_quant.
+    return torch.tensor(64.0, dtype=torch.float32, device=_device())
+
+
+class _Nvfp4Sink:
+    """A routed-MoE stand-in that asks for the NVFP4 quant of every norm output."""
+
+    def __init__(self, global_scale: torch.Tensor):
+        self.global_scale = global_scale
+        self.received = None
+
+    def lamport_nvfp4_global_scale(self, x: torch.Tensor) -> torch.Tensor:
+        return self.global_scale
+
+    def accept_lamport_nvfp4(self, normed, x_fp4, x_sf) -> None:
+        self.received = (normed, x_fp4, x_sf)
+
+
+def _nvfp4_inputs(rows: int, step: int) -> tuple[torch.Tensor, torch.Tensor]:
+    partial, residual = _inputs(rows, step)
+    # Row 0, every rank: an all-zero scale block, one whose e4m3 scale rounds to zero
+    # and one with a subnormal scale (global scale 64, row rms about 2.2).
+    partial[0, :48] = 0
+    residual[0, :16] = 0
+    residual[0, 16:32] = 1e-4
+    residual[0, 32:48] = 1e-3
+    return partial, residual
+
+
+def _assert_fp4_quantize_matches(received) -> None:
+    from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+        quantize_hidden_states_fp4,
+    )
+
+    normed, x_fp4, x_sf = received
+    want_fp4, want_sf = quantize_hidden_states_fp4(normed, _nvfp4_global_scale())
+    assert x_fp4.dtype == want_fp4.dtype and x_fp4.shape == want_fp4.shape
+    assert x_sf.dtype == want_sf.dtype and x_sf.shape == want_sf.shape
+    assert torch.equal(x_fp4, want_fp4)
+    assert torch.equal(x_sf.view(torch.uint8), want_sf.view(torch.uint8))
+
+
+@torch.inference_mode()
+def test_lamport_nvfp4_out_quant_matches_fp4_quantize() -> None:
+    """The out-quant one-shot kernel's codes and scales are flashinfer fp4_quantize's
+    (the separate routed-input quant) on its own norm output, bit for bit, eager and
+    replayed from a graph; two-shot rows and other norm weights emit no quant."""
+    from sglang.kernels.ops.communication.ml4_lamport import (
+        register_nvfp4_out_quant_consumer,
+    )
+
+    coord = _init_world()
+    assert warmup_ml4_lamport_workspace(hidden=HIDDEN, eps=EPS, tp_group=coord)
+    weight = _weight().clone()
+    sink = _Nvfp4Sink(_nvfp4_global_scale())
+    register_nvfp4_out_quant_consumer(norm_weight=weight, consumer=sink)
+    for step, rows in enumerate([1, 7, 48, 64, 3]):
+        partial, residual = _nvfp4_inputs(rows, step)
+        want = _reference(partial, residual, weight, coord.device_group)
+        sink.received = None
+        got = maybe_lamport_allreduce_add_rmsnorm(
+            partial, residual, weight, EPS, tp_group=coord
+        )
+        _assert_matches(got, want)
+        if rows > MAX_ONESHOT_ROWS:
+            assert sink.received is None
+            continue
+        assert sink.received[0] is got[0]
+        _assert_fp4_quantize_matches(sink.received)
+        sink.received = None
+        other_partial, other_residual = _inputs(rows, step + 100)
+        maybe_lamport_allreduce_add_rmsnorm(
+            other_partial, other_residual, _weight(), EPS, tp_group=coord
+        )
+        assert sink.received is None
+
+    partial, residual = _nvfp4_inputs(32, step=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        normed, _ = maybe_lamport_allreduce_add_rmsnorm(
+            partial, residual, weight, EPS, tp_group=coord
+        )
+    captured = sink.received
+    for step in (1, 2):
+        new_partial, new_residual = _nvfp4_inputs(32, step)
+        want = _reference(new_partial, new_residual, weight, coord.device_group)
+        partial.copy_(new_partial)
+        residual.copy_(new_residual)
+        graph.replay()
+        _assert_matches((normed, residual), want)
+        _assert_fp4_quantize_matches(captured)
+
+
 @torch.inference_mode()
 def test_lamport_workspace_falls_back_on_every_rank(monkeypatch) -> None:
     """A kernel compile failing on one rank makes every rank fall back: a rank falling
