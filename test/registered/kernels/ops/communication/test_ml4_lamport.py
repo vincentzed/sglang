@@ -181,6 +181,8 @@ def _nvfp4_inputs(rows: int, step: int) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _assert_fp4_quantize_matches(normed, x_fp4, x_sf) -> None:
+    # Imported on its own, flashinfer_trtllm cycles back through the quantization package.
+    import sglang.srt.layers.quantization  # noqa: F401
     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
         quantize_hidden_states_fp4,
     )
