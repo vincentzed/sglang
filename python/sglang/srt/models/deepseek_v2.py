@@ -1393,7 +1393,11 @@ class DeepseekV2MoE(nn.Module):
             if use_flashinfer_trtllm_bypass
             else self._maybe_quant_moe_input_once(hidden_states)
         )
-        lamport_nvfp4 = self._take_lamport_nvfp4(hidden_states)
+        lamport_nvfp4 = (
+            self._take_lamport_nvfp4(hidden_states)
+            if not use_flashinfer_trtllm_bypass and pre_quant_input is None
+            else None
+        )
         self.alt_stream.wait_stream(current_stream)
         should_quant_routed_input_mxfp8 = (
             not use_flashinfer_trtllm_bypass
