@@ -642,8 +642,8 @@ class Envs:
     # Run the Mistral Large 4 DSpark draft's BF16 projections as block-FP8 copies
     # built at load (SM100 DeepGEMM UE8M0).
     SGLANG_DSPARK_DRAFT_FP8 = EnvBool(True)
-    # Mistral Large 4 decode/verify: one-shot Lamport all-reduce + RMSNorm (CuTe DSL)
-    # at TP4/TP8 on SM100 for small batches (kernels/ops/communication/ml4_lamport).
+    # Mistral Large 4 decode/verify: one-shot and two-shot Lamport all-reduce + RMSNorm
+    # (CuTe DSL) at TP4/TP8 on SM100 up to 512 rows (kernels/ops/communication/ml4_lamport).
     SGLANG_ML4_LAMPORT_AR = EnvBool(True)
     # Mistral Large 4 DSpark with the draft KV ring: static verify epilogue, fused
     # accept tail and sampling accept graph.

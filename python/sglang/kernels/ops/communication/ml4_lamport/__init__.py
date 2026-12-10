@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CuTe DSL 1-shot Lamport TP4/TP8 AllReduce + Residual Add + RMSNorm for SM100/SM103.
+"""CuTe DSL Lamport TP4/TP8 AllReduce + Residual Add + RMSNorm for SM100/SM103.
 
 Adapted from TensorRT-LLM's ``mistral_large4/kernels/_lamport.py`` and
-``_tp4_allreduce_fused_rms_kernel.py`` (https://github.com/NVIDIA/TensorRT-LLM/pull/21693) for low-M decode
-and DSpark verify steps (``rows <= 48``, where 1-shot Lamport beats FlashInfer
-``trtllm_allreduce_fusion`` by 1.34x-1.74x on 4x B300). Larger batches fall back to
-FlashInfer (``<= 2048``) and NCCL (``> 2048``).
+``_tp4_allreduce_fused_rms_kernel.py`` (https://github.com/NVIDIA/TensorRT-LLM/pull/21693) for
+decode and DSpark verify steps: one-shot up to ``MAX_ONESHOT_ROWS`` rows, two-shot up to
+``MAX_LAMPORT_ROWS``. Larger batches fall back to FlashInfer (``<= 2048``) and NCCL (``> 2048``).
 """
 
 from __future__ import annotations
@@ -23,7 +22,12 @@ from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
-MAX_LAMPORT_ROWS = 48
+# Above this two-shot runs, moving 2(W-1)/W of the batch per rank instead of W-1; the
+# one-shot-only ceiling, not a measured crossover (TRT-LLM switches at 3072 on GB300).
+MAX_ONESHOT_ROWS = 48
+# What the workspace holds, so the largest batch either kernel takes: DSpark verify at
+# 128 requests x 4 rows. Arbitrary beyond covering the c16-c64 decode steps (64-256 rows).
+MAX_LAMPORT_ROWS = 512
 # Mistral-Large-4's hidden size; only the TP groups ML4 warms up take the path.
 _LAMPORT_HIDDEN = 6144
 _LAMPORT_WORLD_SIZES = (4, 8)
@@ -38,10 +42,13 @@ class _LamportWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     rank: int
     world: int
     buffer: torch.Tensor
+    flags: torch.Tensor
     peer_buffers: list
+    peer_flags: list
     state: torch.Tensor
     multicast_base: int
     fused: object
+    fused_twoshot: object
 
 
 # (group_id, hidden, eps) -> _LamportWorkspace | None (None = unavailable/failed)
@@ -90,14 +97,24 @@ def _build_workspace(
 
     dev = torch.device("cuda", torch.cuda.current_device())
     numel = max_rows * hidden
+    flag_blocks = (max_rows + _ar.TWOSHOT_ROWS_PER_CTA - 1) // _ar.TWOSHOT_ROWS_PER_CTA
     try:
         buffer = symm_mem.empty(
             (_PING_PONG, world, numel), dtype=torch.bfloat16, device=dev
         )
         buffer.view(torch.int16).fill_(_NEG_ZERO_BF16)
+        flags = symm_mem.empty(
+            (_PING_PONG, _ar.TWOSHOT_FLAG_REGIONS, flag_blocks),
+            dtype=torch.int32,
+            device=dev,
+        ).zero_()
         bh = symm_mem.rendezvous(buffer, group=pg)
+        fh = symm_mem.rendezvous(flags, group=pg)
         peer_buffers = [
             bh.get_buffer(peer, buffer.shape, buffer.dtype) for peer in range(world)
+        ]
+        peer_flags = [
+            fh.get_buffer(peer, flags.shape, flags.dtype) for peer in range(world)
         ]
         state = torch.zeros(_ar._SIGNAL_STATE_SIZE, dtype=torch.int32, device=dev)
         try:
@@ -116,14 +133,23 @@ def _build_workspace(
             eps=eps,
             multicast_publish=use_mc,
         )
+        fused_twoshot = _ar.compile_fused_twoshot_for_rank(
+            local_rank=rank,
+            world_size=world,
+            device_id=dev.index,
+            n=hidden,
+            eps=eps,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning("ML4 Lamport AR workspace init failed, falling back: %s", exc)
         return None
 
     logger.info(
-        "ML4 Lamport 1-shot AR+RMSNorm ready (world=%d, hidden=%d, max_rows=%d, multicast=%s).",
+        "ML4 Lamport AR+RMSNorm ready (world=%d, hidden=%d, one-shot rows<=%d, "
+        "two-shot rows<=%d, multicast=%s).",
         world,
         hidden,
+        MAX_ONESHOT_ROWS,
         max_rows,
         use_mc,
     )
@@ -134,10 +160,13 @@ def _build_workspace(
         rank=rank,
         world=world,
         buffer=buffer,
+        flags=flags,
         peer_buffers=peer_buffers,
+        peer_flags=peer_flags,
         state=state,
         multicast_base=mc if use_mc else 0,
         fused=fused,
+        fused_twoshot=fused_twoshot,
     )
 
 
@@ -173,8 +202,9 @@ def maybe_lamport_allreduce_add_rmsnorm(
     *,
     tp_group,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """Run 1-shot Lamport AR + Residual Add + RMSNorm when applicable, else None.
-    Returns ``(normed, residual)`` with the new residual written into ``residual``."""
+    """Run Lamport AR + Residual Add + RMSNorm when applicable, else None.
+    Returns ``(normed, residual)`` with the new residual written into ``residual``;
+    the two-shot rows round the reduced sum to BF16 before the residual add."""
     if (
         tp_group is None
         or not lamport_applicable(partial, world_size=tp_group.world_size)
@@ -195,6 +225,21 @@ def maybe_lamport_allreduce_add_rmsnorm(
     import cutlass
 
     out = torch.empty_like(partial)
+    stream = torch.cuda.current_stream().cuda_stream
+    if partial.shape[0] > MAX_ONESHOT_ROWS:
+        ws.fused_twoshot(
+            partial,
+            residual,
+            weight,
+            out,
+            residual,
+            ws.peer_buffers,
+            ws.peer_flags,
+            ws.state,
+            cutlass.Int64(ws.multicast_base),
+            stream,
+        )
+        return out, residual
     ws.fused(
         partial,
         residual,
@@ -204,6 +249,6 @@ def maybe_lamport_allreduce_add_rmsnorm(
         ws.peer_buffers,
         ws.state,
         cutlass.Int64(ws.multicast_base),
-        torch.cuda.current_stream().cuda_stream,
+        stream,
     )
     return out, residual

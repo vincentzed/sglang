@@ -54,7 +54,7 @@ for _mod, _fns in (
 del _mod, _fns, _fn
 
 
-# Mistral Large 4 decode/verify: CuTe DSL 1-shot Lamport all-reduce + residual + RMSNorm.
+# Mistral Large 4 decode/verify: CuTe DSL one-/two-shot Lamport all-reduce + residual + RMSNorm.
 register_kernel(
     KernelSpec(
         op="communication.ml4_lamport_allreduce_add_rmsnorm",

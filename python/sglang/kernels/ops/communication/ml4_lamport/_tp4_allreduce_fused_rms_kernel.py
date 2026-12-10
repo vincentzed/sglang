@@ -1,29 +1,38 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""TP one-shot Lamport allreduce fused with residual add and RMSNorm, CuTe DSL kernel.
+"""TP one-shot and two-shot Lamport allreduce fused with residual add and RMSNorm, CuTe DSL kernels.
 
 From TensorRT-LLM ``mistral_large4/kernels/_tp4_allreduce_fused_rms_kernel.py``
 (https://github.com/NVIDIA/TensorRT-LLM/pull/21693).
 
-Only the split-row fused kernel is kept, specialized to the options
-``ml4_lamport`` compiles; the upstream pure, out-quant and two-shot/NVLS
-kernels are dropped. Each TP rank owns a BF16 partial hidden vector for the
-same token rows, and the kernel computes, per rank:
+The split-row one-shot kernel and the two-shot kernel are kept, specialized to
+the options ``ml4_lamport`` compiles; the upstream pure and out-quant kernels
+are dropped. Each TP rank owns a BF16 partial hidden vector for the same token
+rows, and the kernels compute, per rank:
 
     input_local[M, N]
-      -> one-shot Lamport allreduce across the TP ranks
+      -> allreduce across the TP ranks
       -> + residual[M, N]
       -> residual_output[M, N]
       -> per-row RMSNorm with norm_weight[N]
       -> norm_output[M, N]
 
-Each row is split across a cluster of ``_FUSED_CTAS_PER_ROW`` CTAs that combine
-their sum-of-squares partials through distributed shared memory. Readiness is
-in-band: bitwise BF16 ``-0.0`` in the symmetric payload buffer marks a vector
-that has not arrived. A device signal state picks the ping-pong slot, the last
-CTA to enter advances it, and PDL releases dependents at kernel entry. With
-``multicast_publish`` one NVLS multicast store per vector replaces the unicast
-peer stores.
+One-shot: each row is split across a cluster of ``_FUSED_CTAS_PER_ROW`` CTAs
+that combine their sum-of-squares partials through distributed shared memory.
+Readiness is in-band: bitwise BF16 ``-0.0`` in the symmetric payload buffer
+marks a vector that has not arrived. With ``multicast_publish`` one NVLS
+multicast store per vector replaces the unicast peer stores.
+
+Two-shot: rank ``r`` owns rows ``r, r + W, ...`` (in blocks of ``ROWS_PER_CTA``),
+sums them from every rank's staged copy and the others read the sums back;
+int32 ready flags, not the sentinel, gate its data. With ``nvls`` the owner
+sums through ``multimem.ld_reduce`` and pushes the sums with ``multimem.st``
+instead of direct peer loads.
+
+Both kernels share the payload buffer, the slot rotation and the device signal
+state: the signal picks the ping-pong slot, the last CTA to enter advances it,
+each launch re-arms the slot the next launch uses with ``-0.0``, and PDL
+releases dependents at kernel entry.
 
 Runs on SM100+ (Blackwell) GPUs with symmetric peer memory and compiles through
 TVM FFI, so the environment needs ``apache-tvm-ffi`` installed.
@@ -36,15 +45,23 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.experimental import primitives as prims
 
 try:
+    from cutlass._mlir import ir as _ir
     from cutlass._mlir.dialects import llvm as _llvm
+    from cutlass.cutlass_dsl import T as _T
     from cutlass.cutlass_dsl import dsl_user_op as _dsl_user_op
 except ImportError:  # pragma: no cover - older DSL packages
+    _ir = None
     _llvm = None
+    _T = None
     _dsl_user_op = None
 
 
 _FUSED_CTAS_PER_ROW = 4
 _SPLIT_ROW_THREADS_PER_BLOCK = 192
+_TWOSHOT_THREADS_PER_BLOCK = 256
+# Picked for decode-sized batches (one owned row per rank and group), not measured;
+# upstream's 4 targets prefill.
+TWOSHOT_ROWS_PER_CTA = 1
 _PING_PONG_SIZE = 3
 _BF16_VEC_SIZE = 8
 _ALIGNMENT_BYTES = 16
@@ -54,6 +71,13 @@ _SIGNAL_COUNTER_INDEX = 0
 _SIGNAL_VALUE_INDEX = 1
 _SIGNAL_SLOT_COUNTS_INDEX = 2
 _SIGNAL_STATE_SIZE = _SIGNAL_SLOT_COUNTS_INDEX + _PING_PONG_SIZE
+# Two-shot payload regions of a slot (the first two of its per-rank regions) and flag regions.
+_TWOSHOT_INPUT_REGION = 0
+_TWOSHOT_SUM_REGION = 1
+_TWOSHOT_REGIONS = 2
+_TWOSHOT_FLAG_INPUT_READY = 0
+_TWOSHOT_FLAG_SUM_READY = 1
+TWOSHOT_FLAG_REGIONS = 2
 
 
 @cute.jit
@@ -119,6 +143,67 @@ def _advance_signal_if_last_cta(
 
 
 @cute.jit
+def _rearm_slot(
+    local_buffer,
+    signal_state,
+    clear_slot,
+    clear_base,
+    numel_i64,
+    first_vector,
+    vector_stride,
+    LOCAL_RANK: cutlass.Constexpr[int],
+    WORLD_SIZE: cutlass.Constexpr[int],
+):
+    """Write -0.0 over the peer regions of ``clear_slot`` that its last launch filled:
+    a one-shot count covers every peer region, a negative (two-shot) count regions 0 and 1."""
+    clear_count_ptr = (
+        signal_state.iterator
+        + cutlass.Int64(_SIGNAL_SLOT_COUNTS_INDEX)
+        + cutlass.Int64(clear_slot)
+    ).llvm_ptr
+    clear_vectors = cute.arch.load(
+        clear_count_ptr,
+        cutlass.Int32,
+        sem="acquire",
+        scope="gpu",
+    )
+    clear_regions = cutlass.Int32(WORLD_SIZE)
+    if clear_vectors < cutlass.Int32(0):
+        clear_vectors = cutlass.Int32(0) - clear_vectors
+        clear_regions = cutlass.Int32(_TWOSHOT_REGIONS)
+    neg_zero_vec = cutlass.Array(
+        cutlass.BFloat16,
+        _BF16_VEC_SIZE,
+        alignment=_ALIGNMENT_BYTES,
+    )
+    neg_zero_bits = cutlass.Int16(_NEGATIVE_ZERO_BF16_BITS)
+    for lane in cutlass.range_constexpr(_BF16_VEC_SIZE):
+        neg_zero_vec[lane] = neg_zero_bits.bitcast(cutlass.BFloat16)
+    clear_vector_idx = first_vector
+    while clear_vector_idx < clear_vectors:
+        clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
+        for source_rank in cutlass.range_constexpr(WORLD_SIZE):
+            if source_rank != LOCAL_RANK:
+                if cutlass.Int32(source_rank) < clear_regions:
+                    clear_offset = (
+                        clear_base
+                        + cutlass.Int64(source_rank) * numel_i64
+                        + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
+                    )
+                    local_buffer.store(
+                        neg_zero_vec[
+                            0:_BF16_VEC_SIZE,
+                            cutlass.align(_ALIGNMENT_BYTES),
+                        ],
+                        clear_offset,
+                        _BF16_VEC_SIZE,
+                        alignment=_ALIGNMENT_BYTES,
+                        is_volatile=True,
+                    )
+        clear_vector_idx = clear_vector_idx + vector_stride
+
+
+@cute.jit
 def _publish_cta_partial_to_cluster(cluster_partials, cta_sum, cta_rank, CTAS_PER_ROW):
     """Store this CTA's sum-of-squares partial into slot ``cta_rank`` of every
     CTA in the cluster (including itself) through distributed shared memory.
@@ -179,10 +264,33 @@ if _dsl_user_op is not None:
             ip=ip,
         )
 
+    @_dsl_user_op
+    def _multimem_ld_reduce_bf16x8_words(mc_addr, *, loc=None, ip=None):
+        """``multimem.ld_reduce.acc::f32.v4.bf16x2`` of one 16 B vector: the NVSwitch
+        sums the eight BF16 lanes over every rank in f32 and returns four b32 words."""
+        mc_ptr_int = mc_addr.ir_value(loc=loc, ip=ip)
+        return_struct = _llvm.inline_asm(
+            _ir.Type.parse("!llvm.struct<(i32,i32,i32,i32)>"),
+            [mc_ptr_int],
+            "multimem.ld_reduce.weak.global.add.acc::f32.v4.bf16x2 {$0, $1, $2, $3}, [$4];",
+            "=r,=r,=r,=r,l,~{memory}",
+            has_side_effects=True,
+            asm_dialect=0,
+            loc=loc,
+            ip=ip,
+        )
+        return tuple(
+            _llvm.extractvalue(_T.i32(), return_struct, [index], loc=loc, ip=ip)
+            for index in range(4)
+        )
+
 else:  # pragma: no cover - older DSL packages
 
     def _multimem_st_v4_b32(*args, **kwargs):
         raise RuntimeError("multimem store requires cutlass._mlir.dialects.llvm")
+
+    def _multimem_ld_reduce_bf16x8_words(*args, **kwargs):
+        raise RuntimeError("multimem ld_reduce requires cutlass._mlir.dialects.llvm")
 
 
 @cute.jit
@@ -305,51 +413,23 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
     numel_i64 = cutlass.Int64(numel)
     ping_base = cutlass.Int64(ping_slot) * cutlass.Int64(WORLD_SIZE) * numel_i64
     clear_base = cutlass.Int64(clear_slot) * cutlass.Int64(WORLD_SIZE) * numel_i64
-    neg_zero_vec = cutlass.Array(
-        cutlass.BFloat16,
-        _BF16_VEC_SIZE,
-        alignment=_ALIGNMENT_BYTES,
-    )
     neg_zero_bits = cutlass.Int16(_NEGATIVE_ZERO_BF16_BITS)
-    for lane in cutlass.range_constexpr(_BF16_VEC_SIZE):
-        neg_zero_vec[lane] = neg_zero_bits.bitcast(cutlass.BFloat16)
 
     local_sum_sq = cutlass.Float32(0.0)
 
-    # Re-arm the slot two launches back with -0.0, sized by what that launch published.
-    clear_count_ptr = (
-        signal_state.iterator
-        + cutlass.Int64(_SIGNAL_SLOT_COUNTS_INDEX)
-        + cutlass.Int64(clear_slot)
-    ).llvm_ptr
-    clear_vectors = cute.arch.load(
-        clear_count_ptr,
-        cutlass.Int32,
-        sem="acquire",
-        scope="gpu",
+    # Every CTA re-arms its share before its publish, which every peer waits for
+    # before it can start the launch that writes the re-armed slot.
+    _rearm_slot(
+        local_buffer,
+        signal_state,
+        clear_slot,
+        clear_base,
+        numel_i64,
+        bidx * THREADS_PER_BLOCK + tidx,
+        grid_x * THREADS_PER_BLOCK,
+        LOCAL_RANK,
+        WORLD_SIZE,
     )
-    clear_vector_idx = bidx * THREADS_PER_BLOCK + tidx
-    clear_stride = grid_x * THREADS_PER_BLOCK
-    while clear_vector_idx < clear_vectors:
-        clear_vector_idx_i64 = cutlass.Int64(clear_vector_idx)
-        for source_rank in cutlass.range_constexpr(WORLD_SIZE):
-            if source_rank != LOCAL_RANK:
-                clear_offset = (
-                    clear_base
-                    + cutlass.Int64(source_rank) * numel_i64
-                    + clear_vector_idx_i64 * cutlass.Int64(_BF16_VEC_SIZE)
-                )
-                local_buffer.store(
-                    neg_zero_vec[
-                        0:_BF16_VEC_SIZE,
-                        cutlass.align(_ALIGNMENT_BYTES),
-                    ],
-                    clear_offset,
-                    _BF16_VEC_SIZE,
-                    alignment=_ALIGNMENT_BYTES,
-                    is_volatile=True,
-                )
-        clear_vector_idx = clear_vector_idx + clear_stride
 
     for j in cutlass.range_constexpr(0, chunk_values_per_thread, _BF16_VEC_SIZE):
         col_in_cta = tidx * _BF16_VEC_SIZE + j * THREADS_PER_BLOCK
@@ -593,6 +673,583 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
     )
 
 
+@cute.jit
+def _twoshot_row_epilogue(
+    row,
+    sum_values,
+    residual_array,
+    norm_weight_array,
+    norm_output_array,
+    residual_output_array,
+    warp_sums,
+    tidx,
+    lane_id,
+    warp_id,
+    eps: cutlass.Constexpr[cutlass.Float32],
+    N: cutlass.Constexpr[int],
+    THREADS_PER_BLOCK: cutlass.Constexpr[int],
+    VECS_PER_THREAD: cutlass.Constexpr[int],
+):
+    """Residual add and RMSNorm of one full row; ``sum_values`` holds this thread's
+    BF16x8 vectors of the reduced row, vector ``v`` at column ``(tidx + v * THREADS_PER_BLOCK) * 8``."""
+    residual_out_values = cutlass.Array(
+        cutlass.BFloat16,
+        VECS_PER_THREAD * _BF16_VEC_SIZE,
+        alignment=_ALIGNMENT_BYTES,
+    )
+    weight_values = cutlass.Array(
+        cutlass.BFloat16,
+        VECS_PER_THREAD * _BF16_VEC_SIZE,
+        alignment=_ALIGNMENT_BYTES,
+    )
+    local_sum_sq = cutlass.Float32(0.0)
+    for v in cutlass.range_constexpr(VECS_PER_THREAD):
+        col = (tidx + cutlass.Int32(v * THREADS_PER_BLOCK)) * cutlass.Int32(
+            _BF16_VEC_SIZE
+        )
+        lane_base = v * _BF16_VEC_SIZE
+        sum_vec = sum_values[lane_base:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)]
+        residual_vec = residual_array[row, :].load(
+            col, _BF16_VEC_SIZE, alignment=_ALIGNMENT_BYTES
+        )
+        weight_vec = norm_weight_array.load(
+            col, _BF16_VEC_SIZE, alignment=_ALIGNMENT_BYTES
+        )
+        residual_out_vec = (
+            sum_vec.to(cutlass.Float32) + residual_vec.to(cutlass.Float32)
+        ).to(cutlass.BFloat16)
+        residual_output_array[row, :].store(
+            residual_out_vec, col, _BF16_VEC_SIZE, alignment=_ALIGNMENT_BYTES
+        )
+        residual_out_values[
+            lane_base:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)
+        ] = residual_out_vec
+        weight_values[lane_base:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)] = (
+            weight_vec
+        )
+        residual_f32 = residual_out_vec.to(cutlass.Float32)
+        local_sum_sq = local_sum_sq + (residual_f32 * residual_f32).reduce("add")
+
+    warp_sum = _warp_sum_f32(local_sum_sq)
+    if lane_id == 0:
+        warp_sums[warp_id] = warp_sum
+    prims.barrier_cta_sync(0)
+    # Every thread sums the warp partials in the same fixed order, so the row
+    # gets one bit-identical inverse RMS without a broadcast.
+    cta_sum = cutlass.Float32(0.0)
+    for warp_idx in cutlass.range_constexpr(THREADS_PER_BLOCK // 32):
+        cta_sum = cta_sum + warp_sums[warp_idx]
+    inv_rms = cute.math.rsqrt(cta_sum * (1.0 / cutlass.Float32(N)) + eps, fastmath=True)
+    # The next row reuses warp_sums; keep the slow readers from seeing its partials.
+    prims.barrier_cta_sync(0)
+
+    for v in cutlass.range_constexpr(VECS_PER_THREAD):
+        col = (tidx + cutlass.Int32(v * THREADS_PER_BLOCK)) * cutlass.Int32(
+            _BF16_VEC_SIZE
+        )
+        lane_base = v * _BF16_VEC_SIZE
+        residual_vec = residual_out_values[
+            lane_base:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)
+        ]
+        weight_vec = weight_values[
+            lane_base:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)
+        ]
+        norm_f32 = residual_vec.to(cutlass.Float32) * inv_rms
+        norm_f32 = norm_f32 * weight_vec.to(cutlass.Float32)
+        norm_output_array[row, :].store(
+            norm_f32.to(cutlass.BFloat16),
+            col,
+            _BF16_VEC_SIZE,
+            alignment=_ALIGNMENT_BYTES,
+        )
+
+
+@cute.jit
+def _twoshot_stage_group(
+    group,
+    tidx,
+    m_rows,
+    input_array,
+    local_buffer,
+    ready_flags,
+    stage_values,
+    input_region_base,
+    flag_in_base,
+    N: cutlass.Constexpr[int],
+    WORLD_SIZE: cutlass.Constexpr[int],
+    THREADS_PER_BLOCK: cutlass.Constexpr[int],
+    ROWS_PER_CTA: cutlass.Constexpr[int],
+    VECS_PER_THREAD: cutlass.Constexpr[int],
+):
+    """Copy this rank's rows of the WORLD_SIZE row blocks of ``group`` into the input region
+    and release one input-ready flag per block on that block's owner rank."""
+    row_block_rows = cutlass.Int32(ROWS_PER_CTA)
+    for r in cutlass.range_constexpr(WORLD_SIZE):
+        block = group * cutlass.Int32(WORLD_SIZE) + cutlass.Int32(r)
+        row0 = block * row_block_rows
+        if row0 < m_rows:
+            # A block's loads are issued before its stores, not as dependent load-store pairs.
+            for rr in cutlass.range_constexpr(ROWS_PER_CTA):
+                row = row0 + cutlass.Int32(rr)
+                if row < m_rows:
+                    for v in cutlass.range_constexpr(VECS_PER_THREAD):
+                        col = (
+                            tidx + cutlass.Int32(v * THREADS_PER_BLOCK)
+                        ) * cutlass.Int32(_BF16_VEC_SIZE)
+                        base = (rr * VECS_PER_THREAD + v) * _BF16_VEC_SIZE
+                        stage_values[
+                            base:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)
+                        ] = input_array[row, :].load(
+                            col, _BF16_VEC_SIZE, alignment=_ALIGNMENT_BYTES
+                        )
+            for rr in cutlass.range_constexpr(ROWS_PER_CTA):
+                row = row0 + cutlass.Int32(rr)
+                if row < m_rows:
+                    row_offset = input_region_base + cutlass.Int64(row) * cutlass.Int64(
+                        N
+                    )
+                    for v in cutlass.range_constexpr(VECS_PER_THREAD):
+                        col = (
+                            tidx + cutlass.Int32(v * THREADS_PER_BLOCK)
+                        ) * cutlass.Int32(_BF16_VEC_SIZE)
+                        base = (rr * VECS_PER_THREAD + v) * _BF16_VEC_SIZE
+                        local_buffer.store(
+                            stage_values[
+                                base:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)
+                            ],
+                            row_offset + cutlass.Int64(col),
+                            _BF16_VEC_SIZE,
+                            alignment=_ALIGNMENT_BYTES,
+                        )
+    prims.barrier_cta_sync(0)
+    if tidx == 0:
+        for r in cutlass.range_constexpr(WORLD_SIZE):
+            block = group * cutlass.Int32(WORLD_SIZE) + cutlass.Int32(r)
+            if block * row_block_rows < m_rows:
+                prims.red(
+                    prims.ReductionOp.ADD,
+                    prims.ReductionType.S32,
+                    (
+                        ready_flags[r].iterator + flag_in_base + cutlass.Int64(block)
+                    ).llvm_ptr,
+                    cutlass.Int32(1),
+                    mem_order=prims.MemOrder.RELEASE,
+                    mem_scope=prims.MemScope.SYS,
+                )
+
+
+@cute.jit
+def _twoshot_consume_flag(flag_ptr, arrivals_expected: cutlass.Constexpr[int], tidx):
+    """Thread 0 waits for the flag's arrivals and takes them back (each flag has one reader,
+    so it is zero again for the slot's next use); then the CTA syncs."""
+    if tidx == 0:
+        arrivals = cute.arch.load(flag_ptr, cutlass.Int32, sem="acquire", scope="sys")
+        while arrivals < cutlass.Int32(arrivals_expected):
+            arrivals = cute.arch.load(
+                flag_ptr, cutlass.Int32, sem="acquire", scope="sys"
+            )
+        prims.red(
+            prims.ReductionOp.ADD,
+            prims.ReductionType.S32,
+            flag_ptr,
+            cutlass.Int32(-arrivals_expected),
+            mem_order=prims.MemOrder.RELAXED,
+            mem_scope=prims.MemScope.SYS,
+        )
+    prims.barrier_cta_sync(0)
+
+
+@cute.jit
+def _unpack_bf16x8_words(words, sum_values, lane_base):
+    for pair in cutlass.range_constexpr(_BF16_VEC_SIZE // 2):
+        word = words[pair]
+        # The arithmetic shifts sign-extend both halves; the Int16 constructor narrows them.
+        low_bits = (word << cutlass.Int32(16)) >> cutlass.Int32(16)
+        high_bits = word >> cutlass.Int32(16)
+        sum_values[lane_base + 2 * pair] = cutlass.Int16(low_bits).bitcast(
+            cutlass.BFloat16
+        )
+        sum_values[lane_base + 2 * pair + 1] = cutlass.Int16(high_bits).bitcast(
+            cutlass.BFloat16
+        )
+
+
+@cute.kernel
+def _tp_allreduce_residual_rms_norm_bf16_twoshot_kernel(
+    input_tensor: cute.Tensor,
+    residual_tensor: cute.Tensor,
+    norm_weight_tensor: cute.Tensor,
+    norm_output_tensor: cute.Tensor,
+    residual_output_tensor: cute.Tensor,
+    buffers: list[cute.Tensor],
+    ready_flags: list[cute.Tensor],
+    signal_state: cute.Tensor,
+    multicast_base: cutlass.Int64,
+    eps: cutlass.Constexpr[cutlass.Float32],
+    N: cutlass.Constexpr[int],
+    LOCAL_RANK: cutlass.Constexpr[int],
+    WORLD_SIZE: cutlass.Constexpr[int],
+    THREADS_PER_BLOCK: cutlass.Constexpr[int],
+    ROWS_PER_CTA: cutlass.Constexpr[int],
+    NVLS: cutlass.Constexpr[bool],
+):
+    """CTAs ``[0, G)`` are producers, one per group of WORLD_SIZE row blocks: stage the
+    group, reduce and normalize this rank's block, release its sum. CTAs ``[G, 2G)`` are
+    consumers: normalize the group's other blocks once their owners release them."""
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    grid_x, _, _ = cute.arch.grid_dim()
+    lane_id = tidx % 32
+    warp_id = tidx // 32
+    VECS_PER_THREAD = N // (_BF16_VEC_SIZE * THREADS_PER_BLOCK)
+
+    m_rows = cutlass.Int32(cute.size(input_tensor, mode=[0]))
+    input_array = cutlass.make_array_view(input_tensor)
+    residual_array = cutlass.make_array_view(residual_tensor)
+    norm_weight_array = cutlass.make_array_view(norm_weight_tensor)
+    norm_output_array = cutlass.make_array_view(norm_output_tensor)
+    residual_output_array = cutlass.make_array_view(residual_output_tensor)
+    buffer_arrays = [cutlass.make_array_view(buffer) for buffer in buffers]
+    local_buffer = buffer_arrays[LOCAL_RANK]
+    warp_sums = cutlass.Array(
+        cutlass.Float32,
+        THREADS_PER_BLOCK // 32,
+        space=cutlass.AddressSpace.smem,
+        alignment=_ALIGNMENT_BYTES,
+    )
+
+    numel_i64 = cutlass.Int64(cute.size(buffers[0], mode=[2]))
+    num_flag_blocks_i64 = cutlass.Int64(cute.size(ready_flags[0], mode=[2]))
+    state_counter_ptr = (
+        signal_state.iterator + cutlass.Int64(_SIGNAL_COUNTER_INDEX)
+    ).llvm_ptr
+    state_signal_ptr = (
+        signal_state.iterator + cutlass.Int64(_SIGNAL_VALUE_INDEX)
+    ).llvm_ptr
+    cute.arch.griddepcontrol_wait()
+    signal_i32 = cute.arch.load(
+        state_signal_ptr,
+        cutlass.Int32,
+        sem="acquire",
+        scope="gpu",
+    )
+    signal_i64 = cutlass.Int64(signal_i32)
+    # After the signal snapshot, as in the one-shot kernel.
+    if tidx == 0:
+        cute.arch.griddepcontrol_launch_dependents()
+    ping_slot = signal_i64 % _PING_PONG_SIZE
+    clear_slot = (signal_i64 + cutlass.Int64(1)) % _PING_PONG_SIZE
+    ping_base = cutlass.Int64(ping_slot) * cutlass.Int64(WORLD_SIZE) * numel_i64
+    clear_base = cutlass.Int64(clear_slot) * cutlass.Int64(WORLD_SIZE) * numel_i64
+    input_region_base = ping_base + cutlass.Int64(_TWOSHOT_INPUT_REGION) * numel_i64
+    sum_region_base = ping_base + cutlass.Int64(_TWOSHOT_SUM_REGION) * numel_i64
+    flag_base = (
+        cutlass.Int64(ping_slot)
+        * cutlass.Int64(TWOSHOT_FLAG_REGIONS)
+        * num_flag_blocks_i64
+    )
+    flag_in_base = (
+        flag_base + cutlass.Int64(_TWOSHOT_FLAG_INPUT_READY) * num_flag_blocks_i64
+    )
+    flag_sum_base = (
+        flag_base + cutlass.Int64(_TWOSHOT_FLAG_SUM_READY) * num_flag_blocks_i64
+    )
+    if tidx == 0:
+        # Negative: the launch that re-arms this slot clears only the two regions written here.
+        _advance_signal_if_last_cta(
+            state_counter_ptr,
+            state_signal_ptr,
+            signal_state,
+            signal_i32,
+            ping_slot,
+            cutlass.Int32(0)
+            - (m_rows * cutlass.Int32(N)) // cutlass.Int32(_BF16_VEC_SIZE),
+            grid_x,
+        )
+
+    row_block_rows = cutlass.Int32(ROWS_PER_CTA)
+    num_groups = grid_x // cutlass.Int32(2)
+    stage_values = cutlass.Array(
+        cutlass.BFloat16,
+        ROWS_PER_CTA * VECS_PER_THREAD * _BF16_VEC_SIZE,
+        alignment=_ALIGNMENT_BYTES,
+    )
+    sum_values = cutlass.Array(
+        cutlass.BFloat16,
+        VECS_PER_THREAD * _BF16_VEC_SIZE,
+        alignment=_ALIGNMENT_BYTES,
+    )
+
+    if bidx < num_groups:
+        group = bidx
+        # Only producers re-arm: every peer waits on flags they release after it, so no
+        # peer can finish this launch and write the re-armed slot before they are done.
+        _rearm_slot(
+            local_buffer,
+            signal_state,
+            clear_slot,
+            clear_base,
+            numel_i64,
+            bidx * THREADS_PER_BLOCK + tidx,
+            num_groups * THREADS_PER_BLOCK,
+            LOCAL_RANK,
+            WORLD_SIZE,
+        )
+        _twoshot_stage_group(
+            group,
+            tidx,
+            m_rows,
+            input_array,
+            local_buffer,
+            ready_flags,
+            stage_values,
+            input_region_base,
+            flag_in_base,
+            N,
+            WORLD_SIZE,
+            THREADS_PER_BLOCK,
+            ROWS_PER_CTA,
+            VECS_PER_THREAD,
+        )
+        own_block = group * cutlass.Int32(WORLD_SIZE) + cutlass.Int32(LOCAL_RANK)
+        own_row0 = own_block * row_block_rows
+        if own_row0 < m_rows:
+            _twoshot_consume_flag(
+                (
+                    ready_flags[LOCAL_RANK].iterator
+                    + flag_in_base
+                    + cutlass.Int64(own_block)
+                ).llvm_ptr,
+                WORLD_SIZE,
+                tidx,
+            )
+            for rr in cutlass.range_constexpr(ROWS_PER_CTA):
+                row = own_row0 + cutlass.Int32(rr)
+                if row < m_rows:
+                    in_row_offset = input_region_base + cutlass.Int64(
+                        row
+                    ) * cutlass.Int64(N)
+                    sum_row_offset = sum_region_base + cutlass.Int64(
+                        row
+                    ) * cutlass.Int64(N)
+                    for v in cutlass.range_constexpr(VECS_PER_THREAD):
+                        col_i64 = cutlass.Int64(
+                            (tidx + cutlass.Int32(v * THREADS_PER_BLOCK))
+                            * cutlass.Int32(_BF16_VEC_SIZE)
+                        )
+                        lane_base = v * _BF16_VEC_SIZE
+                        if cutlass.const_expr(NVLS):
+                            words = [
+                                cutlass.Int32(word)
+                                for word in _multimem_ld_reduce_bf16x8_words(
+                                    multicast_base
+                                    + (in_row_offset + col_i64) * cutlass.Int64(2)
+                                )
+                            ]
+                            _multimem_st_v4_b32(
+                                multicast_base
+                                + (sum_row_offset + col_i64) * cutlass.Int64(2),
+                                words[0],
+                                words[1],
+                                words[2],
+                                words[3],
+                            )
+                            _unpack_bf16x8_words(words, sum_values, lane_base)
+                        else:
+                            # fp32 in rank order 0..W-1, as the one-shot kernel sums.
+                            acc_f32 = cutlass.full(
+                                (_BF16_VEC_SIZE,), 0.0, dtype=cutlass.Float32
+                            )
+                            for src in cutlass.range_constexpr(WORLD_SIZE):
+                                acc_f32 = acc_f32 + buffer_arrays[src].load(
+                                    in_row_offset + col_i64,
+                                    _BF16_VEC_SIZE,
+                                    alignment=_ALIGNMENT_BYTES,
+                                    is_volatile=True,
+                                ).to(cutlass.Float32)
+                            sum_values[
+                                lane_base:_BF16_VEC_SIZE,
+                                cutlass.align(_ALIGNMENT_BYTES),
+                            ] = acc_f32.to(cutlass.BFloat16)
+                            local_buffer.store(
+                                sum_values[
+                                    lane_base:_BF16_VEC_SIZE,
+                                    cutlass.align(_ALIGNMENT_BYTES),
+                                ],
+                                sum_row_offset + col_i64,
+                                _BF16_VEC_SIZE,
+                                alignment=_ALIGNMENT_BYTES,
+                            )
+                    _twoshot_row_epilogue(
+                        row,
+                        sum_values,
+                        residual_array,
+                        norm_weight_array,
+                        norm_output_array,
+                        residual_output_array,
+                        warp_sums,
+                        tidx,
+                        lane_id,
+                        warp_id,
+                        eps,
+                        N,
+                        THREADS_PER_BLOCK,
+                        VECS_PER_THREAD,
+                    )
+            prims.barrier_cta_sync(0)
+            if tidx == 0:
+                for target_rank in cutlass.range_constexpr(WORLD_SIZE):
+                    if cutlass.const_expr(target_rank != LOCAL_RANK):
+                        prims.red(
+                            prims.ReductionOp.ADD,
+                            prims.ReductionType.S32,
+                            (
+                                ready_flags[target_rank].iterator
+                                + flag_sum_base
+                                + cutlass.Int64(own_block)
+                            ).llvm_ptr,
+                            cutlass.Int32(1),
+                            mem_order=prims.MemOrder.RELEASE,
+                            mem_scope=prims.MemScope.SYS,
+                        )
+    else:
+        group = bidx - num_groups
+        # Rotated start, so the ranks do not all wait on the same owner first.
+        for peer_ordinal in cutlass.range_constexpr(1, WORLD_SIZE):
+            peer_rank = (LOCAL_RANK + peer_ordinal) % WORLD_SIZE
+            peer_block = group * cutlass.Int32(WORLD_SIZE) + cutlass.Int32(peer_rank)
+            peer_row0 = peer_block * row_block_rows
+            if peer_row0 < m_rows:
+                _twoshot_consume_flag(
+                    (
+                        ready_flags[LOCAL_RANK].iterator
+                        + flag_sum_base
+                        + cutlass.Int64(peer_block)
+                    ).llvm_ptr,
+                    1,
+                    tidx,
+                )
+                for rr in cutlass.range_constexpr(ROWS_PER_CTA):
+                    row = peer_row0 + cutlass.Int32(rr)
+                    if row < m_rows:
+                        sum_row_offset = sum_region_base + cutlass.Int64(
+                            row
+                        ) * cutlass.Int64(N)
+                        # NVLS lands the owner's sums in every rank's buffer; direct
+                        # mode reads them from the owner's.
+                        if cutlass.const_expr(NVLS):
+                            sum_source = local_buffer
+                        else:
+                            sum_source = buffer_arrays[peer_rank]
+                        for v in cutlass.range_constexpr(VECS_PER_THREAD):
+                            col_i64 = cutlass.Int64(
+                                (tidx + cutlass.Int32(v * THREADS_PER_BLOCK))
+                                * cutlass.Int32(_BF16_VEC_SIZE)
+                            )
+                            sum_values[
+                                v * _BF16_VEC_SIZE : _BF16_VEC_SIZE,
+                                cutlass.align(_ALIGNMENT_BYTES),
+                            ] = sum_source.load(
+                                sum_row_offset + col_i64,
+                                _BF16_VEC_SIZE,
+                                alignment=_ALIGNMENT_BYTES,
+                                is_volatile=True,
+                            )
+                        _twoshot_row_epilogue(
+                            row,
+                            sum_values,
+                            residual_array,
+                            norm_weight_array,
+                            norm_output_array,
+                            residual_output_array,
+                            warp_sums,
+                            tidx,
+                            lane_id,
+                            warp_id,
+                            eps,
+                            N,
+                            THREADS_PER_BLOCK,
+                            VECS_PER_THREAD,
+                        )
+
+
+@cute.jit
+def _tp_allreduce_residual_rms_norm_bf16_twoshot(
+    input_tensor: cute.Tensor,
+    residual_tensor: cute.Tensor,
+    norm_weight_tensor: cute.Tensor,
+    norm_output_tensor: cute.Tensor,
+    residual_output_tensor: cute.Tensor,
+    buffers: list[cute.Tensor],
+    ready_flags: list[cute.Tensor],
+    signal_state: cute.Tensor,
+    multicast_base: cutlass.Int64,
+    stream: cuda.CUstream,
+    eps: cutlass.Constexpr[cutlass.Float32],
+    N: cutlass.Constexpr[int],
+    LOCAL_RANK: cutlass.Constexpr[int],
+    WORLD_SIZE: cutlass.Constexpr[int],
+    THREADS_PER_BLOCK: cutlass.Constexpr[int],
+    ROWS_PER_CTA: cutlass.Constexpr[int],
+    NVLS: cutlass.Constexpr[bool],
+) -> None:
+    M = input_tensor.shape[0]
+    group_rows = ROWS_PER_CTA * WORLD_SIZE
+    num_groups = (M + group_rows - 1) // group_rows
+    _tp_allreduce_residual_rms_norm_bf16_twoshot_kernel(
+        input_tensor,
+        residual_tensor,
+        norm_weight_tensor,
+        norm_output_tensor,
+        residual_output_tensor,
+        buffers,
+        ready_flags,
+        signal_state,
+        multicast_base,
+        eps,
+        N,
+        LOCAL_RANK,
+        WORLD_SIZE,
+        THREADS_PER_BLOCK,
+        ROWS_PER_CTA,
+        NVLS,
+    ).launch(
+        grid=(2 * num_groups, 1, 1),
+        block=(THREADS_PER_BLOCK, 1, 1),
+        stream=stream,
+        use_pdl=True,
+    )
+
+
+def _fake_rows(sym_m, cols: int):
+    return make_fake_compact_tensor(
+        cutlass.BFloat16,
+        (sym_m, cols),
+        stride_order=(1, 0),
+        assumed_align=_ALIGNMENT_BYTES,
+    )
+
+
+def _fake_workspace(world_size: int):
+    """The payload buffers of every rank and the signal state the kernels share."""
+    workspace_numel = cute.sym_int32(divisibility=_BF16_VEC_SIZE)
+    fake_buffers = [
+        make_fake_compact_tensor(
+            cutlass.BFloat16,
+            (_PING_PONG_SIZE, world_size, workspace_numel),
+            stride_order=(2, 1, 0),
+            assumed_align=_ALIGNMENT_BYTES,
+        )
+        for _ in range(world_size)
+    ]
+    fake_signal_state = make_fake_compact_tensor(
+        cutlass.Int32,
+        (_SIGNAL_STATE_SIZE,),
+        assumed_align=_SIGNAL_STATE_ALIGNMENT_BYTES,
+    )
+    return fake_buffers, fake_signal_state
+
+
 def compile_fused_for_rank(
     *,
     local_rank: int,
@@ -612,62 +1269,20 @@ def compile_fused_for_rank(
         raise RuntimeError("multicast publish requires cutlass._mlir.dialects.llvm")
 
     sym_m = cute.sym_int32()
-    input_tensor = make_fake_compact_tensor(
-        cutlass.BFloat16,
-        (sym_m, n),
-        stride_order=(1, 0),
-        assumed_align=_ALIGNMENT_BYTES,
-    )
-    residual_tensor = make_fake_compact_tensor(
-        cutlass.BFloat16,
-        (sym_m, n),
-        stride_order=(1, 0),
-        assumed_align=_ALIGNMENT_BYTES,
-    )
-    norm_weight_tensor = make_fake_compact_tensor(
-        cutlass.BFloat16,
-        (n,),
-        assumed_align=_ALIGNMENT_BYTES,
-    )
-    norm_output_tensor = make_fake_compact_tensor(
-        cutlass.BFloat16,
-        (sym_m, n),
-        stride_order=(1, 0),
-        assumed_align=_ALIGNMENT_BYTES,
-    )
-    residual_output_tensor = make_fake_compact_tensor(
-        cutlass.BFloat16,
-        (sym_m, n),
-        stride_order=(1, 0),
-        assumed_align=_ALIGNMENT_BYTES,
-    )
-
-    workspace_numel = cute.sym_int32(divisibility=_BF16_VEC_SIZE)
-    fake_buffers = [
-        make_fake_compact_tensor(
-            cutlass.BFloat16,
-            (_PING_PONG_SIZE, world_size, workspace_numel),
-            stride_order=(2, 1, 0),
-            assumed_align=_ALIGNMENT_BYTES,
-        )
-        for _ in range(world_size)
-    ]
-    fake_signal_state = make_fake_compact_tensor(
-        cutlass.Int32,
-        (_SIGNAL_STATE_SIZE,),
-        assumed_align=_SIGNAL_STATE_ALIGNMENT_BYTES,
-    )
+    fake_buffers, fake_signal_state = _fake_workspace(world_size)
     peer_order = tuple(
         (local_rank + peer_ordinal) % world_size for peer_ordinal in range(world_size)
     )
 
     return cute.compile(
         _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row,
-        input_tensor,
-        residual_tensor,
-        norm_weight_tensor,
-        norm_output_tensor,
-        residual_output_tensor,
+        _fake_rows(sym_m, n),
+        _fake_rows(sym_m, n),
+        make_fake_compact_tensor(
+            cutlass.BFloat16, (n,), assumed_align=_ALIGNMENT_BYTES
+        ),
+        _fake_rows(sym_m, n),
+        _fake_rows(sym_m, n),
         fake_buffers,
         fake_signal_state,
         cutlass.Int64(0),
@@ -680,5 +1295,66 @@ def compile_fused_for_rank(
         _SPLIT_ROW_THREADS_PER_BLOCK,
         peer_order,
         multicast_publish,
+        options="--enable-tvm-ffi",
+    )
+
+
+def compile_fused_twoshot_for_rank(
+    *,
+    local_rank: int,
+    world_size: int,
+    device_id: int,
+    n: int,
+    eps: float,
+    nvls: bool = False,
+    rows_per_cta: int = TWOSHOT_ROWS_PER_CTA,
+):
+    """Two-shot launcher with the one-shot launcher's operands plus every rank's
+    ``[3, 2, blocks]`` int32 ready flags (``blocks >= ceil(max_rows / rows_per_cta)``)
+    after the buffers. ``nvls`` needs a multicast address."""
+    cutlass.cuda.initialize_cuda_context(device_id)
+    if n % (_BF16_VEC_SIZE * _TWOSHOT_THREADS_PER_BLOCK) != 0:
+        raise ValueError(
+            "two-shot needs n divisible by "
+            f"{_BF16_VEC_SIZE * _TWOSHOT_THREADS_PER_BLOCK} (whole 16 B vectors per thread), got {n}"
+        )
+    if rows_per_cta < 1:
+        raise ValueError(f"rows_per_cta must be positive, got {rows_per_cta}")
+    if nvls and (_dsl_user_op is None or _llvm is None):
+        raise RuntimeError("NVLS two-shot requires cutlass._mlir.dialects.llvm")
+
+    sym_m = cute.sym_int32()
+    fake_buffers, fake_signal_state = _fake_workspace(world_size)
+    flag_blocks = cute.sym_int32()
+    fake_ready_flags = [
+        make_fake_compact_tensor(
+            cutlass.Int32,
+            (_PING_PONG_SIZE, TWOSHOT_FLAG_REGIONS, flag_blocks),
+            stride_order=(2, 1, 0),
+            assumed_align=_SIGNAL_STATE_ALIGNMENT_BYTES,
+        )
+        for _ in range(world_size)
+    ]
+    return cute.compile(
+        _tp_allreduce_residual_rms_norm_bf16_twoshot,
+        _fake_rows(sym_m, n),
+        _fake_rows(sym_m, n),
+        make_fake_compact_tensor(
+            cutlass.BFloat16, (n,), assumed_align=_ALIGNMENT_BYTES
+        ),
+        _fake_rows(sym_m, n),
+        _fake_rows(sym_m, n),
+        fake_buffers,
+        fake_ready_flags,
+        fake_signal_state,
+        cutlass.Int64(0),
+        make_fake_stream(),
+        cutlass.Float32(eps),
+        n,
+        local_rank,
+        world_size,
+        _TWOSHOT_THREADS_PER_BLOCK,
+        rows_per_cta,
+        nvls,
         options="--enable-tvm-ffi",
     )
