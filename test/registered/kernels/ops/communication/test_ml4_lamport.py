@@ -205,13 +205,14 @@ def test_lamport_nvfp4_out_quant_matches_fp4_quantize() -> None:
     assert warmup_ml4_lamport_workspace(hidden=HIDDEN, eps=EPS, tp_group=coord)
     for step, rows in enumerate([1, 7, 48, 64, 3]):
         partial, residual = _nvfp4_inputs(rows, step)
+        # Before the call: it writes the new residual into ``residual``.
+        want = _reference(partial, residual, _weight(), coord.device_group)
         got = maybe_lamport_allreduce_add_rmsnorm_nvfp4(
             partial, residual, _weight(), EPS, _nvfp4_global_scale(), tp_group=coord
         )
         if rows > MAX_ONESHOT_ROWS:
             assert got is None
             continue
-        want = _reference(partial, residual, _weight(), coord.device_group)
         _assert_matches(got[:2], want)
         _assert_fp4_quantize_matches(got[0], *got[2:])
         other_partial, other_residual = _inputs(rows, step + 100)
