@@ -686,13 +686,6 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
         for attn in self.model.local_attention_layers():
             if attn._dcp_v_weights is not None:
                 attn._prepare_dcp_v_weights(get_parallel().dcp_group)
-
-    def post_load_weights(
-        self,
-        is_nextn: bool = False,
-        weight_names: Optional[Iterable[str]] = None,
-    ) -> None:
-        super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
         from sglang.kernels.ops.communication.ml4_lamport import (
             warmup_ml4_lamport_workspace,
         )

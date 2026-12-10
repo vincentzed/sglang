@@ -1019,6 +1019,11 @@ class TestMistralLarge4PipelineParallel(CustomTestCase):
             get_pp_indices(_ML4_NUM_LAYERS, 0, 37, kv_source_layers=_ML4_KV_SOURCES)
 
 
+_LAMPORT_WARMUP = (
+    "sglang.kernels.ops.communication.ml4_lamport.warmup_ml4_lamport_workspace"
+)
+
+
 def _post_load_model(attn, *, lerope_alpha=None):
     """The smallest MistralLarge4ForCausalLM that runs post_load_weights over one layer."""
     language_model = object.__new__(ml4_mod.MistralLarge4Model)
@@ -1029,7 +1034,9 @@ def _post_load_model(attn, *, lerope_alpha=None):
     model = object.__new__(ml4_mod.MistralLarge4ForCausalLM)
     nn.Module.__init__(model)
     model.model = language_model
-    model.config = SimpleNamespace(max_position_embeddings=4096)
+    model.config = SimpleNamespace(
+        max_position_embeddings=4096, hidden_size=6144, rms_norm_eps=1e-5
+    )
     return model
 
 
@@ -1056,8 +1063,10 @@ class TestMistralLarge4PostLoadRefresh(CustomTestCase):
         # DCP2: the peer rank's heads follow this rank's.
         dcp_group = SimpleNamespace(all_gather=lambda t, dim: torch.cat([t, -t], dim))
 
-        with patch.object(
-            ml4_mod, "get_parallel", return_value=SimpleNamespace(dcp_group=dcp_group)
+        parallel = SimpleNamespace(dcp_group=dcp_group, attn_tp_group=None)
+        with (
+            patch.object(ml4_mod, "get_parallel", return_value=parallel),
+            patch(_LAMPORT_WARMUP),
         ):
             model.post_load_weights()
             gathered = attn._prepare_dcp_v_weights(dcp_group)
@@ -1081,10 +1090,15 @@ class TestMistralLarge4PostLoadRefresh(CustomTestCase):
         alpha = nn.Parameter(torch.zeros(4), requires_grad=False)
         model = _post_load_model(attn, lerope_alpha=alpha)
         seen = []
-        with patch.object(
-            DeepseekScalingRotaryEmbedding,
-            "set_lerope_alpha",
-            lambda self, a: seen.append(a.clone()),
+        parallel = SimpleNamespace(dcp_group=None, attn_tp_group=None)
+        with (
+            patch.object(
+                DeepseekScalingRotaryEmbedding,
+                "set_lerope_alpha",
+                lambda self, a: seen.append(a.clone()),
+            ),
+            patch.object(ml4_mod, "get_parallel", return_value=parallel),
+            patch(_LAMPORT_WARMUP),
         ):
             alpha.data.fill_(0.5)
             model.post_load_weights()
