@@ -66,6 +66,17 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="communication.ml4_lamport_allreduce_add_rmsnorm_nvfp4",
+        backend=KernelBackend.CUTE_DSL,
+        target=(
+            "sglang.kernels.ops.communication.ml4_lamport"
+            ":maybe_lamport_allreduce_add_rmsnorm_nvfp4"
+        ),
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
+    )
+)
 
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.

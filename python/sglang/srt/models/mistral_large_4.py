@@ -459,6 +459,10 @@ class MistralLarge4Model(DeepseekV2Model):
             if not isinstance(mlp, DeepseekV2MoE):
                 continue
             mlp.routed_quant_stream = routed_quant_stream
+            if routed_quant_stream is not None:
+                # An NVFP4 MoE takes its routed input quant from the post-attention
+                # all-reduce + norm when that runs the Lamport kernel.
+                layer.post_attention_layernorm.fuse_nvfp4_output_quant(mlp)
             # Picked, not measured: the default caps tiny_gemm at 16 rows; ML4's 128x6144
             # router keeps it up to 64 (decode and verify batches).
             if is_sm100 and mlp.gate.tiny_router_gemm_max_tokens > 0:
@@ -688,7 +692,6 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
     ) -> None:
         super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
         from sglang.kernels.ops.communication.ml4_lamport import (
-            register_nvfp4_out_quant_consumer,
             warmup_ml4_lamport_workspace,
         )
 
@@ -698,17 +701,6 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
             eps=self.config.rms_norm_eps,
             tp_group=get_parallel().attn_tp_group,
         )
-        # The MoEs that pre-quantize their routed input to NVFP4 take it from the
-        # post-attention all-reduce + norm instead.
-        for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
-            if (
-                isinstance(layer.mlp, DeepseekV2MoE)
-                and layer.mlp.routed_quant_stream is not None
-            ):
-                register_nvfp4_out_quant_consumer(
-                    norm_weight=layer.post_attention_layernorm.weight,
-                    consumer=layer.mlp,
-                )
 
     def _remap_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], loaded_names: set[str]

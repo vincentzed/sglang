@@ -167,5 +167,62 @@ class TestDeclinedFusedAllReduceNorm(CustomTestCase):
             torch.testing.assert_close(residual_out, residual_before + x * PEERS)
 
 
+class _Nvfp4Moe:
+    def __init__(self, global_scale):
+        self.global_scale = global_scale
+        self.accepted = []
+
+    def lamport_nvfp4_global_scale(self, x):
+        return self.global_scale
+
+    def accept_lamport_nvfp4(self, normed, x_fp4, x_sf):
+        self.accepted.append((normed, x_fp4, x_sf))
+
+
+class TestLamportNvfp4Handoff(CustomTestCase):
+    def test_quant_reaches_the_moe_or_the_plain_kernel_runs(self):
+        """The NVFP4 Lamport kernel runs only when the MoE asks for a scale, hands its
+        quant to the MoE, and the plain kernel runs when either declines."""
+        from sglang.kernels.ops.communication import ml4_lamport
+
+        x, residual, weight = torch.ones(2, HIDDEN), torch.zeros(2, HIDDEN), None
+        normed, x_fp4, x_sf = torch.full_like(x, 2.0), object(), object()
+        for scale, quant_declines in ((None, False), (1.0, False), (1.0, True)):
+            with self.subTest(scale=scale, quant_declines=quant_declines):
+                moe = _Nvfp4Moe(scale)
+                quant = None if quant_declines else (normed, residual, x_fp4, x_sf)
+                with (
+                    patch.object(
+                        ml4_lamport,
+                        "maybe_lamport_allreduce_add_rmsnorm_nvfp4",
+                        return_value=quant,
+                    ) as quant_op,
+                    patch.object(
+                        ml4_lamport,
+                        "maybe_lamport_allreduce_add_rmsnorm",
+                        return_value=("plain", residual),
+                    ) as plain_op,
+                    patch.object(
+                        layernorm,
+                        "get_parallel",
+                        return_value=types.SimpleNamespace(attn_tp_group="attn_tp"),
+                    ),
+                ):
+                    got = layernorm._lamport_allreduce_add_rmsnorm(
+                        x, residual, weight, 1e-5, moe
+                    )
+                self.assertEqual(quant_op.called, scale is not None)
+                for op in (quant_op, plain_op):
+                    if op.called:
+                        self.assertEqual(op.call_args.kwargs["tp_group"], "attn_tp")
+                if scale is not None and not quant_declines:
+                    self.assertIs(got[0], normed)
+                    self.assertEqual(moe.accepted, [(normed, x_fp4, x_sf)])
+                    plain_op.assert_not_called()
+                else:
+                    self.assertEqual(got[0], "plain")
+                    self.assertEqual(moe.accepted, [])
+
+
 if __name__ == "__main__":
     unittest.main()

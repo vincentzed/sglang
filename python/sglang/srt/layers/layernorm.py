@@ -199,6 +199,37 @@ def _get_aiter_per_group_quant():
     return _aiter.get_hip_quant(_aiter.QuantType.per_1x128), _aiter.dtypes.fp8
 
 
+def _lamport_allreduce_add_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    nvfp4_moe: Optional[nn.Module],
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """ML4's Lamport all-reduce + add + norm; when ``nvfp4_moe`` pre-quantizes this
+    input to NVFP4, the same kernel emits the quant and hands it to the MoE."""
+    from sglang.kernels.ops.communication.ml4_lamport import (
+        maybe_lamport_allreduce_add_rmsnorm,
+        maybe_lamport_allreduce_add_rmsnorm_nvfp4,
+    )
+
+    tp_group = get_parallel().attn_tp_group
+    global_scale = (
+        None if nvfp4_moe is None else nvfp4_moe.lamport_nvfp4_global_scale(x)
+    )
+    if global_scale is not None:
+        quantized = maybe_lamport_allreduce_add_rmsnorm_nvfp4(
+            x, residual, weight, eps, global_scale, tp_group=tp_group
+        )
+        if quantized is not None:
+            normed, residual, x_fp4, x_sf = quantized
+            nvfp4_moe.accept_lamport_nvfp4(normed, x_fp4, x_sf)
+            return normed, residual
+    return maybe_lamport_allreduce_add_rmsnorm(
+        x, residual, weight, eps, tp_group=tp_group
+    )
+
+
 def _forward_with_allreduce_fusion(
     norm_module,
     x: torch.Tensor,
@@ -206,6 +237,7 @@ def _forward_with_allreduce_fusion(
     post_residual_addition: Optional[torch.Tensor],
     weight: torch.Tensor,
     use_attn_tp_group: bool = True,
+    nvfp4_moe: Optional[nn.Module] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Shared allreduce-fused RMSNorm logic usable by any norm."""
     if residual is not None:
@@ -242,16 +274,15 @@ def _forward_with_allreduce_fusion(
                 if use_attn_tp_group:
                     from sglang.kernels.ops.communication.ml4_lamport import (
                         lamport_applicable,
-                        maybe_lamport_allreduce_add_rmsnorm,
                     )
 
                     if lamport_applicable(x, world_size=world_size):
-                        lamport_result = maybe_lamport_allreduce_add_rmsnorm(
+                        lamport_result = _lamport_allreduce_add_rmsnorm(
                             x,
                             residual,
                             weight,
                             norm_module.variance_epsilon,
-                            tp_group=get_parallel().attn_tp_group,
+                            nvfp4_moe,
                         )
                         if lamport_result is not None:
                             return lamport_result
@@ -469,6 +500,8 @@ class RMSNorm(BaseFusedOp):
 
     # The projection that consumes this norm's output; see fuse_input_quant().
     _quant_linear: Optional[nn.Module] = None
+    # The routed MoE that consumes it; see fuse_nvfp4_output_quant().
+    _nvfp4_out_quant_moe: Optional[nn.Module] = None
 
     def __init__(
         self,
@@ -553,6 +586,13 @@ class RMSNorm(BaseFusedOp):
         projection that consumes this norm's output, whenever forward_cuda can.
         The projection stays out of this module's children."""
         self.__dict__["_quant_linear"] = linear
+
+    def fuse_nvfp4_output_quant(self, moe: nn.Module) -> None:
+        """Have the fused all-reduce producing this norm's output also emit its NVFP4 quant
+        whenever ``moe`` would pre-quantize it (``lamport_nvfp4_global_scale`` returns a
+        scale), handing it over with ``accept_lamport_nvfp4``. The MoE stays out of this
+        module's children."""
+        self.__dict__["_nvfp4_out_quant_moe"] = moe
 
     def forward_cuda(
         self,
@@ -1087,7 +1127,13 @@ class RMSNorm(BaseFusedOp):
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Forward with allreduce fusion, prioritizing flashinfer fused operations."""
         return _forward_with_allreduce_fusion(
-            self, x, residual, post_residual_addition, self.weight, use_attn_tp_group
+            self,
+            x,
+            residual,
+            post_residual_addition,
+            self.weight,
+            use_attn_tp_group,
+            nvfp4_moe=self._nvfp4_out_quant_moe,
         )
 
     def forward_with_allreduce_fusion_quant_per_group(

@@ -6,15 +6,15 @@ Adapted from TensorRT-LLM's ``mistral_large4/kernels/_lamport.py`` and
 ``_tp4_allreduce_fused_rms_kernel.py`` (https://github.com/NVIDIA/TensorRT-LLM/pull/21693) for
 decode and DSpark verify steps: one-shot up to ``MAX_ONESHOT_ROWS`` rows, two-shot up to
 ``MAX_LAMPORT_ROWS``. Larger batches fall back to FlashInfer (``<= 2048``) and NCCL (``> 2048``).
-On one-shot rows the kernel can also emit the NVFP4 quant of its norm output for a
-registered consumer (the routed MoE input), in place of the consumer's own quant.
+On one-shot rows ``maybe_lamport_allreduce_add_rmsnorm_nvfp4`` also emits the NVFP4 quant
+of the norm output, as flashinfer ``fp4_quantize`` computes it.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from typing import Dict, Optional, Protocol, Set, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 import msgspec
 import torch
@@ -38,10 +38,13 @@ _LAMPORT_WORLD_SIZES = (4, 8)
 _PING_PONG = 3
 _NEG_ZERO_BF16 = -32768
 # flashinfer's fp4_quantize leaves the recipe the out-quant kernel reproduces when one is "1".
-_FP4_RECIPE_ENVS = (
-    "FLASHINFER_NVFP4_4OVER6",
-    "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH",
-    "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH",
+_FP4_RECIPE_MATCHES = not any(
+    os.environ.get(name) == "1"
+    for name in (
+        "FLASHINFER_NVFP4_4OVER6",
+        "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH",
+        "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH",
+    )
 )
 
 
@@ -62,23 +65,10 @@ class _LamportWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     fused_twoshot: object
 
 
-class Nvfp4OutQuantConsumer(Protocol):
-    def lamport_nvfp4_global_scale(self, x: torch.Tensor) -> Optional[torch.Tensor]:
-        """The fp32 global scale to quantize this norm output with, or None for no quant."""
-
-    def accept_lamport_nvfp4(
-        self, normed: torch.Tensor, x_fp4: torch.Tensor, x_sf: torch.Tensor
-    ) -> None:
-        """``x_fp4`` uint8 ``[rows, hidden/2]`` and ``x_sf`` e4m3 ``[rows, hidden/16]``
-        (linear layout) quantize ``normed`` as flashinfer ``fp4_quantize`` would."""
-
-
 # (group_id, hidden, eps) -> _LamportWorkspace | None (None = unavailable/failed)
 _WORKSPACES: Dict[Tuple[int, int, float], Optional[_LamportWorkspace]] = {}
 # (group_id, hidden) a model opted into through warmup_ml4_lamport_workspace.
 _WARMED: Set[Tuple[int, int]] = set()
-# id(norm weight) -> (that weight, the consumer of the norm's output).
-_NVFP4_CONSUMERS: Dict[int, Tuple[torch.Tensor, Nvfp4OutQuantConsumer]] = {}
 
 
 def _lamport_supported(*, hidden: int, world_size: int) -> bool:
@@ -268,32 +258,13 @@ def warmup_ml4_lamport_workspace(
     return _get_workspace(hidden=int(hidden), eps=float(eps), tp_group=tp_group)
 
 
-def register_nvfp4_out_quant_consumer(
-    *, norm_weight: torch.Tensor, consumer: Nvfp4OutQuantConsumer
-) -> None:
-    """Let the one-shot calls whose RMSNorm weight is ``norm_weight`` emit the NVFP4 quant
-    of their output for ``consumer`` whenever it returns a global scale."""
-    if any(os.environ.get(name) == "1" for name in _FP4_RECIPE_ENVS):
-        return
-    _NVFP4_CONSUMERS[id(norm_weight)] = (norm_weight, consumer)
-
-
-def _nvfp4_consumer(weight: torch.Tensor) -> Optional[Nvfp4OutQuantConsumer]:
-    entry = _NVFP4_CONSUMERS.get(id(weight))
-    return entry[1] if entry is not None and entry[0] is weight else None
-
-
-def maybe_lamport_allreduce_add_rmsnorm(
+def _applicable_workspace(
     partial: torch.Tensor,
     residual: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-    *,
     tp_group,
-) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-    """Run Lamport AR + Residual Add + RMSNorm when applicable, else None.
-    Returns ``(normed, residual)`` with the new residual written into ``residual``;
-    the two-shot rows round the reduced sum to BF16 before the residual add."""
+) -> Optional[_LamportWorkspace]:
     if (
         tp_group is None
         or not lamport_applicable(partial, world_size=tp_group.world_size)
@@ -307,7 +278,23 @@ def maybe_lamport_allreduce_add_rmsnorm(
         or not weight.is_contiguous()
     ):
         return None
-    ws = _get_workspace(hidden=int(partial.shape[1]), eps=float(eps), tp_group=tp_group)
+    return _get_workspace(
+        hidden=int(partial.shape[1]), eps=float(eps), tp_group=tp_group
+    )
+
+
+def maybe_lamport_allreduce_add_rmsnorm(
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    tp_group,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Run Lamport AR + Residual Add + RMSNorm when applicable, else None.
+    Returns ``(normed, residual)`` with the new residual written into ``residual``;
+    the two-shot rows round the reduced sum to BF16 before the residual add."""
+    ws = _applicable_workspace(partial, residual, weight, eps, tp_group)
     if ws is None:
         return None
 
@@ -328,24 +315,44 @@ def maybe_lamport_allreduce_add_rmsnorm(
             stream,
         )
         return out, residual
-    consumer = _nvfp4_consumer(weight)
-    global_scale = (
-        None if consumer is None else consumer.lamport_nvfp4_global_scale(partial)
+    ws.fused(
+        partial,
+        residual,
+        weight,
+        out,
+        residual,
+        ws.peer_buffers,
+        ws.state,
+        cutlass.Int64(ws.multicast_base),
+        stream,
     )
-    if global_scale is None:
-        ws.fused(
-            partial,
-            residual,
-            weight,
-            out,
-            residual,
-            ws.peer_buffers,
-            ws.state,
-            cutlass.Int64(ws.multicast_base),
-            stream,
-        )
-        return out, residual
+    return out, residual
+
+
+def maybe_lamport_allreduce_add_rmsnorm_nvfp4(
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    global_scale: torch.Tensor,
+    *,
+    tp_group,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """The one-shot AR + Residual Add + RMSNorm that also quantizes its output to NVFP4
+    with ``global_scale`` (fp32, one element), else None (two-shot rows included) before
+    launching anything. Returns ``(normed, residual, x_fp4, x_sf)``: uint8 ``[rows,
+    hidden/2]`` codes and e4m3 ``[rows, hidden/16]`` linear scales, as flashinfer
+    ``fp4_quantize(normed, global_scale, 16)`` with its default recipe."""
+    if not _FP4_RECIPE_MATCHES or partial.shape[0] > MAX_ONESHOT_ROWS:
+        return None
+    ws = _applicable_workspace(partial, residual, weight, eps, tp_group)
+    if ws is None:
+        return None
+
+    import cutlass
+
     rows, hidden = partial.shape
+    out = torch.empty_like(partial)
     x_fp4 = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=partial.device)
     x_sf = torch.empty(
         (rows, hidden // 16), dtype=torch.float8_e4m3fn, device=partial.device
@@ -362,7 +369,6 @@ def maybe_lamport_allreduce_add_rmsnorm(
         ws.peer_buffers,
         ws.state,
         cutlass.Int64(ws.multicast_base),
-        stream,
+        torch.cuda.current_stream().cuda_stream,
     )
-    consumer.accept_lamport_nvfp4(out, x_fp4, x_sf)
-    return out, residual
+    return out, residual, x_fp4, x_sf
