@@ -688,6 +688,7 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
     ) -> None:
         super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
         from sglang.kernels.ops.communication.ml4_lamport import (
+            register_nvfp4_out_quant_consumer,
             warmup_ml4_lamport_workspace,
         )
 
@@ -697,6 +698,17 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
             eps=self.config.rms_norm_eps,
             tp_group=get_parallel().attn_tp_group,
         )
+        # The MoEs that pre-quantize their routed input to NVFP4 take it from the
+        # post-attention all-reduce + norm instead.
+        for layer in self.model.layers[self.model.start_layer : self.model.end_layer]:
+            if (
+                isinstance(layer.mlp, DeepseekV2MoE)
+                and layer.mlp.routed_quant_stream is not None
+            ):
+                register_nvfp4_out_quant_consumer(
+                    norm_weight=layer.post_attention_layernorm.weight,
+                    consumer=layer.mlp,
+                )
 
     def _remap_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], loaded_names: set[str]

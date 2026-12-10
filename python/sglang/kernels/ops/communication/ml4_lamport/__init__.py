@@ -6,12 +6,15 @@ Adapted from TensorRT-LLM's ``mistral_large4/kernels/_lamport.py`` and
 ``_tp4_allreduce_fused_rms_kernel.py`` (https://github.com/NVIDIA/TensorRT-LLM/pull/21693) for
 decode and DSpark verify steps: one-shot up to ``MAX_ONESHOT_ROWS`` rows, two-shot up to
 ``MAX_LAMPORT_ROWS``. Larger batches fall back to FlashInfer (``<= 2048``) and NCCL (``> 2048``).
+On one-shot rows the kernel can also emit the NVFP4 quant of its norm output for a
+registered consumer (the routed MoE input), in place of the consumer's own quant.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Dict, Optional, Set, Tuple
+import os
+from typing import Dict, Optional, Protocol, Set, Tuple
 
 import msgspec
 import torch
@@ -33,6 +36,12 @@ _LAMPORT_HIDDEN = 6144
 _LAMPORT_WORLD_SIZES = (4, 8)
 _PING_PONG = 3
 _NEG_ZERO_BF16 = -32768
+# flashinfer's fp4_quantize leaves the recipe the out-quant kernel reproduces when one is "1".
+_FP4_RECIPE_ENVS = (
+    "FLASHINFER_NVFP4_4OVER6",
+    "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH",
+    "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH",
+)
 
 
 class _LamportWorkspace(msgspec.Struct, frozen=True, kw_only=True):
@@ -48,13 +57,27 @@ class _LamportWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     state: torch.Tensor
     multicast_base: int
     fused: object
+    fused_quant: object
     fused_twoshot: object
+
+
+class Nvfp4OutQuantConsumer(Protocol):
+    def lamport_nvfp4_global_scale(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """The fp32 global scale to quantize this norm output with, or None for no quant."""
+
+    def accept_lamport_nvfp4(
+        self, normed: torch.Tensor, x_fp4: torch.Tensor, x_sf: torch.Tensor
+    ) -> None:
+        """``x_fp4`` uint8 ``[rows, hidden/2]`` and ``x_sf`` e4m3 ``[rows, hidden/16]``
+        (linear layout) quantize ``normed`` as flashinfer ``fp4_quantize`` would."""
 
 
 # (group_id, hidden, eps) -> _LamportWorkspace | None (None = unavailable/failed)
 _WORKSPACES: Dict[Tuple[int, int, float], Optional[_LamportWorkspace]] = {}
 # (group_id, hidden) a model opted into through warmup_ml4_lamport_workspace.
 _WARMED: Set[Tuple[int, int]] = set()
+# id(norm weight) -> (that weight, the consumer of the norm's output).
+_NVFP4_CONSUMERS: Dict[int, Tuple[torch.Tensor, Nvfp4OutQuantConsumer]] = {}
 
 
 def _lamport_supported(*, hidden: int, world_size: int) -> bool:
@@ -97,6 +120,9 @@ def _compile_kernels(
     )
     return dict(
         fused=kernel_module.compile_fused_for_rank(
+            multicast_publish=multicast_publish, **common
+        ),
+        fused_quant=kernel_module.compile_fused_out_quant_for_rank(
             multicast_publish=multicast_publish, **common
         ),
         fused_twoshot=kernel_module.compile_fused_twoshot_for_rank(**common),
@@ -230,6 +256,21 @@ def warmup_ml4_lamport_workspace(
     return _get_workspace(hidden=int(hidden), eps=float(eps), tp_group=tp_group)
 
 
+def register_nvfp4_out_quant_consumer(
+    *, norm_weight: torch.Tensor, consumer: Nvfp4OutQuantConsumer
+) -> None:
+    """Let the one-shot calls whose RMSNorm weight is ``norm_weight`` emit the NVFP4 quant
+    of their output for ``consumer`` whenever it returns a global scale."""
+    if any(os.environ.get(name) == "1" for name in _FP4_RECIPE_ENVS):
+        return
+    _NVFP4_CONSUMERS[id(norm_weight)] = (norm_weight, consumer)
+
+
+def _nvfp4_consumer(weight: torch.Tensor) -> Optional[Nvfp4OutQuantConsumer]:
+    entry = _NVFP4_CONSUMERS.get(id(weight))
+    return entry[1] if entry is not None and entry[0] is weight else None
+
+
 def maybe_lamport_allreduce_add_rmsnorm(
     partial: torch.Tensor,
     residual: torch.Tensor,
@@ -276,15 +317,41 @@ def maybe_lamport_allreduce_add_rmsnorm(
             stream,
         )
         return out, residual
-    ws.fused(
+    consumer = _nvfp4_consumer(weight)
+    global_scale = (
+        None if consumer is None else consumer.lamport_nvfp4_global_scale(partial)
+    )
+    if global_scale is None:
+        ws.fused(
+            partial,
+            residual,
+            weight,
+            out,
+            residual,
+            ws.peer_buffers,
+            ws.state,
+            cutlass.Int64(ws.multicast_base),
+            stream,
+        )
+        return out, residual
+    rows, hidden = partial.shape
+    x_fp4 = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=partial.device)
+    x_sf = torch.empty(
+        (rows, hidden // 16), dtype=torch.float8_e4m3fn, device=partial.device
+    )
+    ws.fused_quant(
         partial,
         residual,
         weight,
+        global_scale.reshape(1),
         out,
+        x_fp4.view(torch.int8),
+        x_sf.view(torch.int8),
         residual,
         ws.peer_buffers,
         ws.state,
         cutlass.Int64(ws.multicast_base),
         stream,
     )
+    consumer.accept_lamport_nvfp4(out, x_fp4, x_sf)
     return out, residual

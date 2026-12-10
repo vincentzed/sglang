@@ -1885,11 +1885,12 @@ class FlashInferTrtllmFp4MoeQuantInfo(MoeQuantInfo):
 
 
 class Nvfp4RoutedInputPreQuant(NamedTuple):
-    """Pre-quantized NVFP4 routed-MoE activations produced on a side stream."""
+    """Pre-quantized NVFP4 routed-MoE activations; ``ready`` is recorded on the side
+    stream that produced them, None when the main stream did."""
 
     x_q: torch.Tensor
     x_sf: torch.Tensor
-    ready: torch.cuda.Event
+    ready: Optional[torch.cuda.Event]
 
 
 class Nvfp4PerTokenInputPreQuant(NamedTuple):

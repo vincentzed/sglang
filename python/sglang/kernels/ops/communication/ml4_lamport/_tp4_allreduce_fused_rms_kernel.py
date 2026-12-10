@@ -5,10 +5,11 @@
 From TensorRT-LLM ``mistral_large4/kernels/_tp4_allreduce_fused_rms_kernel.py``
 (https://github.com/NVIDIA/TensorRT-LLM/pull/21693).
 
-The split-row one-shot kernel and the two-shot kernel are kept, specialized to
-the options ``ml4_lamport`` compiles; the upstream pure and out-quant kernels
-are dropped. Each TP rank owns a BF16 partial hidden vector for the same token
-rows, and the kernels compute, per rank:
+The split-row one-shot kernel (also in the variant that emits the NVFP4 quant of
+its norm output) and the two-shot kernel are kept, specialized to the options
+``ml4_lamport`` compiles; the upstream pure kernel is dropped. Each TP rank owns
+a BF16 partial hidden vector for the same token rows, and the kernels compute,
+per rank:
 
     input_local[M, N]
       -> allreduce across the TP ranks
@@ -16,6 +17,7 @@ rows, and the kernels compute, per rank:
       -> residual_output[M, N]
       -> per-row RMSNorm with norm_weight[N]
       -> norm_output[M, N]
+      (-> fp4_output[M, N/2] + scale_output[M, N/16], one-shot out-quant only)
 
 One-shot: each row is split across a cluster of ``_FUSED_CTAS_PER_ROW`` CTAs
 that combine their sum-of-squares partials through distributed shared memory.
@@ -64,6 +66,7 @@ _TWOSHOT_THREADS_PER_BLOCK = 256
 TWOSHOT_ROWS_PER_CTA = 1
 _PING_PONG_SIZE = 3
 _BF16_VEC_SIZE = 8
+_SCALE_BLOCK = 16
 _ALIGNMENT_BYTES = 16
 _SIGNAL_STATE_ALIGNMENT_BYTES = 4
 _NEGATIVE_ZERO_BF16_BITS = -32768
@@ -284,6 +287,23 @@ if _dsl_user_op is not None:
             for index in range(4)
         )
 
+    @_dsl_user_op
+    def _rcp_approx_ftz_volatile(value, *, loc=None, ip=None):
+        """``rcp.approx.ftz.f32`` that a constant operand cannot fold to the correctly
+        rounded reciprocal, as flashinfer's ``reciprocal_approximate_ftz`` (asm volatile)."""
+        return cutlass.Float32(
+            _llvm.inline_asm(
+                _T.f32(),
+                [cutlass.Float32(value).ir_value(loc=loc, ip=ip)],
+                "rcp.approx.ftz.f32 $0, $1;",
+                "=f,f",
+                has_side_effects=True,
+                asm_dialect=0,
+                loc=loc,
+                ip=ip,
+            )
+        )
+
 else:  # pragma: no cover - older DSL packages
 
     def _multimem_st_v4_b32(*args, **kwargs):
@@ -291,6 +311,9 @@ else:  # pragma: no cover - older DSL packages
 
     def _multimem_ld_reduce_bf16x8_words(*args, **kwargs):
         raise RuntimeError("multimem ld_reduce requires cutlass._mlir.dialects.llvm")
+
+    def _rcp_approx_ftz_volatile(*args, **kwargs):
+        raise RuntimeError("inline rcp requires cutlass._mlir.dialects.llvm")
 
 
 @cute.jit
@@ -314,12 +337,97 @@ def _all_bf16x8_lanes_ready(values):
     return ready
 
 
+@cute.jit
+def _decode_positive_e4m3(code: cutlass.Int32) -> cutlass.Float32:
+    """Decode a finite non-negative E4M3 byte to FP32."""
+    exponent = (code >> cutlass.Int32(3)) & cutlass.Int32(0xF)
+    mantissa = code & cutlass.Int32(0x7)
+    value = cutlass.Float32(mantissa) * cutlass.Float32(1.0 / 512.0)
+    if exponent != cutlass.Int32(0):
+        power = cutlass.Int32(exponent + cutlass.Int32(120)) << cutlass.Int32(23)
+        value = power.bitcast(cutlass.Float32) * (
+            cutlass.Float32(1.0) + cutlass.Float32(mantissa) * cutlass.Float32(0.125)
+        )
+    return value
+
+
+@cute.jit
+def _store_nvfp4_bf16x8(
+    values,
+    row,
+    col,
+    global_scale,
+    fp4_output_tensor,
+    scale_output_tensor,
+    N: cutlass.Constexpr[int],
+):
+    """NVFP4 quant of 8 BF16 columns into the linear ``[M, N/2]`` codes and ``[M, N/16]``
+    e4m3 scales; lanes tidx and tidx ^ 1 hold the two halves of one 16-column block.
+
+    The arithmetic is flashinfer ``fp4_quantize``'s default recipe (4over6 off, fast
+    math on): ``sf = gs * (amax * rcp(6))``, codes scaled by ``rcp(e4m3(sf) * rcp(gs))``,
+    a block whose scale rounds to zero quantized to zero."""
+    quant_f32 = values.to(cutlass.Float32)
+    block_max = cutlass.Float32(0.0)
+    for lane in cutlass.range_constexpr(_BF16_VEC_SIZE):
+        magnitude = cute.math.abs(quant_f32[lane])
+        if magnitude > block_max:
+            block_max = magnitude
+    peer_max = cute.arch.shuffle_sync_bfly(block_max, 1)
+    if peer_max > block_max:
+        block_max = peer_max
+    sf_unquantized = global_scale * (
+        block_max * _rcp_approx_ftz_volatile(cutlass.Float32(6.0))
+    )
+    sf_packed = prims.cvt_f32x2_to_f8x2(
+        sf_unquantized,
+        sf_unquantized,
+        cutlass.Float8E4M3FN,
+        rnd=prims.FPRoundingMode.RN,
+        sat=prims.SaturationMode.SATFINITE,
+    )
+    sf_code = cutlass.Int32(sf_packed) & cutlass.Int32(0xFF)
+    half_block = (col // cutlass.Int32(_BF16_VEC_SIZE)) & cutlass.Int32(1)
+    if half_block == cutlass.Int32(0):
+        prims.store_ext(
+            cutlass.Int8(sf_code),
+            scale_output_tensor.iterator.raw_ptr()
+            + (
+                row * cutlass.Int32(N // _SCALE_BLOCK)
+                + col // cutlass.Int32(_SCALE_BLOCK)
+            ),
+        )
+    output_scale = cutlass.Float32(0.0)
+    if sf_code != cutlass.Int32(0):
+        output_scale = cute.arch.rcp_approx(
+            _decode_positive_e4m3(sf_code) * cute.arch.rcp_approx(global_scale)
+        )
+    packed_word = cutlass.Int32(0)
+    for pair in cutlass.range_constexpr(_BF16_VEC_SIZE // 2):
+        # The first operand lands in the high nibble: element 2 * pair in the low one.
+        packed_byte = prims.cvt_f32x2_to_f4x2(
+            quant_f32[2 * pair + 1] * output_scale,
+            quant_f32[2 * pair] * output_scale,
+            cutlass.Float4E2M1FN,
+            rnd=prims.FPRoundingMode.RN,
+        ) & cutlass.Int32(0xFF)
+        packed_word = packed_word | (packed_byte << cutlass.Int32(pair * 8))
+    prims.store_ext(
+        packed_word,
+        fp4_output_tensor.iterator.raw_ptr()
+        + (row * cutlass.Int32(N // 2) + col // cutlass.Int32(2)),
+    )
+
+
 @cute.kernel
 def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
     input_tensor: cute.Tensor,
     residual_tensor: cute.Tensor,
     norm_weight_tensor: cute.Tensor,
+    global_scale_tensor: cute.Tensor,
     norm_output_tensor: cute.Tensor,
+    fp4_output_tensor: cute.Tensor,
+    scale_output_tensor: cute.Tensor,
     residual_output_tensor: cute.Tensor,
     buffers: list[cute.Tensor],
     signal_state: cute.Tensor,
@@ -332,6 +440,7 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
     THREADS_PER_BLOCK: cutlass.Constexpr[int],
     PEER_ORDER: cutlass.Constexpr[tuple[int, ...]],
     MULTICAST_PUBLISH: cutlass.Constexpr[bool],
+    EMIT_NVFP4: cutlass.Constexpr[bool],
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -403,6 +512,11 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
         scope="gpu",
     )
     signal_i64 = cutlass.Int64(signal_i32)
+    global_scale = cutlass.Float32(0.0)
+    if cutlass.const_expr(EMIT_NVFP4):
+        global_scale = prims.load_ext(
+            global_scale_tensor.iterator.raw_ptr(), dtype=cutlass.Float32
+        )
 
     # This is deliberately after the device signal snapshot: a PDL successor
     # may start immediately, but its entry wait cannot observe stale slot state.
@@ -624,6 +738,71 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
                 _BF16_VEC_SIZE,
                 alignment=_ALIGNMENT_BYTES,
             )
+            if cutlass.const_expr(EMIT_NVFP4):
+                _store_nvfp4_bf16x8(
+                    norm_values[0:_BF16_VEC_SIZE, cutlass.align(_ALIGNMENT_BYTES)],
+                    row,
+                    col,
+                    global_scale,
+                    fp4_output_tensor,
+                    scale_output_tensor,
+                    N,
+                )
+
+
+@cute.jit
+def _launch_oneshot(
+    input_tensor: cute.Tensor,
+    residual_tensor: cute.Tensor,
+    norm_weight_tensor: cute.Tensor,
+    global_scale_tensor: cute.Tensor,
+    norm_output_tensor: cute.Tensor,
+    fp4_output_tensor: cute.Tensor,
+    scale_output_tensor: cute.Tensor,
+    residual_output_tensor: cute.Tensor,
+    buffers: list[cute.Tensor],
+    signal_state: cute.Tensor,
+    multicast_base: cutlass.Int64,
+    stream: cuda.CUstream,
+    eps: cutlass.Constexpr[cutlass.Float32],
+    N: cutlass.Constexpr[int],
+    LOCAL_RANK: cutlass.Constexpr[int],
+    WORLD_SIZE: cutlass.Constexpr[int],
+    CTAS_PER_ROW: cutlass.Constexpr[int],
+    THREADS_PER_BLOCK: cutlass.Constexpr[int],
+    PEER_ORDER: cutlass.Constexpr[tuple[int, ...]],
+    MULTICAST_PUBLISH: cutlass.Constexpr[bool],
+    EMIT_NVFP4: cutlass.Constexpr[bool],
+) -> None:
+    M = input_tensor.shape[0]
+    _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
+        input_tensor,
+        residual_tensor,
+        norm_weight_tensor,
+        global_scale_tensor,
+        norm_output_tensor,
+        fp4_output_tensor,
+        scale_output_tensor,
+        residual_output_tensor,
+        buffers,
+        signal_state,
+        multicast_base,
+        eps,
+        N,
+        LOCAL_RANK,
+        WORLD_SIZE,
+        CTAS_PER_ROW,
+        THREADS_PER_BLOCK,
+        PEER_ORDER,
+        MULTICAST_PUBLISH,
+        EMIT_NVFP4,
+    ).launch(
+        grid=(M * CTAS_PER_ROW, 1, 1),
+        block=(THREADS_PER_BLOCK, 1, 1),
+        cluster=(CTAS_PER_ROW, 1, 1),
+        stream=stream,
+        use_pdl=True,
+    )
 
 
 @cute.jit
@@ -646,16 +825,20 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
     PEER_ORDER: cutlass.Constexpr[tuple[int, ...]],
     MULTICAST_PUBLISH: cutlass.Constexpr[bool],
 ) -> None:
-    M = input_tensor.shape[0]
-    _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row_kernel(
+    # The NVFP4 operands are placeholders: every use sits under EMIT_NVFP4.
+    _launch_oneshot(
         input_tensor,
         residual_tensor,
         norm_weight_tensor,
+        norm_weight_tensor,
+        norm_output_tensor,
+        norm_output_tensor,
         norm_output_tensor,
         residual_output_tensor,
         buffers,
         signal_state,
         multicast_base,
+        stream,
         eps,
         N,
         LOCAL_RANK,
@@ -664,12 +847,55 @@ def _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row(
         THREADS_PER_BLOCK,
         PEER_ORDER,
         MULTICAST_PUBLISH,
-    ).launch(
-        grid=(M * CTAS_PER_ROW, 1, 1),
-        block=(THREADS_PER_BLOCK, 1, 1),
-        cluster=(CTAS_PER_ROW, 1, 1),
-        stream=stream,
-        use_pdl=True,
+        False,
+    )
+
+
+@cute.jit
+def _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row(
+    input_tensor: cute.Tensor,
+    residual_tensor: cute.Tensor,
+    norm_weight_tensor: cute.Tensor,
+    global_scale_tensor: cute.Tensor,
+    norm_output_tensor: cute.Tensor,
+    fp4_output_tensor: cute.Tensor,
+    scale_output_tensor: cute.Tensor,
+    residual_output_tensor: cute.Tensor,
+    buffers: list[cute.Tensor],
+    signal_state: cute.Tensor,
+    multicast_base: cutlass.Int64,
+    stream: cuda.CUstream,
+    eps: cutlass.Constexpr[cutlass.Float32],
+    N: cutlass.Constexpr[int],
+    LOCAL_RANK: cutlass.Constexpr[int],
+    WORLD_SIZE: cutlass.Constexpr[int],
+    CTAS_PER_ROW: cutlass.Constexpr[int],
+    THREADS_PER_BLOCK: cutlass.Constexpr[int],
+    PEER_ORDER: cutlass.Constexpr[tuple[int, ...]],
+    MULTICAST_PUBLISH: cutlass.Constexpr[bool],
+) -> None:
+    _launch_oneshot(
+        input_tensor,
+        residual_tensor,
+        norm_weight_tensor,
+        global_scale_tensor,
+        norm_output_tensor,
+        fp4_output_tensor,
+        scale_output_tensor,
+        residual_output_tensor,
+        buffers,
+        signal_state,
+        multicast_base,
+        stream,
+        eps,
+        N,
+        LOCAL_RANK,
+        WORLD_SIZE,
+        CTAS_PER_ROW,
+        THREADS_PER_BLOCK,
+        PEER_ORDER,
+        MULTICAST_PUBLISH,
+        True,
     )
 
 
@@ -1250,7 +1476,7 @@ def _fake_workspace(world_size: int):
     return fake_buffers, fake_signal_state
 
 
-def compile_fused_for_rank(
+def _compile_oneshot(
     *,
     local_rank: int,
     world_size: int,
@@ -1258,31 +1484,56 @@ def compile_fused_for_rank(
     n: int,
     eps: float,
     multicast_publish: bool,
+    emit_nvfp4: bool,
 ):
     cutlass.cuda.initialize_cuda_context(device_id)
     split_row_alignment = _FUSED_CTAS_PER_ROW * _BF16_VEC_SIZE
+    if emit_nvfp4:
+        # The scale-block shuffle needs every lane active in each column chunk.
+        split_row_alignment = _FUSED_CTAS_PER_ROW * _SPLIT_ROW_THREADS_PER_BLOCK * 8
     if n % split_row_alignment != 0:
         raise ValueError(
             f"n must be divisible by {split_row_alignment} for split-row fused launch, got {n}"
         )
-    if multicast_publish and (_dsl_user_op is None or _llvm is None):
-        raise RuntimeError("multicast publish requires cutlass._mlir.dialects.llvm")
+    if (multicast_publish or emit_nvfp4) and (_dsl_user_op is None or _llvm is None):
+        raise RuntimeError(
+            "multicast publish and NVFP4 out-quant require cutlass._mlir.dialects.llvm"
+        )
 
     sym_m = cute.sym_int32()
     fake_buffers, fake_signal_state = _fake_workspace(world_size)
     peer_order = tuple(
         (local_rank + peer_ordinal) % world_size for peer_ordinal in range(world_size)
     )
-
+    norm_weight = make_fake_compact_tensor(
+        cutlass.BFloat16, (n,), assumed_align=_ALIGNMENT_BYTES
+    )
+    operands = [_fake_rows(sym_m, n), _fake_rows(sym_m, n), norm_weight]
+    if emit_nvfp4:
+        operands += [
+            make_fake_compact_tensor(cutlass.Float32, (1,), assumed_align=4),
+            _fake_rows(sym_m, n),
+            make_fake_compact_tensor(
+                cutlass.Int8,
+                (sym_m, n // 2),
+                stride_order=(1, 0),
+                assumed_align=_ALIGNMENT_BYTES,
+            ),
+            make_fake_compact_tensor(
+                cutlass.Int8,
+                (sym_m, n // _SCALE_BLOCK),
+                stride_order=(1, 0),
+                assumed_align=_ALIGNMENT_BYTES,
+            ),
+        ]
+    else:
+        operands.append(_fake_rows(sym_m, n))
+    operands.append(_fake_rows(sym_m, n))
     return cute.compile(
-        _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row,
-        _fake_rows(sym_m, n),
-        _fake_rows(sym_m, n),
-        make_fake_compact_tensor(
-            cutlass.BFloat16, (n,), assumed_align=_ALIGNMENT_BYTES
-        ),
-        _fake_rows(sym_m, n),
-        _fake_rows(sym_m, n),
+        _tp_allreduce_residual_rms_norm_out_quant_nvfp4_oneshot_lamport_split_row
+        if emit_nvfp4
+        else _tp_allreduce_residual_rms_norm_bf16_oneshot_lamport_split_row,
+        *operands,
         fake_buffers,
         fake_signal_state,
         cutlass.Int64(0),
@@ -1296,6 +1547,49 @@ def compile_fused_for_rank(
         peer_order,
         multicast_publish,
         options="--enable-tvm-ffi",
+    )
+
+
+def compile_fused_for_rank(
+    *,
+    local_rank: int,
+    world_size: int,
+    device_id: int,
+    n: int,
+    eps: float,
+    multicast_publish: bool,
+):
+    return _compile_oneshot(
+        local_rank=local_rank,
+        world_size=world_size,
+        device_id=device_id,
+        n=n,
+        eps=eps,
+        multicast_publish=multicast_publish,
+        emit_nvfp4=False,
+    )
+
+
+def compile_fused_out_quant_for_rank(
+    *,
+    local_rank: int,
+    world_size: int,
+    device_id: int,
+    n: int,
+    eps: float,
+    multicast_publish: bool,
+):
+    """One-shot launcher that also writes the NVFP4 quant of its norm output, with
+    operands ``(input, residual, weight, global_scale[1] fp32, norm_out,
+    fp4_out[M, N/2] int8, scale_out[M, N/16] int8, residual_out, ...)``."""
+    return _compile_oneshot(
+        local_rank=local_rank,
+        world_size=world_size,
+        device_id=device_id,
+        n=n,
+        eps=eps,
+        multicast_publish=multicast_publish,
+        emit_nvfp4=True,
     )
 
 

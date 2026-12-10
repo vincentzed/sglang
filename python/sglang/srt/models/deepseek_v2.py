@@ -293,6 +293,8 @@ logger = logging.getLogger(__name__)
 
 # One-time SGLANG_OPT_MOE_QUANT_ONCE engagement log (see _moe_quant_once_enabled).
 _moe_quant_once_logged = False
+# One-time log that a routed input came NVFP4-quantized from the ML4 Lamport all-reduce.
+_lamport_nvfp4_logged = False
 _is_sail = is_sail()
 
 _enable_pcg_dsv2_dual_stream = (
@@ -827,6 +829,8 @@ class DeepseekV2MoE(nn.Module):
         self.layer_id = layer_id
         self.alt_stream = alt_stream
         self.routed_quant_stream = routed_quant_stream
+        # (input, its NVFP4 codes and scales) as the ML4 Lamport all-reduce emitted them.
+        self._lamport_nvfp4: Optional[tuple] = None
         self.is_nextn = is_nextn
         self.is_deepseek_v4 = is_deepseek_v4
         self.is_mistral_large_4 = is_mistral_large_4(config)
@@ -1389,6 +1393,7 @@ class DeepseekV2MoE(nn.Module):
             if use_flashinfer_trtllm_bypass
             else self._maybe_quant_moe_input_once(hidden_states)
         )
+        lamport_nvfp4 = self._take_lamport_nvfp4(hidden_states)
         self.alt_stream.wait_stream(current_stream)
         should_quant_routed_input_mxfp8 = (
             not use_flashinfer_trtllm_bypass
@@ -1398,7 +1403,8 @@ class DeepseekV2MoE(nn.Module):
         if should_quant_routed_input_mxfp8:
             self.routed_quant_stream.wait_stream(current_stream)
         should_quant_routed_input_nvfp4 = (
-            not use_flashinfer_trtllm_bypass
+            lamport_nvfp4 is None
+            and not use_flashinfer_trtllm_bypass
             and pre_quant_input is None
             and self._should_quant_routed_input_nvfp4(hidden_states)
         )
@@ -1462,6 +1468,8 @@ class DeepseekV2MoE(nn.Module):
                 )
                 ready = self.routed_quant_stream.record_event()
             routed_pre_quant_input = Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
+        elif lamport_nvfp4 is not None:
+            routed_pre_quant_input = lamport_nvfp4
         deferred_finalize = (
             has_shared_output
             and not self._shared_expert_tp1
@@ -2312,6 +2320,41 @@ class DeepseekV2MoE(nn.Module):
         if should_use_flashinfer_cutlass_moe_fp4_allgather():
             return False, "flashinfer cutlass fp4 all-gather dispatch"
         return True, "ok"
+
+    def lamport_nvfp4_global_scale(
+        self, hidden_states: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """The global scale when forward_normal_dual_stream would pre-quantize this input
+        to NVFP4; the Lamport all-reduce that produces it then emits the quant instead."""
+        if self._moe_quant_once_enabled() or not self._should_quant_routed_input_nvfp4(
+            hidden_states
+        ):
+            return None
+        return self.experts.w13_input_scale_quant
+
+    def accept_lamport_nvfp4(
+        self, normed: torch.Tensor, x_fp4: torch.Tensor, x_sf: torch.Tensor
+    ) -> None:
+        self._lamport_nvfp4 = (normed, x_fp4, x_sf)
+
+    def _take_lamport_nvfp4(self, hidden_states: torch.Tensor):
+        """The all-reduce's NVFP4 quant, if it quantized exactly this tensor."""
+        pending, self._lamport_nvfp4 = self._lamport_nvfp4, None
+        if pending is None or pending[0] is not hidden_states:
+            return None
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            Nvfp4RoutedInputPreQuant,
+        )
+
+        global _lamport_nvfp4_logged
+        if not _lamport_nvfp4_logged:
+            _lamport_nvfp4_logged = True
+            logger.info(
+                "Routed MoE input NVFP4-quantized by the ML4 Lamport all-reduce "
+                "(layer %d).",
+                self.layer_id,
+            )
+        return Nvfp4RoutedInputPreQuant(pending[1], pending[2], None)
 
     def _should_quant_routed_input_nvfp4(self, hidden_states: torch.Tensor) -> bool:
         return (
