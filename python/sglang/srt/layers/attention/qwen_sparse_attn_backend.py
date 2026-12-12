@@ -1773,8 +1773,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         # HIP keeps the full-row draft extend: its decode kernels take no row map.
         if _is_hip:
             return None
-        if forward_batch.forward_mode.is_idle():
-            return None
         if forward_batch.attn_cp_metadata is not None and is_cp_active(forward_batch):
             return None
         spec_info = forward_batch.spec_info

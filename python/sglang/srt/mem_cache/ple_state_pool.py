@@ -115,7 +115,7 @@ class ShortConvPool:
 
     def reset_slots(self, indices: torch.Tensor) -> None:
         if self.conv_state is not None and indices.numel() > 0:
-            self.conv_state.index_fill_(1, indices.to(torch.long), 0)
+            self.conv_state.index_fill_(1, indices.to(dtype=torch.long), 0)
 
     def copy_slots(self, src_index: torch.Tensor, dst_index: torch.Tensor) -> None:
         if self.conv_state is not None:

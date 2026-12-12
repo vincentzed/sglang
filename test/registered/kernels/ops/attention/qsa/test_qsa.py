@@ -722,6 +722,9 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
             ),
         )
         indexer._forward_impl = MethodType(QSAIndexer._forward_impl, indexer)
+        indexer._project_and_store_keys = MethodType(
+            QSAIndexer._project_and_store_keys, indexer
+        )
         forward_batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             positions=torch.cat(
@@ -875,6 +878,9 @@ def test_qsa_indexer_rejects_shorter_source_than_request_mapping():
     )
     indexer = SimpleNamespace()
     indexer._forward_impl = MethodType(QSAIndexer._forward_impl, indexer)
+    indexer._project_and_store_keys = MethodType(
+        QSAIndexer._project_and_store_keys, indexer
+    )
     batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND, positions=torch.arange(15))
     try:
         QSAIndexer.forward_cuda(
@@ -1125,6 +1131,7 @@ class _DispatchIndexer:
     # forward_cuda (the code under test) delegates to _forward_impl; bind the
     # real implementation so this mock indexer can be dispatched through it.
     _forward_impl = QSAIndexer._forward_impl
+    _project_and_store_keys = QSAIndexer._project_and_store_keys
 
     def __init__(self):
         self.selected = None
@@ -1195,14 +1202,6 @@ class _DispatchMetadata:
     @staticmethod
     def get_seqlens_expanded():
         return torch.tensor([7], dtype=torch.int32)
-
-
-class _ForwardMode:
-    def __init__(self, decode):
-        self.decode = decode
-
-    def is_decode(self):
-        return self.decode
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -1453,7 +1452,7 @@ def test_qsa_forward_cuda_dispatches_prefill_and_decode_mqa():
         indexer,
         inputs,
         positions,
-        SimpleNamespace(forward_mode=_ForwardMode(False)),
+        SimpleNamespace(forward_mode=ForwardMode.EXTEND),
         metadata,
     )
     assert indexer.selected == "prefill"
@@ -1465,7 +1464,7 @@ def test_qsa_forward_cuda_dispatches_prefill_and_decode_mqa():
         indexer,
         inputs,
         positions,
-        SimpleNamespace(forward_mode=_ForwardMode(True)),
+        SimpleNamespace(forward_mode=ForwardMode.DECODE),
         metadata,
     )
     assert indexer.selected == "decode"

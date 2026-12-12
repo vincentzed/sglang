@@ -14,12 +14,13 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer  # noqa: E402
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (  # noqa: E402
     QwenSparseAttnBackend,
 )
 from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
-from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP  # noqa: E402
+from sglang.srt.models import qwen4_exp_mtp  # noqa: E402
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput  # noqa: E402
 
 
@@ -115,7 +116,9 @@ class TestQSADraftExtendOpts(CustomTestCase):
         self.assertEqual(out_cached.shape, (2, 4))
 
     def test_forward_selected_rows_slices_2d_mrope_positions(self):
-        mtp = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
+        mtp = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.__new__(
+            qwen4_exp_mtp.Qwen4ExpForCausalLMMTP
+        )
         seen_positions = []
         mtp._npu_quant_context = lambda: nullcontext()
         mtp._prepare_input_embeds = lambda ids, fb, emb: torch.ones(ids.numel(), 4)
@@ -182,8 +185,6 @@ class TestQSADraftExtendOpts(CustomTestCase):
         self.assertTrue(torch.equal(ngram_a.context, ngram_b.context))
 
     def test_qsa_indexer_forward_xpu_and_npu_accept_selected_rows(self):
-        from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
-
         indexer = QSAIndexer.__new__(QSAIndexer)
         seen = []
         indexer._forward_impl = lambda *args, selected_rows=None, **kwargs: seen.append(
@@ -197,7 +198,9 @@ class TestQSADraftExtendOpts(CustomTestCase):
         self.assertIs(seen[1], sel)
 
     def test_selected_layer_rows_guards_gathered_and_input_scattered(self):
-        mtp = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
+        mtp = qwen4_exp_mtp.Qwen4ExpForCausalLMMTP.__new__(
+            qwen4_exp_mtp.Qwen4ExpForCausalLMMTP
+        )
         mtp.model = SimpleNamespace(start_layer=0, end_layer=1)
         select_idx = torch.tensor([1, 3], dtype=torch.int64)
         backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
@@ -207,54 +210,24 @@ class TestQSADraftExtendOpts(CustomTestCase):
             spec_info=EagleDraftExtendInput(select_index=select_idx),
         )
         parallel = SimpleNamespace(attn_dp_enabled=False)
-        with (
-            patch(
-                "sglang.srt.models.qwen4_exp_mtp.get_parallel", return_value=parallel
-            ),
-            patch(
-                "sglang.srt.models.qwen4_exp_mtp.get_attn_backend", return_value=backend
-            ),
-            patch(
-                "sglang.srt.layers.dp_attention.require_gathered_buffer",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.layers.layer_boundary.layout.input_scattered_configured",
-                return_value=False,
-            ),
+        for gathered, scattered, expected in (
+            (False, False, select_idx),
+            (True, False, None),
+            (False, True, None),
         ):
-            self.assertIs(mtp._selected_layer_rows(batch), select_idx)
-
-        with (
-            patch(
-                "sglang.srt.models.qwen4_exp_mtp.get_parallel", return_value=parallel
-            ),
-            patch(
-                "sglang.srt.layers.dp_attention.require_gathered_buffer",
-                return_value=True,
-            ),
-            patch(
-                "sglang.srt.layers.layer_boundary.layout.input_scattered_configured",
-                return_value=False,
-            ),
-        ):
-            self.assertIsNone(mtp._selected_layer_rows(batch))
-
-        with (
-            patch(
-                "sglang.srt.models.qwen4_exp_mtp.get_parallel", return_value=parallel
-            ),
-            patch(
-                "sglang.srt.layers.dp_attention.require_gathered_buffer",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.layers.layer_boundary.layout.input_scattered_configured",
-                return_value=True,
-            ),
-        ):
-            self.assertIsNone(mtp._selected_layer_rows(batch))
+            with (
+                self.subTest(gathered=gathered, scattered=scattered),
+                patch.object(qwen4_exp_mtp, "get_parallel", return_value=parallel),
+                patch.object(qwen4_exp_mtp, "get_attn_backend", return_value=backend),
+                patch.object(
+                    qwen4_exp_mtp, "require_gathered_buffer", return_value=gathered
+                ),
+                patch.object(
+                    qwen4_exp_mtp, "input_scattered_configured", return_value=scattered
+                ),
+            ):
+                self.assertIs(mtp._selected_layer_rows(batch), expected)
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=3)
+    unittest.main()

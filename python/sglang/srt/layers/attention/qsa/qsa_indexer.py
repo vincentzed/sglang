@@ -37,7 +37,6 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import is_gfx95_supported
@@ -770,14 +769,8 @@ class QSAIndexer(MultiPlatformOp):
         """Project index q/k, store k in pending ring, and compress completed groups."""
         if is_decode_or_spec is None or is_draft_extend is None:
             forward_mode = forward_batch.forward_mode
-            is_target_verify = (
-                isinstance(forward_mode, ForwardMode)
-                and forward_mode.is_target_verify()
-            )
-            is_draft_extend = (
-                isinstance(forward_mode, ForwardMode)
-                and forward_mode.is_draft_extend_v2()
-            )
+            is_target_verify = forward_mode.is_target_verify()
+            is_draft_extend = forward_mode.is_draft_extend_v2()
             is_decode_or_spec = (
                 forward_mode.is_decode() or is_target_verify or is_draft_extend
             )
@@ -849,7 +842,7 @@ class QSAIndexer(MultiPlatformOp):
             # The tilelang decode MQA kernel needs query heads in multiples of 8.
             q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
             if is_gfx95_supported():
-                # Pad to 16-wide MFMA here so the decode wrapper avoids copying Q.
+                # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
                 q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
         layout = indexer_metadata.prefill_tp_layout
         q, token_k, state_stored = self.project_qk(
@@ -896,12 +889,8 @@ class QSAIndexer(MultiPlatformOp):
         Fast paths are gated per platforms inside kernel calls.
         """
         forward_mode = forward_batch.forward_mode
-        is_target_verify = (
-            isinstance(forward_mode, ForwardMode) and forward_mode.is_target_verify()
-        )
-        is_draft_extend = (
-            isinstance(forward_mode, ForwardMode) and forward_mode.is_draft_extend_v2()
-        )
+        is_target_verify = forward_mode.is_target_verify()
+        is_draft_extend = forward_mode.is_draft_extend_v2()
         is_decode_or_spec = (
             forward_mode.is_decode() or is_target_verify or is_draft_extend
         )
@@ -913,8 +902,7 @@ class QSAIndexer(MultiPlatformOp):
                 indexer_metadata,
                 cp_global_rope_positions,
             )
-        q, logical_positions = QSAIndexer._project_and_store_keys(
-            self,
+        q, logical_positions = self._project_and_store_keys(
             hidden_states,
             positions,
             forward_batch,
@@ -1001,21 +989,13 @@ class QSAIndexer(MultiPlatformOp):
         cp_global_rope_positions: torch.Tensor | None = None,
         selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if selected_rows is not None:
-            return self._forward_impl(
-                hidden_states,
-                positions,
-                forward_batch,
-                indexer_metadata,
-                cp_global_rope_positions,
-                selected_rows=selected_rows,
-            )
         return self._forward_impl(
             hidden_states,
             positions,
             forward_batch,
             indexer_metadata,
             cp_global_rope_positions,
+            selected_rows=selected_rows,
         )
 
     def forward_xpu(

@@ -12,6 +12,8 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.dp_attention import require_gathered_buffer
+from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import (
     LogitsMetadata,
@@ -236,11 +238,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         return logits_output
 
     def _selected_layer_rows(self, forward_batch: ForwardBatch):
-        from sglang.srt.layers.dp_attention import require_gathered_buffer
-        from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
-
         if (
-            forward_batch.forward_mode.is_idle()
+            not forward_batch.forward_mode.is_draft_extend_v2()
             or self.model.end_layer - self.model.start_layer != 1
             or forward_batch.attn_cp_metadata is not None
             or get_parallel().attn_dp_enabled
