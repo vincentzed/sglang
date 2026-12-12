@@ -562,7 +562,7 @@ class HybridCacheController(BaseHiCacheController):
                 storage_backend == "fast_file"
                 and entry.host_pool.layout == "layer_first"
             ):
-                raise entry.host_pool._storage_pages_unsupported()
+                raise entry.host_pool.flat_storage_error()
         enable_pp_ticket = (
             self.host_memory_mode == "buffer_only"
             and self.pp_group is not None

@@ -45,7 +45,9 @@ def _rows(pages, page_size, device):
     ).to(device)
 
 
-def _make_pools(page_size, head_num, layout, io_backend):
+@pytest.fixture
+def pools(geometry, layout, io_backend):
+    page_size, head_num = geometry
     pool = MHATokenToKVPool(
         size=(DEVICE_PAGES - 1) * page_size,
         page_size=page_size,
@@ -72,7 +74,11 @@ def _make_pools(page_size, head_num, layout, io_backend):
         write_back_staging=pool.hicache_write_back_staging,
         io_backend=io_backend,
     )
-    return pool, host
+    try:
+        yield pool, host
+    finally:
+        torch.cuda.synchronize()
+        host.destroy()
 
 
 def _fill_random(buffers):
@@ -162,60 +168,56 @@ def _check_device(buffers, before, page_size):
     ],
 )
 def test_fp4_pages_restore_into_other_slots(
-    geometry, layout, io_backend, scale_jit, scale_staged
+    pools, layout, io_backend, scale_jit, scale_staged
 ):
-    page_size, head_num = geometry
-    pool, host = _make_pools(page_size, head_num, layout, io_backend)
-    try:
-        # Pin the scale copy each case names; the payload stages on page_first.
-        assert host.can_use_scale_jit == scale_jit
-        assert host.scale_can_use_write_back_jit == scale_staged
-        assert host.can_use_write_back_jit == (layout == "page_first")
+    pool, host = pools
+    page_size = host.page_size
+    # Pin the scale copy each case names; the payload stages on page_first.
+    assert host.can_use_scale_jit == scale_jit
+    assert host.scale_can_use_write_back_jit == scale_staged
+    assert host.can_use_write_back_jit == (layout == "page_first")
 
-        buffers = {
-            "k": pool.k_buffer,
-            "v": pool.v_buffer,
-            "k_scale": pool.k_scale_buffer,
-            "v_scale": pool.v_scale_buffer,
-        }
-        before = _fill_random(buffers)
-        host_before = {
-            name: pages.clone() for name, pages in _host_scale_pages(host).items()
-        }
-        engine = L2TransferEngine(io_backend)
-        for evicted, host_pages, _ in BATCHES:
-            engine.submit_device_to_host(
-                _transfers(
-                    host=host,
-                    pool=pool,
-                    io_backend=io_backend,
-                    host_pages=host_pages,
-                    device_pages=evicted,
-                    write_back=True,
-                )
-            ).finish_event.synchronize()
-        _check_host_scales(host, before, host_before)
+    buffers = {
+        "k": pool.k_buffer,
+        "v": pool.v_buffer,
+        "k_scale": pool.k_scale_buffer,
+        "v_scale": pool.v_scale_buffer,
+    }
+    before = _fill_random(buffers)
+    host_before = {
+        name: pages.clone() for name, pages in _host_scale_pages(host).items()
+    }
+    engine = L2TransferEngine(io_backend)
+    for evicted, host_pages, _ in BATCHES:
+        engine.submit_device_to_host(
+            _transfers(
+                host=host,
+                pool=pool,
+                io_backend=io_backend,
+                host_pages=host_pages,
+                device_pages=evicted,
+                write_back=True,
+            )
+        ).finish_event.synchronize()
+    _check_host_scales(host, before, host_before)
 
-        for layers in buffers.values():
-            for buf in layers:
-                buf.zero_()
-        for _, host_pages, restored in BATCHES:
-            engine.submit_host_to_device(
-                _transfers(
-                    host=host,
-                    pool=pool,
-                    io_backend=io_backend,
-                    host_pages=host_pages,
-                    device_pages=restored,
-                    write_back=False,
-                ),
-                transfer_layer_id_max=LAYER_NUM,
-            ).finish_event.synchronize()
-        _check_device(buffers, before, page_size)
-    finally:
-        torch.cuda.synchronize()
-        host.destroy()
+    for layers in buffers.values():
+        for buf in layers:
+            buf.zero_()
+    for _, host_pages, restored in BATCHES:
+        engine.submit_host_to_device(
+            _transfers(
+                host=host,
+                pool=pool,
+                io_backend=io_backend,
+                host_pages=host_pages,
+                device_pages=restored,
+                write_back=False,
+            ),
+            transfer_layer_id_max=LAYER_NUM,
+        ).finish_event.synchronize()
+    _check_device(buffers, before, page_size)
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+    sys.exit(pytest.main([__file__]))

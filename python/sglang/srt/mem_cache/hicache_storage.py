@@ -1137,7 +1137,6 @@ class HiCacheFile(HiCacheStorage):
                 )
 
     def _supports_multi_buffer_host_pool(self, host_pool: HostKVCache) -> bool:
-        del host_pool
         return False
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
@@ -1146,7 +1145,7 @@ class HiCacheFile(HiCacheStorage):
         if isinstance(
             mem_pool_host, MHATokenToKVPoolFP4Host
         ) and not self._supports_multi_buffer_host_pool(mem_pool_host):
-            raise mem_pool_host._storage_pages_unsupported()
+            raise mem_pool_host.flat_storage_error()
         if self._unified_pool_plans is not None:
             self._validate_pool_page_bytes(
                 PoolName.KV, mem_pool_host.get_dummy_flat_data_page()
@@ -1163,7 +1162,7 @@ class HiCacheFile(HiCacheStorage):
         if isinstance(
             host_pool, MHATokenToKVPoolFP4Host
         ) and not self._supports_multi_buffer_host_pool(host_pool):
-            raise host_pool._storage_pages_unsupported()
+            raise host_pool.flat_storage_error()
         if self._unified_pool_plans is not None:
             self._validate_pool_page_bytes(
                 host_pool_name, host_pool.get_dummy_flat_data_page()

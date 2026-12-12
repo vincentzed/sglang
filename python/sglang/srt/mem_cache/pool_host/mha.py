@@ -227,21 +227,18 @@ class MHATokenToKVPoolHost(HostKVCache):
             )
         infos = (buffer_info, *draft_buffer_infos)
         for info in infos:
-            if info.scales is not None and (
-                info.scales.layout
-                not in (
+            if info.scales is not None:
+                scale_layout = info.scales.layout
+                if scale_layout not in (
                     KVScaleLayout.MXFP8_INTERLEAVED,
                     KVScaleLayout.MXFP8_MODELSLIM_K_DYNAMIC_V_PER_CHANNEL,
-                )
-                and not (
-                    info.scales.layout == KVScaleLayout.TOKEN
-                    and self._accepts_token_scales
-                )
-            ):
-                raise ValueError(
-                    f"{pool_label}: MHA host transfers do not support "
-                    f"KV scale layout {info.scales.layout.value!r}."
-                )
+                ) and not (
+                    scale_layout == KVScaleLayout.TOKEN and self._accepts_token_scales
+                ):
+                    raise ValueError(
+                        f"{pool_label}: MHA host transfers do not support "
+                        f"KV scale layout {scale_layout.value!r}."
+                    )
             info.validate()
             # HND moves whole pages (see _transfer_rows); page_head and
             # page_unified split host pages by head, HiSparse moves single tokens.

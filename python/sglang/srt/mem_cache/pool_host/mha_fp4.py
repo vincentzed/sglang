@@ -11,15 +11,9 @@ from sglang.kernels.ops.kvcache.hicache import (
     TMA_STAGE_BYTES,
     can_use_hicache_jit_kernel,
     can_use_write_back_jit_kernel,
-)
-from sglang.kernels.ops.kvcache.hicache import (
-    transfer_hicache_all_layer_mla as jit_transfer_hicache_all_layer_mla,
-)
-from sglang.kernels.ops.kvcache.hicache import (
-    transfer_hicache_all_layer_mla_staged_lf_pf as jit_transfer_hicache_all_layer_mla_staged_lf_pf,
-)
-from sglang.kernels.ops.kvcache.hicache import (
-    transfer_hicache_one_layer_mla as jit_transfer_hicache_one_layer_mla,
+    transfer_hicache_all_layer_mla,
+    transfer_hicache_all_layer_mla_staged_lf_pf,
+    transfer_hicache_one_layer_mla,
 )
 from sglang.srt.mem_cache.device_pool_info import KVScaleLayout, MHABufferInfo
 from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
@@ -47,6 +41,7 @@ if _is_cuda or _is_hip:
     )
 elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
+        MLA_KVCACHEIO_OPS,
         transfer_kv_all_layer_direct_lf_pf,
         transfer_kv_all_layer_mla,
         transfer_kv_all_layer_mla_lf_pf,
@@ -127,7 +122,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                 f"to equal device page_size ({buffer_info.page_size})."
             )
         if _is_xpu:
-            # The packed K/V payload moves through the base pool's transfers.
+            # super().__init__ checks the scale ops, so check packed K/V here.
             require_kvcacheio_ops(
                 pool=type(self).__name__,
                 layout=layout,
@@ -326,25 +321,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             )
 
     if _is_xpu:
-        _kvcacheio_ops = {
-            "kernel": {
-                "layer_first": (
-                    "transfer_kv_per_layer_mla",
-                    "transfer_kv_all_layer_mla",
-                ),
-                "page_first": (
-                    "transfer_kv_per_layer_mla_pf_lf",
-                    "transfer_kv_all_layer_mla_lf_pf",
-                ),
-            },
-            "direct": {
-                "layer_first": ("transfer_kv_direct",),
-                "page_first_direct": (
-                    "transfer_kv_per_layer_direct_pf_lf",
-                    "transfer_kv_all_layer_direct_lf_pf",
-                ),
-            },
-        }
+        _kvcacheio_ops = MLA_KVCACHEIO_OPS
 
     def _scale_page_ids(
         self, host_indices: torch.Tensor, device_indices: torch.Tensor
@@ -400,7 +377,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                             self.v_scale_host,
                         ),
                     ):
-                        jit_transfer_hicache_all_layer_mla_staged_lf_pf(
+                        transfer_hicache_all_layer_mla_staged_lf_pf(
                             ptr_src=ptr_src,
                             src_indices=device_pages,
                             dst_indices=host_pages_cpu,
@@ -450,7 +427,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                             self.v_sf_page_bytes,
                         ),
                     ):
-                        jit_transfer_hicache_all_layer_mla(
+                        transfer_hicache_all_layer_mla(
                             ptr_dst=dst_ptrs,
                             indices_dst=host_pages_dev,
                             ptr_src=src_ptrs,
@@ -538,19 +515,18 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             or host_indices.numel() == 0
         ):
             return
-        host_layer_id = layer_id
         host_pages, device_pages = self._scale_page_ids(host_indices, device_indices)
         specs = (
             (
                 self.k_scale_device_rows[layer_id],
                 self.k_scale_host,
-                self.k_scale_host_layers[host_layer_id],
+                self.k_scale_host_layers[layer_id],
                 self.k_sf_page_bytes,
             ),
             (
                 self.v_scale_device_rows[layer_id],
                 self.v_scale_host,
-                self.v_scale_host_layers[host_layer_id],
+                self.v_scale_host_layers[layer_id],
                 self.v_sf_page_bytes,
             ),
         )
@@ -560,7 +536,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             )
             for dst_rows, src_host, src_layer, sf_bytes in specs:
                 if self.can_use_scale_jit:
-                    jit_transfer_hicache_one_layer_mla(
+                    transfer_hicache_one_layer_mla(
                         cache_dst=dst_rows,
                         indices_dst=device_pages_dev,
                         cache_src=src_layer,
@@ -573,7 +549,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                         dst=dst_rows,
                         src_indices=host_pages_dev,
                         dst_indices=device_pages_dev,
-                        layer_id=host_layer_id,
+                        layer_id=layer_id,
                         item_size=sf_bytes,
                         src_layout_dim=self.layer_num * sf_bytes,
                     )
@@ -597,7 +573,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
                         dst_ptrs=[dst_rows],
                         src_indices=host_pages,
                         dst_indices=device_pages,
-                        layer_id=host_layer_id,
+                        layer_id=layer_id,
                         page_size=1,
                     )
                 elif self.layout == "layer_first":
@@ -645,7 +621,7 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
             and v_stride % page_size_bytes == 0
         )
 
-    def _storage_pages_unsupported(self) -> NotImplementedError:
+    def flat_storage_error(self) -> NotImplementedError:
         return NotImplementedError(
             "FP4 KV host pool does not expose flat storage (L3) pages: a page's "
             "block scales live outside kv_buffer, so it is stored as a "
@@ -653,13 +629,13 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
         )
 
     def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
-        raise self._storage_pages_unsupported()
+        raise self.flat_storage_error()
 
     def get_dummy_flat_data_page(self) -> torch.Tensor:
-        raise self._storage_pages_unsupported()
+        raise self.flat_storage_error()
 
     def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
-        raise self._storage_pages_unsupported()
+        raise self.flat_storage_error()
 
     def get_hybrid_pool_buffer(self):
         if self.k_scale_host is None:
@@ -710,4 +686,4 @@ class MHATokenToKVPoolFP4Host(MHATokenToKVPoolHost):
     def get_split_heads_page_buffer_meta(
         self, indices: torch.Tensor, split_factor: int
     ):
-        raise self._storage_pages_unsupported()
+        raise self.flat_storage_error()
