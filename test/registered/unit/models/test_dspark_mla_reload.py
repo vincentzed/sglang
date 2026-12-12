@@ -32,10 +32,10 @@ class TestMistralDSparkReload(CustomTestCase):
         draft.load_weights(checkpoint)
         _attach_target_modules(draft)
 
-        reloaded = [("fc.weight", torch.randn(4, 4))]
-        draft.load_weights(reloaded)
+        new_weight = torch.randn(4, 4)
+        draft.load_weights([("fc.weight", new_weight)])
 
-        self.assertTrue(torch.equal(draft.fc.weight, reloaded[0][1]))
+        self.assertTrue(torch.equal(draft.fc.weight, new_weight))
 
     def test_a_missing_draft_weight_still_raises(self):
         draft = _draft()
