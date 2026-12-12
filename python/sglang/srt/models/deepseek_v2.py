@@ -37,9 +37,6 @@ from typing import (
 
 import torch
 import torch.nn.functional as F
-from torch import nn
-from transformers import PretrainedConfig
-
 from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_clamp,
     silu_and_mul_contig_post_quant,
@@ -246,6 +243,8 @@ from sglang.srt.utils.aiter import (
     use_aiter_gfx95,
 )
 from sglang.srt.utils.custom_op import register_custom_op
+from torch import nn
+from transformers import PretrainedConfig
 
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
@@ -1693,7 +1692,8 @@ class DeepseekV2MoE(nn.Module):
             and self._can_overlap_deferred_shared(hidden_states)
         )
         if overlap_deferred_shared:
-            self._fork_alt_stream(hidden_states, pre_quant_input)
+            capturing = torch.cuda.is_current_stream_capturing()
+            self._fork_alt_stream(hidden_states, pre_quant_input, capturing=capturing)
 
         if pre_quant_input is not None:
             final_hidden_states = self.experts(
@@ -1717,7 +1717,10 @@ class DeepseekV2MoE(nn.Module):
 
         if overlap_deferred_shared:
             shared_output = self._forward_shared_experts_on_alt_stream(
-                hidden_states, gemm_output_zero_allocator, pre_quant_input
+                hidden_states,
+                gemm_output_zero_allocator,
+                pre_quant_input,
+                capturing=capturing,
             )
         elif (
             defer_shared
@@ -1764,9 +1767,11 @@ class DeepseekV2MoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         pre_quant_input: Optional[tuple[torch.Tensor, ...]],
+        *,
+        capturing: bool,
     ) -> None:
         self.alt_stream.wait_stream(torch.cuda.current_stream())
-        if not torch.cuda.is_current_stream_capturing():
+        if not capturing:
             hidden_states.record_stream(self.alt_stream)
             if pre_quant_input is not None:
                 for t in pre_quant_input:
@@ -1777,6 +1782,8 @@ class DeepseekV2MoE(nn.Module):
         hidden_states: torch.Tensor,
         gemm_output_zero_allocator: BumpAllocator,
         pre_quant_input: Optional[tuple[torch.Tensor, ...]],
+        *,
+        capturing: bool,
     ) -> Optional[torch.Tensor]:
         current_stream = torch.cuda.current_stream()
         with torch.cuda.stream(self.alt_stream):
@@ -1785,7 +1792,7 @@ class DeepseekV2MoE(nn.Module):
                 gemm_output_zero_allocator,
                 pre_quant_input=pre_quant_input,
             )
-        if shared_output is not None and not torch.cuda.is_current_stream_capturing():
+        if shared_output is not None and not capturing:
             shared_output.record_stream(current_stream)
         current_stream.wait_stream(self.alt_stream)
         return shared_output
@@ -2452,6 +2459,7 @@ class DeepseekV2AttentionMLA(
         attn_type: AttentionType = AttentionType.DECODER,
         sliding_window_size: int = -1,
         is_nope_layer: bool = False,
+        enable_flashindexer: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -2565,6 +2573,9 @@ class DeepseekV2AttentionMLA(
                 )
                 if indexer_cls is IndexerKPool:
                     indexer_kwargs["skip_rope"] = skip_rope
+                # Only when set: IndexerKPool takes no gate and so raises instead of dropping it.
+                if enable_flashindexer:
+                    indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
 
         self.kv_b_proj = ColumnParallelLinear(

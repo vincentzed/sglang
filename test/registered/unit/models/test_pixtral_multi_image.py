@@ -31,6 +31,12 @@ IMAGE_SIZES = [(24, 40), (36, 20), (16, 16)]
 BACKENDS = [
     "triton_attn",
     pytest.param(
+        "flashinfer_cudnn",
+        marks=pytest.mark.skipif(
+            torch.version.cuda is None, reason="cuDNN requires CUDA"
+        ),
+    ),
+    pytest.param(
         "fa3",
         marks=pytest.mark.skipif(
             torch.cuda.get_device_capability()[0] != 9, reason="FA3 requires sm_90"
@@ -65,12 +71,13 @@ def _randomize(model):
 @pytest.fixture
 def tower(request):
     _publish_backend(request, request.param)
+    head_dim = 128 if request.param == "flashinfer_cudnn" else 16
     config = PixtralVisionConfig(
-        hidden_size=64,
+        hidden_size=4 * head_dim,
         intermediate_size=128,
         num_hidden_layers=2,
         num_attention_heads=4,
-        head_dim=16,
+        head_dim=head_dim,
         patch_size=PATCH,
         image_size=64,
     )
@@ -80,9 +87,9 @@ def tower(request):
     return _randomize(model)
 
 
-def _native_args():
+def _native_args(head_dim=16):
     return pixtral.VisionEncoderArgs(
-        hidden_size=64,
+        hidden_size=4 * head_dim,
         num_channels=3,
         image_size=64,
         patch_size=PATCH,
@@ -99,8 +106,9 @@ def native_tower(request):
     """The mistral-native VisionTransformer that Mistral Large 4 uses."""
     _publish_backend(request, request.param)
     torch.manual_seed(0)
+    head_dim = 128 if request.param == "flashinfer_cudnn" else 16
     with torch.device("cuda"):
-        model = pixtral.VisionTransformer(_native_args())
+        model = pixtral.VisionTransformer(_native_args(head_dim))
     return _randomize(model)
 
 
@@ -196,6 +204,7 @@ def test_native_tower_rejects_an_image_past_its_rope_table(native_tower):
         native_tower([torch.randn(1, 3, 32, 72, device="cuda")])
 
 
+@pytest.mark.skipif(torch.version.cuda is None, reason="Fused RoPE requires CUDA")
 def test_fallback_rope_matches_the_fused_kernel():
     """Without the in-place kernel (fp32 model, ROCm, torch.compile), RoPE runs from
     complex frequencies prepared once per forward and must match the fused result."""
@@ -257,6 +266,8 @@ def test_native_tower_keeps_sdpa_for_an_fp32_model(request, monkeypatch):
     TF32, so an fp32 model's native tower keeps a Triton default (A100) only when TF32
     matmuls are allowed, and picks SDPA otherwise."""
     _publish_backend(request, None)
+    # The first table pins a CUDA platform; the ROCm cases below set their own.
+    monkeypatch.setattr(pixtral, "_is_hip", False)
     prev_dtype = torch.get_default_dtype()
     prev_precision = torch.get_float32_matmul_precision()
     for default, dtype, precision, want_sdpa in (

@@ -4,15 +4,13 @@ from typing import Optional
 
 import regex as re
 import torch
-from torch import nn
-from transformers import PretrainedConfig
-
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
     is_fp8_indexer_supported,
 )
 from sglang.kernels.ops.attention.ssmax import ssmax_scale_q
 from sglang.srt.configs.model_config import dsa_kv_source_layers
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_indexer import SampledPrefillTopk
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from sglang.srt.layers.moe import get_moe_runner_backend
@@ -44,6 +42,8 @@ from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_gfx95_supported
+from torch import nn
+from transformers import PretrainedConfig
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
@@ -143,13 +143,14 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             if (
                 not envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.is_set()
                 and envs.SGLANG_DSA_FUSE_TOPK.get()
+                and self.indexer._INDEX_K_DTYPE == "fp8"
                 and is_fp8_indexer_supported()
                 and self.indexer.n_heads in (32, 64)
                 and self.indexer.index_topk in (512, 1024, 2048)
                 and self.indexer.num_init_tokens == 0
                 and self.indexer.num_local_tokens == 0
             ):
-                self.indexer.use_prefill_lite_topk = True
+                self.indexer.sampled_prefill_topk = SampledPrefillTopk.LITE_TOPK
 
     def _build_nope_projections(
         self, *, quant_config: Optional[QuantizationConfig], prefix: str
@@ -459,8 +460,7 @@ class MistralLarge4Model(DeepseekV2Model):
             if not isinstance(mlp, DeepseekV2MoE):
                 continue
             mlp.routed_quant_stream = routed_quant_stream
-            # Picked, not measured: the default caps tiny_gemm at 16 rows; ML4's 128x6144
-            # router keeps it up to 64 (decode and verify batches).
+            # On B300, tiny_gemm beats linear_bf16_fp32 through 64 rows for this 128x6144 router.
             if is_sm100 and mlp.gate.tiny_router_gemm_max_tokens > 0:
                 mlp.gate.tiny_router_gemm_max_tokens = 64
 
