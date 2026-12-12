@@ -4,6 +4,9 @@ from typing import Optional
 
 import regex as re
 import torch
+from torch import nn
+from transformers import PretrainedConfig
+
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
     is_fp8_indexer_supported,
 )
@@ -42,8 +45,6 @@ from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_gfx95_supported
-from torch import nn
-from transformers import PretrainedConfig
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
