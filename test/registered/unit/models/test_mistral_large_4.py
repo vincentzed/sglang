@@ -1122,11 +1122,16 @@ class TestMistralLarge4IndexerSSMax(CustomTestCase):
         model = _post_load_model(attn)
 
         weight_utils_mod.initialize_dummy_weights(model)
-        model.post_load_weights()
-
-        indexer.ssmax_scaling_b.data[5] = -1.0
-        with self.assertRaisesRegex(ValueError, "requires a positive factor"):
+        parallel = SimpleNamespace(attn_tp_group=None)
+        with (
+            patch.object(ml4_mod, "get_parallel", return_value=parallel),
+            patch(_LAMPORT_WARMUP),
+        ):
             model.post_load_weights()
+
+            indexer.ssmax_scaling_b.data[5] = -1.0
+            with self.assertRaisesRegex(ValueError, "requires a positive factor"):
+                model.post_load_weights()
 
     def test_head_gate_ssmax_reads_the_forward_log1p_cache(self):
         """The indexer's head-gate SSMax reads the log1p(positions) the model caches per
