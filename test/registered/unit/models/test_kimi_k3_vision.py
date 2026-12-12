@@ -113,26 +113,20 @@ def test_flashinfer_cudnn_metadata_uses_bucketed_element_indptrs():
 
 
 @pytest.mark.parametrize(
-    (
-        "device_type",
-        "capability",
-        "is_hip",
-        "max_seqlen",
-        "total_tokens",
-        "fa4_available",
-        "expected",
-    ),
+    "device_type, capability, is_hip, max_seqlen, total_tokens, fa4_available, dtype, expected",
     [
-        ("cuda", (10, 0), False, 256, 1024, True, "fa4"),
-        ("cuda", (10, 7), False, 256, 1024, True, "fa4"),
-        ("cuda", (10, 0), False, 256, 1024, False, "sdpa"),
-        ("cuda", (10, 0), False, 16384, 16384, True, "sdpa"),
-        ("cuda", (10, 7), False, 256, 256, True, "sdpa"),
-        ("cuda", (10, 3), False, 256, 256, True, "triton_attn"),
-        ("cuda", (10, 3), False, 2048, 2048, True, "fa4"),
-        ("cuda", (10, 3), True, 2048, 2048, True, "sdpa"),
-        ("cuda", (9, 0), False, 2048, 2048, True, "sdpa"),
-        ("cpu", (10, 0), False, 2048, 2048, True, "sdpa"),
+        ("cuda", (10, 0), False, 256, 1024, True, torch.bfloat16, "fa4"),
+        ("cuda", (10, 7), False, 256, 1024, True, torch.bfloat16, "fa4"),
+        ("cuda", (10, 0), False, 256, 1024, False, torch.bfloat16, "sdpa"),
+        ("cuda", (10, 0), False, 16384, 16384, True, torch.bfloat16, "sdpa"),
+        ("cuda", (10, 7), False, 256, 256, True, torch.bfloat16, "sdpa"),
+        ("cuda", (10, 3), False, 256, 256, True, torch.bfloat16, "triton_attn"),
+        ("cuda", (10, 3), False, 2048, 2048, True, torch.bfloat16, "fa4"),
+        ("cuda", (10, 3), True, 2048, 2048, True, torch.bfloat16, "sdpa"),
+        ("cuda", (9, 0), False, 2048, 2048, True, torch.bfloat16, "sdpa"),
+        ("cpu", (10, 0), False, 2048, 2048, True, torch.bfloat16, "sdpa"),
+        ("cuda", (10, 0), False, 2048, 8192, True, torch.float32, "sdpa"),
+        ("cuda", (10, 3), False, 2048, 8192, True, torch.float32, "sdpa"),
     ],
 )
 def test_resolve_mm_attention_backend_sm10x(
@@ -143,9 +137,9 @@ def test_resolve_mm_attention_backend_sm10x(
     max_seqlen,
     total_tokens,
     fa4_available,
+    dtype,
     expected,
 ):
-    """SM100/SM107 take FA4 only for several images, SM103 keeps its small-workload Triton, HIP/CPU/others SDPA."""
     monkeypatch.setattr(kimi_k3_vl, "_is_hip", is_hip)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: capability)
     actual = _resolve_mm_attention_backend(
@@ -153,26 +147,10 @@ def test_resolve_mm_attention_backend_sm10x(
         max_seqlen=max_seqlen,
         total_tokens=total_tokens,
         device=torch.device(device_type),
-        dtype=torch.bfloat16,
+        dtype=dtype,
         fa4_available=fa4_available,
     )
     assert actual == expected
-
-
-@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
-def test_fp32_vision_tower_stays_on_sdpa(monkeypatch, capability):
-    """An fp32 tower (--dtype float32) must not select FA4, which asserts fp16/bf16."""
-    monkeypatch.setattr(kimi_k3_vl, "_is_hip", False)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: capability)
-    actual = _resolve_mm_attention_backend(
-        "auto",
-        max_seqlen=2048,
-        total_tokens=8192,
-        device=torch.device("cuda"),
-        dtype=torch.float32,
-        fa4_available=True,
-    )
-    assert actual == "sdpa"
 
 
 if __name__ == "__main__":
