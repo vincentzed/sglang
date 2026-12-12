@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, 
 
 import torch
 from einops import rearrange
+from torch import nn
+
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.attention.dsa.flashindexer_select_heads import (
     flashindexer_select_heads_fused,
@@ -113,7 +115,6 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter, use_aiter_gfx95
 from sglang.srt.utils.custom_op import register_custom_op
-from torch import nn
 
 logger = logging.getLogger(__name__)
 _FUSED_FP8_WRITER_LOGGED = False

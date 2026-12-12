@@ -37,6 +37,9 @@ from typing import (
 
 import torch
 import torch.nn.functional as F
+from torch import nn
+from transformers import PretrainedConfig
+
 from sglang.kernels.ops.activation.silu_and_mul_clamp import (
     silu_and_mul_clamp,
     silu_and_mul_contig_post_quant,
@@ -243,8 +246,6 @@ from sglang.srt.utils.aiter import (
     use_aiter_gfx95,
 )
 from sglang.srt.utils.custom_op import register_custom_op
-from torch import nn
-from transformers import PretrainedConfig
 
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
