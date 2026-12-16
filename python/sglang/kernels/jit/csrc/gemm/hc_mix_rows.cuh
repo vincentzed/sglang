@@ -25,10 +25,10 @@ namespace sglang {
 namespace hc_mix_rows {
 
 constexpr int kMaxRows = 128;
-constexpr int kThreads = 128;  // four warps
-constexpr int kKSlice = 256;   // down: HC * H columns per CTA
-constexpr int kNTile = 64;     // down: lowrank columns per CTA
-constexpr int kJTile = 16;     // up: output columns per CTA (x HC branches = 64 Wu rows)
+constexpr int kThreads = 128;           // four warps
+constexpr int kKSlice = 256;            // down: HC * H columns per CTA
+constexpr int kNTile = 64;              // down: lowrank columns per CTA
+constexpr int kJTile = 16;              // up: output columns per CTA (x HC branches = 64 Wu rows)
 constexpr int kRowBytes = kKSlice * 2;  // one swizzled BF16 smem row: 32 chunks of 16 B
 
 // 16 B chunk `c` of row `r` lives at chunk c ^ (r % 8): conflict-free ldmatrix over 8 rows.
@@ -153,8 +153,8 @@ __global__ __launch_bounds__(kThreads) void up_kernel(const Params __grid_consta
   static_assert(kHc == 4, "one warp per branch");
   constexpr int kTileRows = kHc * kJTile;  // Wu rows of this CTA: branch-major
   extern __shared__ __align__(128) uint8_t smem[];
-  uint8_t* sH = smem;                           // [kMaxRows][kLowrank], reused for the products
-  uint8_t* sW = sH + kMaxRows * kRowBytes;      // [kTileRows][kLowrank]
+  uint8_t* sH = smem;                                                  // [kMaxRows][kLowrank], reused for the products
+  uint8_t* sW = sH + kMaxRows * kRowBytes;                             // [kTileRows][kLowrank]
   bf16_t* sX = reinterpret_cast<bf16_t*>(sW + kTileRows * kRowBytes);  // [kMaxRows][kTileRows]
   const int j0 = blockIdx.x * kJTile;
   const int rows = p.rows, rows_pad = (rows + 15) / 16 * 16;
@@ -225,9 +225,8 @@ struct HcMixRows {
   static constexpr int64_t kWidth = kHc * kHidden;
   static constexpr int64_t kSplits = kWidth / hc_mix_rows::kKSlice;
   static constexpr uint32_t kDownSmem = (hc_mix_rows::kMaxRows + hc_mix_rows::kNTile) * hc_mix_rows::kRowBytes;
-  static constexpr uint32_t kUpSmem =
-      (hc_mix_rows::kMaxRows + kHc * hc_mix_rows::kJTile) * hc_mix_rows::kRowBytes +
-      hc_mix_rows::kMaxRows * kHc * hc_mix_rows::kJTile * 2;
+  static constexpr uint32_t kUpSmem = (hc_mix_rows::kMaxRows + kHc * hc_mix_rows::kJTile) * hc_mix_rows::kRowBytes +
+                                      hc_mix_rows::kMaxRows * kHc * hc_mix_rows::kJTile * 2;
   using Tensor = tvm::ffi::TensorView;
 
   static void run(Tensor x, Tensor w_down, Tensor w_up, Tensor partial, Tensor h, Tensor out) {

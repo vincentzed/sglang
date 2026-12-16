@@ -38,8 +38,12 @@ def _reference_mix(x, w_down, w_up, rounded: bool):
 def _make_inputs(num_tokens: int):
     torch.manual_seed(0)
     x = torch.randn(num_tokens, HC_COUNT * HIDDEN_SIZE, device="cuda").bfloat16()
-    w_down = (torch.randn(LOWRANK, HC_COUNT * HIDDEN_SIZE, device="cuda") * 0.02).bfloat16()
-    w_up = (torch.randn(HC_COUNT * HIDDEN_SIZE, LOWRANK, device="cuda") * 0.02).bfloat16()
+    w_down = (
+        torch.randn(LOWRANK, HC_COUNT * HIDDEN_SIZE, device="cuda") * 0.02
+    ).bfloat16()
+    w_up = (
+        torch.randn(HC_COUNT * HIDDEN_SIZE, LOWRANK, device="cuda") * 0.02
+    ).bfloat16()
     return x, w_down, w_up
 
 
@@ -66,7 +70,9 @@ def test_hc_mix_rows_no_less_accurate_than_cublas_chain():
     ref = _reference_mix(x, w_down, w_up, rounded=False)
     t = F.silu(F.linear(x, w_down) / HC_COUNT)
     u = torch.sigmoid(F.linear(t, w_up)).float().unflatten(-1, (HC_COUNT, HIDDEN_SIZE))
-    chain = (u * x.float().unflatten(-1, (HC_COUNT, HIDDEN_SIZE))).mean(dim=-2).bfloat16()
+    chain = (
+        (u * x.float().unflatten(-1, (HC_COUNT, HIDDEN_SIZE))).mean(dim=-2).bfloat16()
+    )
     new = hc_mix_rows(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE)
     new_err = (new.double() - ref).abs().mean()
     chain_err = (chain.double() - ref).abs().mean()

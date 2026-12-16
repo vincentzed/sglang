@@ -12,7 +12,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -34,7 +39,10 @@ def _jit_module(hc_count: int, hidden_size: int, lowrank: int) -> Module:
 
 
 def hc_mix_rows_supported(
-    hyper_input_normed: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor, hc_count: int
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    hc_count: int,
 ) -> bool:
     rows, width = hyper_input_normed.shape if hyper_input_normed.dim() == 2 else (0, 0)
     return (
@@ -61,7 +69,9 @@ def _workspace(width: int, lowrank: int, device: torch.device):
     if ws is None:
         splits = width // _K_SLICE
         ws = (
-            torch.empty(splits * MAX_ROWS * lowrank, dtype=torch.float32, device=device),
+            torch.empty(
+                splits * MAX_ROWS * lowrank, dtype=torch.float32, device=device
+            ),
             torch.empty(MAX_ROWS * lowrank, dtype=torch.bfloat16, device=device),
         )
         _workspace_cache[key] = ws
@@ -78,8 +88,12 @@ def hc_mix_rows(
     rows, width = hyper_input_normed.shape
     lowrank = w_down.shape[0]
     out = torch.empty(
-        (rows, hidden_size), dtype=hyper_input_normed.dtype, device=hyper_input_normed.device
+        (rows, hidden_size),
+        dtype=hyper_input_normed.dtype,
+        device=hyper_input_normed.device,
     )
     partial, h = _workspace(width, lowrank, hyper_input_normed.device)
-    _jit_module(hc_count, hidden_size, lowrank).run(hyper_input_normed, w_down, w_up, partial, h, out)
+    _jit_module(hc_count, hidden_size, lowrank).run(
+        hyper_input_normed, w_down, w_up, partial, h, out
+    )
     return out
