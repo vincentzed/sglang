@@ -18,11 +18,12 @@ namespace sglang {
 namespace hc_mix_rows {
 
 constexpr int kMaxRows = 128;
-constexpr int kThreads = 128;           // four warps
+constexpr int kThreads = 256;           // eight warps: four column groups x two K halves
 constexpr int kKSlice = 256;            // down: HC * H columns per CTA
 constexpr int kNTile = 64;              // down: lowrank columns per CTA
 constexpr int kJTile = 16;              // up: output columns per CTA (x HC branches = 64 Wu rows)
 constexpr int kRowBytes = kKSlice * 2;  // one swizzled BF16 smem row: 32 chunks of 16 B
+constexpr int kKSteps = kKSlice / 16;   // m16n8k16 steps per tile, split between the two warp halves
 
 // 16 B chunk `c` of row `r` lives at chunk c ^ (r % 8): conflict-free ldmatrix over 8 rows.
 SGL_DEVICE uint32_t swz(int row, int chunk) {
@@ -34,15 +35,15 @@ SGL_DEVICE float bf16_round(float v) {
 }
 
 SGL_DEVICE float sigmoid(float v) {
-  return 1.0f / (1.0f + expf(-v));
+  return 1.0f / (1.0f + __expf(-v));
 }
 
-// acc[mt][nt] += A[mt rows, 256] @ B[16 cols of this warp, 256]^T, A and B swizzled [row][256] BF16 tiles in smem.
-template <int kK>
-SGL_DEVICE void warp_mma(const uint8_t* sA, const uint8_t* sB, int num_mt, int n_base, float (&acc)[8][2][4]) {
+// acc[mt][nt] += A[mt rows, k steps ks0..ks0+7] @ B[16 cols at n_base, same k]^T; A and B are swizzled [row][256] tiles.
+SGL_DEVICE void warp_mma(const uint8_t* sA, const uint8_t* sB, int num_mt, int n_base, int ks0, float (&acc)[8][2][4]) {
   const int lane = threadIdx.x % 32;
 #pragma unroll
-  for (int ks = 0; ks < kK / 16; ++ks) {
+  for (int i = 0; i < kKSteps / 2; ++i) {
+    const int ks = ks0 + i;
     uint32_t b[4];
     {
       const int n = n_base + (lane % 8) + (lane / 16) * 8;
@@ -61,6 +62,46 @@ SGL_DEVICE void warp_mma(const uint8_t* sA, const uint8_t* sB, int num_mt, int n
       }
     }
   }
+}
+
+// Fragment element (mt, nt, e) of this lane: row and column within the warp's 16 columns.
+SGL_DEVICE int frag_row(int mt, int e) {
+  return mt * 16 + (threadIdx.x % 32) / 4 + (e / 2) * 8;
+}
+SGL_DEVICE int frag_col(int nt, int e) {
+  return nt * 8 + (threadIdx.x % 4) * 2 + e % 2;
+}
+
+// The upper K half's warps hand their sums to the lower half's through `scratch` ([kMaxRows][stride] FP32 per
+// column group), so every output is (lower half + upper half): a fixed order. Returns true on the lower half.
+SGL_DEVICE bool fold_k_halves(float* scratch, int stride, int rows, float (&acc)[8][2][4]) {
+  const bool upper = threadIdx.x / 32 >= 4;
+  if (upper) {
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+        for (int e = 0; e < 4; e += 2)
+          if (frag_row(mt, e) < rows)
+            *reinterpret_cast<float2*>(scratch + frag_row(mt, e) * stride + frag_col(nt, e)) =
+                make_float2(acc[mt][nt][e], acc[mt][nt][e + 1]);
+  }
+  __syncthreads();
+  if (!upper) {
+#pragma unroll
+    for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+        for (int e = 0; e < 4; e += 2)
+          if (frag_row(mt, e) < rows) {
+            const float2 v = *reinterpret_cast<const float2*>(scratch + frag_row(mt, e) * stride + frag_col(nt, e));
+            acc[mt][nt][e] += v.x;
+            acc[mt][nt][e + 1] += v.y;
+          }
+  }
+  return !upper;
 }
 
 // Rows [rows, rows_pad) of a swizzled tile are zero so padded MMA rows add nothing.
@@ -88,8 +129,9 @@ struct Params {
 template <int64_t kHc, int64_t kHidden, int64_t kLowrank, bool kUsePDL>
 __global__ __launch_bounds__(kThreads) void down_kernel(const Params __grid_constant__ p) {
   constexpr int64_t kWidth = kHc * kHidden;
+  constexpr int kScratchStride = kNTile + 8;
   extern __shared__ __align__(128) uint8_t smem[];
-  uint8_t* sX = smem;                         // [kMaxRows][kKSlice]
+  uint8_t* sX = smem;                         // [kMaxRows][kKSlice], then the K-half scratch
   uint8_t* sW = smem + kMaxRows * kRowBytes;  // [kNTile][kKSlice]
   const int s = blockIdx.x, n0 = blockIdx.y * kNTile;
   const int64_t k0 = static_cast<int64_t>(s) * kKSlice;
@@ -102,24 +144,23 @@ __global__ __launch_bounds__(kThreads) void down_kernel(const Params __grid_cons
   __syncthreads();
   device::PDLTriggerSecondary<kUsePDL>();
 
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32, group = warp % 4;
   float acc[8][2][4] = {};
-  warp_mma<kKSlice>(sX, sW, rows_pad / 16, warp * 16, acc);
+  warp_mma(sX, sW, rows_pad / 16, group * 16, (warp / 4) * (kKSteps / 2), acc);
+  __syncthreads();  // sX becomes the scratch
+  float* scratch = reinterpret_cast<float*>(sX) + group * 16;
+  if (!fold_k_halves(scratch, kScratchStride, rows, acc)) return;
 
-  float* out = p.partial + static_cast<int64_t>(s) * rows * kLowrank;
+  float* out = p.partial + static_cast<int64_t>(s) * rows * kLowrank + n0 + group * 16;
 #pragma unroll
-  for (int mt = 0; mt < 8; ++mt) {
+  for (int mt = 0; mt < 8; ++mt)
 #pragma unroll
-    for (int nt = 0; nt < 2; ++nt) {
-      const int r = mt * 16 + lane / 4, col = n0 + warp * 16 + nt * 8 + (lane % 4) * 2;
-      if (r < rows) {
-        *reinterpret_cast<float2*>(out + r * kLowrank + col) = make_float2(acc[mt][nt][0], acc[mt][nt][1]);
-      }
-      if (r + 8 < rows) {
-        *reinterpret_cast<float2*>(out + (r + 8) * kLowrank + col) = make_float2(acc[mt][nt][2], acc[mt][nt][3]);
-      }
-    }
-  }
+    for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+      for (int e = 0; e < 4; e += 2)
+        if (frag_row(mt, e) < rows)
+          *reinterpret_cast<float2*>(out + frag_row(mt, e) * kLowrank + frag_col(nt, e)) =
+              make_float2(acc[mt][nt][e], acc[mt][nt][e + 1]);
 }
 
 template <int64_t kHc, int64_t kHidden, int64_t kLowrank, bool kUsePDL>
@@ -130,12 +171,15 @@ __global__ __launch_bounds__(256) void reduce_kernel(const Params __grid_constan
   const int64_t total = static_cast<int64_t>(p.rows) * kLowrank;
   const int64_t e = (static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x) * 2;
   if (e >= total) return;
-  float2 sum = make_float2(0.0f, 0.0f);
-#pragma unroll 8
-  for (int s = 0; s < kSplits; ++s) {
-    const float2 v = *reinterpret_cast<const float2*>(p.partial + s * total + e);
-    sum.x += v.x;
-    sum.y += v.y;
+  float2 v[kSplits];
+#pragma unroll
+  for (int s = 0; s < kSplits; ++s)
+    v[s] = *reinterpret_cast<const float2*>(p.partial + s * total + e);
+  float2 sum = v[0];
+#pragma unroll
+  for (int s = 1; s < kSplits; ++s) {
+    sum.x += v[s].x;
+    sum.y += v[s].y;
   }
   const float a = bf16_round(sum.x) / kHc, b = bf16_round(sum.y) / kHc;
   *reinterpret_cast<bf16x2_t*>(p.h + e) = __floats2bfloat162_rn(a * sigmoid(a), b * sigmoid(b));
@@ -143,10 +187,11 @@ __global__ __launch_bounds__(256) void reduce_kernel(const Params __grid_constan
 
 template <int64_t kHc, int64_t kHidden, int64_t kLowrank, bool kUsePDL>
 __global__ __launch_bounds__(kThreads) void up_kernel(const Params __grid_constant__ p) {
-  static_assert(kHc == 4, "one warp per branch");
+  static_assert(kHc == 4, "one warp column group per branch");
   constexpr int kTileRows = kHc * kJTile;  // Wu rows of this CTA: branch-major
+  constexpr int kProdStride = kJTile + 8;
   extern __shared__ __align__(128) uint8_t smem[];
-  uint8_t* sH = smem;                                                  // [kMaxRows][kLowrank], reused for the products
+  uint8_t* sH = smem;                                                  // [kMaxRows][kLowrank], then the products
   uint8_t* sW = sH + kMaxRows * kRowBytes;                             // [kTileRows][kLowrank]
   bf16_t* sX = reinterpret_cast<bf16_t*>(sW + kTileRows * kRowBytes);  // [kMaxRows][kTileRows]
   const int j0 = blockIdx.x * kJTile;
@@ -169,40 +214,35 @@ __global__ __launch_bounds__(kThreads) void up_kernel(const Params __grid_consta
   __syncthreads();
   device::PDLTriggerSecondary<kUsePDL>();
 
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32, branch = warp % 4;
   float acc[8][2][4] = {};
-  warp_mma<kLowrank>(sH, sW, rows_pad / 16, warp * kJTile, acc);
-  __syncthreads();
-
-  float* sProd = reinterpret_cast<float*>(sH);  // [kHc][kMaxRows][kJTile]
+  warp_mma(sH, sW, rows_pad / 16, branch * kJTile, (warp / 4) * (kKSteps / 2), acc);
+  __syncthreads();  // sH becomes [kHc][kMaxRows][kProdStride] FP32: the K-half scratch, then the products
+  float* prod = reinterpret_cast<float*>(sH) + branch * kMaxRows * kProdStride;
+  if (fold_k_halves(prod, kProdStride, rows, acc)) {
 #pragma unroll
-  for (int mt = 0; mt < 8; ++mt) {
+    for (int mt = 0; mt < 8; ++mt)
 #pragma unroll
-    for (int nt = 0; nt < 2; ++nt) {
+      for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        const int r = mt * 16 + lane / 4 + half * 8;
-        if (r < rows) {
-#pragma unroll
-          for (int i = 0; i < 2; ++i) {
-            const int jj = nt * 8 + (lane % 4) * 2 + i;
-            const float g = sigmoid(bf16_round(acc[mt][nt][half * 2 + i]));
-            sProd[(warp * kMaxRows + r) * kJTile + jj] = g * __bfloat162float(sX[r * kTileRows + warp * kJTile + jj]);
-          }
+        for (int e = 0; e < 4; ++e) {
+          const int r = frag_row(mt, e), jj = frag_col(nt, e);
+          if (r < rows)
+            prod[r * kProdStride + jj] =
+                sigmoid(bf16_round(acc[mt][nt][e])) * __bfloat162float(sX[r * kTileRows + branch * kJTile + jj]);
         }
-      }
-    }
   }
   __syncthreads();
+  const float* all = reinterpret_cast<const float*>(sH);
   for (int q = threadIdx.x; q < rows * (kJTile / 2); q += kThreads) {
     const int r = q / (kJTile / 2), jj = (q % (kJTile / 2)) * 2;
     float v[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-      float sum = sProd[(0 * kMaxRows + r) * kJTile + jj + i];
+      float sum = all[r * kProdStride + jj + i];
 #pragma unroll
       for (int c = 1; c < kHc; ++c)
-        sum += sProd[(c * kMaxRows + r) * kJTile + jj + i];
+        sum += all[(c * kMaxRows + r) * kProdStride + jj + i];
       v[i] = sum * (1.0f / kHc);
     }
     *reinterpret_cast<bf16x2_t*>(p.out + r * kHidden + j0 + jj) = __floats2bfloat162_rn(v[0], v[1]);
