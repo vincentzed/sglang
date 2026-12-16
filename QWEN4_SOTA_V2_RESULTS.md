@@ -145,9 +145,9 @@ opt3's level 3 and gets none of opt4's gain.
   inactive under `--strip-thinking-cache` (d9b23dd4a8). Revert recommended; a measured perf commit is reverted
   only on the owner's call, so it stays until then. It also overrides an explicit
   `--hybrid-cache-checkpoints-level 2`.
-- opt4 prompt-end state under `--strip-thinking-cache`: KEPT. Prefilled tokens 13.2M -> 6.6M (3.2% of prompt
-  tokens; AgentX's theoretical floor is 3.6%), whole-prefix misses 41 -> 2, 1,547 -> 1,665 requests served in
-  1200 s; +53.4% E2E-norm p90, +10.8% tokens/GPU-s, gate passed. Needs `--strip-thinking-cache` in the launch:
+- opt4 prompt-end state under `--strip-thinking-cache`: KEPT. On the retry run (6711), prefilled tokens 13.2M ->
+  6.5M (3.2% of prompt tokens; AgentX's theoretical floor is 3.6%), whole-prefix misses 41 -> 1, 1,547 -> 1,665
+  requests served in 1200 s; +53.4% E2E-norm p90, +10.8% tokens/GPU-s, gate passed. Needs `--strip-thinking-cache` in the launch:
   Qwen4's chat template drops the previous answer's reasoning, so cached output KV is never reused.
 - opt5 (#55555 alone): +35.7% / +6.8% on the same base. Not merged: same mechanism as opt4, and opt4 also frees
   the unused output KV (cache 95.5% vs 94.2%).
