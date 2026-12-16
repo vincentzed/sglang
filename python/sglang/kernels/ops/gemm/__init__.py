@@ -602,6 +602,9 @@ _register_op(
 _register_op(
     "gemm.fused_hc_mix", KernelBackend.TRITON, module="hc_mix", capabilities=CUDA_ONLY
 )
+_register_op(
+    "gemm.hc_mix_rows", KernelBackend.JIT, module="hc_mix_rows", capabilities=CUDA_ONLY
+)
 for _fn in ("hc_fused_mix", "hc_apply_inject"):
     _register_op(
         f"gemm.{_fn}",
