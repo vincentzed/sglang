@@ -38,7 +38,8 @@ SGL_DEVICE float sigmoid(float v) {
   return 1.0f / (1.0f + __expf(-v));
 }
 
-// acc[mt][nt] += A[mt rows, k steps ks0..ks0+7] @ B[16 cols at n_base, same k]^T; A and B are swizzled [row][256] tiles.
+// acc[mt][nt] += A[mt rows, k steps ks0..ks0+7] @ B[16 cols at n_base, same k]^T; A and B are swizzled [row][256]
+// tiles.
 SGL_DEVICE void warp_mma(const uint8_t* sA, const uint8_t* sB, int num_mt, int n_base, int ks0, float (&acc)[8][2][4]) {
   const int lane = threadIdx.x % 32;
 #pragma unroll
@@ -250,7 +251,6 @@ __global__ __launch_bounds__(kThreads) void up_kernel(const Params __grid_consta
   }
 }
 
-
 SGL_DEVICE uint32_t ld_acquire_gpu(const uint32_t* addr) {
   uint32_t v;
   asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(addr) : "memory");
@@ -288,9 +288,9 @@ __global__ __launch_bounds__(kThreads, 1) void fused_kernel(const Params __grid_
   constexpr int kProdStride = kJTile + 8;
   static_assert(kHc == 4 && kSplits * (kLowrank / kNTile) == kHidden / kJTile, "one down and one up unit per CTA");
   extern __shared__ __align__(128) uint8_t smem[];
-  uint8_t* sA = smem;                                                  // X slice, then h; FP32 scratch after MMAs
-  uint8_t* sWd = sA + kMaxRows * kRowBytes;                            // [kNTile][kKSlice]
-  uint8_t* sWu = sWd + kNTile * kRowBytes;                             // [kTileRows][kLowrank]
+  uint8_t* sA = smem;                                                   // X slice, then h; FP32 scratch after MMAs
+  uint8_t* sWd = sA + kMaxRows * kRowBytes;                             // [kNTile][kKSlice]
+  uint8_t* sWu = sWd + kNTile * kRowBytes;                              // [kTileRows][kLowrank]
   bf16_t* sX = reinterpret_cast<bf16_t*>(sWu + kTileRows * kRowBytes);  // [kMaxRows][kTileRows]
   const int b = blockIdx.x, s = b % kSplits, n0 = (b / kSplits) * kNTile, j0 = b * kJTile;
   const int64_t k0 = static_cast<int64_t>(s) * kKSlice;
@@ -402,12 +402,13 @@ struct HcMixRows {
   static constexpr uint32_t kDownSmem = (hc_mix_rows::kMaxRows + hc_mix_rows::kNTile) * hc_mix_rows::kRowBytes;
   static constexpr uint32_t kUpSmem = (hc_mix_rows::kMaxRows + kHc * hc_mix_rows::kJTile) * hc_mix_rows::kRowBytes +
                                       hc_mix_rows::kMaxRows * kHc * hc_mix_rows::kJTile * 2;
-  static constexpr uint32_t kFusedSmem = (hc_mix_rows::kMaxRows + hc_mix_rows::kNTile + kHc * hc_mix_rows::kJTile) *
-                                             hc_mix_rows::kRowBytes +
-                                         hc_mix_rows::kMaxRows * kHc * hc_mix_rows::kJTile * 2;
+  static constexpr uint32_t kFusedSmem =
+      (hc_mix_rows::kMaxRows + hc_mix_rows::kNTile + kHc * hc_mix_rows::kJTile) * hc_mix_rows::kRowBytes +
+      hc_mix_rows::kMaxRows * kHc * hc_mix_rows::kJTile * 2;
   using Tensor = tvm::ffi::TensorView;
 
-  static void run(Tensor x, Tensor w_down, Tensor w_up, Tensor partial, Tensor h, Tensor out, Tensor sync, int64_t fused) {
+  static void
+  run(Tensor x, Tensor w_down, Tensor w_up, Tensor partial, Tensor h, Tensor out, Tensor sync, int64_t fused) {
     using namespace host;
     SymbolicSize m{"num_tokens"};
     SymbolicDevice dev;
