@@ -1010,10 +1010,15 @@ class MambaComponent(TreeComponent):
             return False
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
         prompt_len = len(req.origin_input_ids)
-        if get_disagg().disaggregation_mode == "prefill":
+        mode = get_disagg().disaggregation_mode
+        if mode == "prefill":
             return completed_len < prompt_len
         # A retracted request re-prefills its outputs too, which the finish frees.
-        return not (get_serving().strip_thinking_cache and completed_len == prompt_len)
+        return not (
+            mode == "null"
+            and get_serving().strip_thinking_cache
+            and completed_len == prompt_len
+        )
 
     # A state-only block-bidirectional prefill ends where its key ends,
     # so keeping its exact state spares later questions a recompute.

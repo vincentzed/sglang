@@ -269,6 +269,19 @@ class TestRequestEndCheckpoints(CustomTestCase):
         self.assertEqual(_cached_len(cache, PROMPT), 0)
         cache.sanity_check()
 
+    def test_strip_thinking_defers_the_prompt_end_on_a_pd_decode_worker(self):
+        """A resumed decode request's live state is past its prompt, so a prompt-length
+        key must not take it."""
+        cache, allocator, pool = _build(2, page_size=1, enable_mamba_extra_buffer=False)
+        with (
+            get_disagg().override(disaggregation_mode="decode"),
+            get_serving().override(strip_thinking_cache=True),
+        ):
+            req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+            cache.checkpoint(req, up_to=len(PROMPT))
+        self.assertEqual(_cached_len(cache, PROMPT), 0)
+        cache.sanity_check()
+
     def test_deferred_frees_hold_a_trimmed_state_not_a_duplicate_checkpoint(self):
         """A prefill checkpoint whose frees are deferred (its last chunk may still
         be on the wire) frees a duplicate checkpoint slot at once, and holds the

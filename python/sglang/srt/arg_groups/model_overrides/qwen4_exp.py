@@ -189,8 +189,8 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     # multi-turn prefixes stay resident. Yields to an explicit value.
     if cfg.max_mamba_cache_size is None and cfg.mamba_full_memory_ratio is None:
         overrides["mamba_full_memory_ratio"] = 0.4
-    # Resume a follow-up turn at the previous prompt's end. --strip-thinking-cache does
-    # that at level 2, where no decode checkpoint outlives the outputs its finish frees.
+    # Resume a follow-up turn at the previous prompt's end. --strip-thinking-cache does that
+    # at level 2; at level 3 a retracted re-prefill would publish outputs its finish frees.
     if cfg.disaggregation_mode == "null" and not cfg.strip_thinking_cache:
         overrides["hybrid_cache_checkpoints_level"] = 3
     return overrides

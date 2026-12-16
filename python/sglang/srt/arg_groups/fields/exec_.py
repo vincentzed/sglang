@@ -623,7 +623,8 @@ class ExecMamba(msgspec.Struct):
         Arg(
             help="Where a hybrid model's prefix cache checkpoints recurrent "
             "state. 2: branching points and request ends only (a PD prefill worker's "
-            "end is its complete prompt), with a soft cap of one state per path. "
+            "end, and with --strip-thinking-cache a unified server's, is its complete "
+            "prompt), with a soft cap of one state per path. "
             "Host and storage tiers receive published states; models that also have "
             "sliding-window layers still checkpoint every chunk. 3: every "
             "prefill chunk and decode tracking boundary.",
