@@ -264,6 +264,14 @@ class GateGemvMode(IntEnum):
     FUSED = 2
 
 
+class QwenMoeFinalizeGateMode(IntEnum):
+    """Qwen MoE routed finalize plus the sigmoid-gated shared-expert add."""
+
+    OFF = 0  # inline TRT-LLM finalize, then fused_gate_sigmoid_mul_add
+    TRITON = 1  # deferred finalize fused with the gate add (moe_finalize_gate_add)
+    CUDA = 2  # moe_finalize_fuse_shared, shared gate folded into gate_up_proj
+
+
 class ToolStrictLevel(IntEnum):
     """
     Defines the strictness levels for tool call parsing and validation.
@@ -1832,6 +1840,8 @@ class Envs:
     # Overlap Qwen FP8/NVFP4 input quantization with routing on dual streams
     # for Blackwell FlashInfer TRT-LLM MoE.
     SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP = EnvBool(True)
+    # Qwen MoE fused finalize + shared-gate add (QwenMoeFinalizeGateMode).
+    SGLANG_OPT_QWEN_MOE_FINALIZE_GATE_MODE = EnvInt(QwenMoeFinalizeGateMode.OFF)
 
     # ===================================================================
     # DeepGEMM Mega MoE

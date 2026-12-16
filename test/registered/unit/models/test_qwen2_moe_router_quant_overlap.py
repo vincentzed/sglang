@@ -1,5 +1,6 @@
 """CPU unit tests for Qwen2MoeSparseMoeBlock routed-input quant overlap."""
 
+import dataclasses
 import unittest
 from contextlib import nullcontext
 from functools import partial
@@ -13,11 +14,12 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
 from sglang.srt.layers.moe.topk import BypassedTopKOutput
-from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.layers.quantization import modelopt_quant
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.models import qwen2_moe
@@ -26,7 +28,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _make_fake_moe(overlap_spec, seen_pre_quant):
+def _make_fake_moe(overlap_spec, seen_pre_quant, *, shared_expert=object()):
     alt_event = object()
     cur_event = object()
     waits = []
@@ -53,7 +55,7 @@ def _make_fake_moe(overlap_spec, seen_pre_quant):
 
     moe = SimpleNamespace(
         alt_stream=alt_stream,
-        shared_expert=object(),
+        shared_expert=shared_expert,
         shared_expert_gate=None,
         supports_deferred_finalize=True,
         enable_shared_expert_fusion=False,
@@ -100,16 +102,16 @@ def _cpu_context():
     )
 
 
-def _make_block(hidden_size=256):
+def _make_block(hidden_size=256, num_experts=8, top_k=2):
     """A real single-GPU Qwen MoE block on CPU (unquantized FusedMoE experts)."""
     config = SimpleNamespace(
         model_type="qwen2_moe",
         hidden_size=hidden_size,
-        num_experts=8,
-        num_experts_per_tok=2,
+        num_experts=num_experts,
+        num_experts_per_tok=top_k,
         norm_topk_prob=True,
-        moe_intermediate_size=32,
-        shared_expert_intermediate_size=32,
+        moe_intermediate_size=8,
+        shared_expert_intermediate_size=8,
         hidden_act="silu",
     )
     server_args, parallel = _cpu_context()
@@ -162,6 +164,28 @@ def _make_spec_probe_moe(quant_method):
     moe.alt_stream = object()
     moe.experts = _make_experts(quant_method)
     return moe, moe.experts
+
+
+class TestQwen4Router(CustomTestCase):
+    def test_reference_router_scope(self):
+        config = SimpleNamespace(
+            model_type="qwen4_moe_text", hidden_size=2048, num_experts=256
+        )
+        mixed = SimpleNamespace(get_name=lambda: "modelopt_mixed")
+        fp8 = SimpleNamespace(get_name=lambda: "fp8")
+        use_reference = qwen2_moe._requires_reference_router
+        with patch.object(qwen2_moe, "get_mm") as get_mm:
+            get_mm.return_value.disable_multimodal = False
+            self.assertTrue(use_reference(config, mixed))
+            get_mm.return_value.disable_multimodal = True
+            self.assertFalse(use_reference(config, mixed))
+        self.assertFalse(use_reference(config, fp8))
+        self.assertFalse(use_reference(config, None))
+        config.hidden_size = 2560
+        self.assertFalse(use_reference(config, mixed))
+        config.hidden_size = 2048
+        config.model_type = "qwen3_5_moe_text"
+        self.assertFalse(use_reference(config, mixed))
 
 
 class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
@@ -234,7 +258,7 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
             patch.object(
                 qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
-            ) as piecewise,
+            ),
             patch.object(torch.cuda, "current_stream", return_value=cur_stream),
             patch.object(torch.cuda, "stream", return_value=nullcontext()),
             patch.object(
@@ -242,30 +266,54 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 "quantize_nvfp4_static_input",
                 return_value=fake_static,
             ),
+        ):
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, x, defer_finalize=True
+            )
+
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0][1], flashinfer_trtllm.Nvfp4InputPreQuant)
+        self.assertIs(seen[0][1].ready, alt_event)
+
+        seen.clear()
+        moe._router_quant_overlap_spec = ("nvfp4_per_token", None)
+        with (
+            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
+            patch.object(
+                qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
+            ),
+            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
             patch.object(
                 flashinfer_trtllm,
                 "quantize_nvfp4_per_token_input",
                 return_value=fake_pt,
-            ) as per_token,
+            ),
         ):
-            forward = qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream
-            forward(moe, x, defer_finalize=True)
-            moe._router_quant_overlap_spec = ("nvfp4_per_token", None)
-            forward(moe, x, defer_finalize=True)
-            piecewise.return_value = True
-            forward(moe, x, defer_finalize=True)
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, x, defer_finalize=True
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0][1], flashinfer_trtllm.Nvfp4PerTokenInputPreQuant)
+        self.assertIs(seen[0][1].ready, alt_event)
 
-        per_token.assert_called_once_with(x)
-        self.assertIsInstance(seen[0][1], flashinfer_trtllm.Nvfp4InputPreQuant)
-        self.assertIsInstance(seen[1][1], flashinfer_trtllm.Nvfp4PerTokenInputPreQuant)
-        self.assertEqual(
-            seen,
-            [
-                ("deferred", fake_static._replace(ready=alt_event)),
-                ("deferred", fake_pt._replace(ready=alt_event)),
-                ("deferred", None),
-            ],
-        )
+        # Under TC piecewise CUDA graph, pre_quant must be skipped.
+        seen.clear()
+        with (
+            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
+            patch.object(qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=True),
+            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            patch.object(
+                flashinfer_trtllm,
+                "quantize_nvfp4_per_token_input",
+                side_effect=AssertionError("should not pre-quant under TC piecewise"),
+            ),
+        ):
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, x, defer_finalize=True
+            )
+        self.assertEqual(seen, [("deferred", None)])
 
     def test_resolve_spec_accepts_and_rejects_configurations(self):
         fp8_method, nvfp4_method = _make_quant_methods()
@@ -335,6 +383,150 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
         self.assertEqual(events, [ready_ev])
         self.assertEqual(recorded, [("q", cur_stream), ("sf", cur_stream)])
 
+    def test_tiny_router_disables_pdl_only_when_pre_quant_active(self):
+        """tiny_gemm_bf16 triggers PDL before its store epilogue, so it must
+        disable PDL when pre_quant runs concurrently and keep PDL otherwise."""
+        from sglang.kernels.ops.gemm import tiny_gemm as tiny_gemm_mod
+
+        fake_x = SimpleNamespace(
+            shape=(16, 128),
+            dtype=torch.bfloat16,
+            ndim=2,
+            is_cuda=True,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 64,
+            clone=lambda: fake_x,
+        )
+        fake_w = SimpleNamespace(
+            dtype=torch.bfloat16,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 64,
+        )
+        fake_fp8 = flashinfer_trtllm.Fp8GroupQuantInputPreQuant(
+            torch.zeros(16, 128, dtype=torch.float8_e4m3fn),
+            torch.ones(1, 16, dtype=torch.float32),
+        )
+        trace = []
+        seen = []
+        moe, cur_stream, alt_stream, cur_event, alt_event, _ = _make_fake_moe(
+            ("fp8_group", 128), seen
+        )
+        moe._tiny_router_max_tokens = 16
+        moe.gate = SimpleNamespace(weight=fake_w)
+        alt_stream.wait_stream = lambda s: trace.append(("alt_wait", s is cur_stream))
+
+        def record_event(label, event):
+            trace.append((label,))
+            return event
+
+        alt_stream.record_event = partial(record_event, "record_event", alt_event)
+        cur_stream.record_event = partial(record_event, "cur_record_event", cur_event)
+        cur_stream.wait_stream = lambda s: trace.append(("cur_wait", s is alt_stream))
+
+        def _fake_quant(h, block_k):
+            trace.append(("pre_quant", block_k))
+            return fake_fp8
+
+        def _fake_tiny_gemm(x, w, *, out_dtype=None, enable_pdl=None):
+            trace.append(("tiny_gemm", enable_pdl))
+            return torch.zeros(x.shape[0], 4, dtype=out_dtype)
+
+        exec_cfg = SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=False)
+        )
+        with (
+            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(True),
+            patch.object(
+                qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
+            ),
+            patch.object(
+                qwen2_moe, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(qwen2_moe, "get_exec", return_value=exec_cfg),
+            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            patch.object(
+                flashinfer_trtllm, "quantize_fp8_group_input", side_effect=_fake_quant
+            ),
+            patch.object(tiny_gemm_mod, "tiny_gemm_bf16", side_effect=_fake_tiny_gemm),
+        ):
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, fake_x, defer_finalize=True
+            )
+            self.assertEqual(
+                trace,
+                [
+                    ("alt_wait", True),
+                    ("pre_quant", 128),
+                    ("record_event",),
+                    ("tiny_gemm", False),
+                    ("cur_wait", True),
+                ],
+            )
+            self.assertEqual(len(seen), 1)
+            self.assertIs(seen[0][1].ready, alt_event)
+
+            trace.clear()
+            seen.clear()
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, fake_x, defer_finalize=False
+            )
+            self.assertEqual(
+                trace,
+                [
+                    ("alt_wait", True),
+                    ("pre_quant", 128),
+                    ("cur_record_event",),
+                    ("tiny_gemm", False),
+                    ("cur_wait", True),
+                ],
+            )
+            self.assertEqual(len(seen), 1)
+            self.assertIs(seen[0][1].ready, cur_event)
+
+        # With overlap disabled, pre_quant is None and tiny_gemm keeps enable_pdl=True.
+        trace.clear()
+        seen.clear()
+        with (
+            envs.SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP.override(False),
+            patch.object(
+                qwen2_moe, "is_in_tc_piecewise_cuda_graph", return_value=False
+            ),
+            patch.object(
+                qwen2_moe, "is_batch_invariant_mode_enabled", return_value=False
+            ),
+            patch.object(qwen2_moe, "get_exec", return_value=exec_cfg),
+            patch.object(torch.cuda, "current_stream", return_value=cur_stream),
+            patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            patch.object(tiny_gemm_mod, "tiny_gemm_bf16", side_effect=_fake_tiny_gemm),
+        ):
+            qwen2_moe.Qwen2MoeSparseMoeBlock.forward_normal_dual_stream(
+                moe, fake_x, defer_finalize=True
+            )
+
+        self.assertEqual(
+            trace,
+            [
+                ("alt_wait", True),
+                ("tiny_gemm", True),
+                ("cur_wait", True),
+            ],
+        )
+        self.assertEqual(seen, [("deferred", None)])
+
+    def test_tiny_gemm_use_pdl_respects_override(self):
+        from sglang.kernels.ops.gemm import tiny_gemm as tiny_gemm_mod
+
+        with patch.object(tiny_gemm_mod, "is_arch_support_pdl", return_value=True):
+            self.assertTrue(tiny_gemm_mod._use_pdl(None))
+            self.assertTrue(tiny_gemm_mod._use_pdl(True))
+            self.assertFalse(tiny_gemm_mod._use_pdl(False))
+
+        with patch.object(tiny_gemm_mod, "is_arch_support_pdl", return_value=False):
+            self.assertFalse(tiny_gemm_mod._use_pdl(None))
+            self.assertFalse(tiny_gemm_mod._use_pdl(True))
+            self.assertFalse(tiny_gemm_mod._use_pdl(False))
+
     def test_forward_router_experts_omits_pre_quant_kwarg_when_none(self):
         calls = []
 
@@ -352,6 +544,209 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             out = moe._forward_router_experts(hs, defer_finalize=False, pre_quant=None)
         self.assertIs(out, hs)
         self.assertEqual(len(calls), 1)
+
+    def test_can_fuse_finalize_gate_guards_a2a_and_torch_compile(self):
+        from sglang.srt.layers.moe.topk import TopKOutputFormat
+
+        # The Qwen4-35B routed shape the fused finalize-gate kernel is built for.
+        moe = _make_block(hidden_size=2048, num_experts=256, top_k=8)
+        # What the Blackwell TRTLLM-Gen FP8 runner and its logits TopK set.
+        moe.experts.supports_deferred_finalize = True
+        moe.topk.topk_config = dataclasses.replace(
+            moe.topk.topk_config, output_format=TopKOutputFormat.BYPASSED
+        )
+        hs = torch.zeros(2, 2048, dtype=torch.bfloat16)
+
+        with (
+            patch.object(qwen2_moe, "_is_cuda", True),
+            patch.object(
+                qwen2_moe,
+                "get_flags",
+                return_value=SimpleNamespace(
+                    capture=SimpleNamespace(enable_torch_compile=False)
+                ),
+            ),
+            patch.object(torch.compiler, "is_compiling", return_value=False),
+        ):
+            self.assertTrue(
+                moe._can_fuse_finalize_gate(
+                    hs, use_fused_gate=True, defer_finalize=False
+                )
+            )
+            moe.moe_a2a_backend = MoeA2ABackend.DEEPEP
+            self.assertFalse(
+                moe._can_fuse_finalize_gate(
+                    hs, use_fused_gate=True, defer_finalize=False
+                )
+            )
+            moe.moe_a2a_backend = MoeA2ABackend.NONE
+
+        with (
+            patch.object(qwen2_moe, "_is_cuda", True),
+            patch.object(
+                qwen2_moe,
+                "get_flags",
+                return_value=SimpleNamespace(
+                    capture=SimpleNamespace(enable_torch_compile=True)
+                ),
+            ),
+            patch.object(torch.compiler, "is_compiling", return_value=False),
+        ):
+            self.assertFalse(
+                moe._can_fuse_finalize_gate(
+                    hs, use_fused_gate=True, defer_finalize=False
+                )
+            )
+
+    def test_fp8_deferred_finalize_is_limited_to_qwen4_35b(self):
+        for hidden, experts, top_k, expected in (
+            (2048, 256, 8, True),
+            (2560, 512, 10, False),
+        ):
+            config = SimpleNamespace(
+                model_type="qwen4_exp_text",
+                hidden_size=hidden,
+                num_experts=experts,
+                num_experts_per_tok=top_k,
+            )
+            self.assertEqual(
+                qwen2_moe._supports_qwen4_fp8_deferred_finalize(config), expected
+            )
+
+    def test_forward_checks_finalize_gate_mode_before_eligibility(self):
+        from sglang.srt.environ import QwenMoeFinalizeGateMode
+
+        class _Stop(Exception):
+            pass
+
+        def stop(*args, **kwargs):
+            raise _Stop
+
+        eligibility = []
+        moe = SimpleNamespace(
+            _use_mega_moe=False,
+            moe_a2a_backend=SimpleNamespace(
+                **{
+                    name: (lambda: False)
+                    for name in (
+                        "is_deepep",
+                        "is_ascend_ops",
+                        "is_deepep_v2",
+                        "is_mori",
+                        "is_ascend_fuseep",
+                    )
+                }
+            ),
+            shared_expert_gate=SimpleNamespace(),
+            alt_stream=None,
+            _can_fuse_finalize_gate=lambda *a, **k: eligibility.append(1) or False,
+            _forward_shared_experts=stop,
+        )
+        hs = torch.zeros(2, 2048, dtype=torch.bfloat16)
+        for mode, calls in (
+            (QwenMoeFinalizeGateMode.OFF, 0),
+            (QwenMoeFinalizeGateMode.TRITON, 1),
+            (QwenMoeFinalizeGateMode.CUDA, 1),
+            (3, 0),
+        ):
+            eligibility.clear()
+            moe._finalize_gate_mode = mode
+            with self.assertRaises(_Stop):
+                qwen2_moe.Qwen2MoeSparseMoeBlock.forward(moe, hs)
+            self.assertEqual(len(eligibility), calls)
+
+        # The existing Qwen3.8 shape follows the upstream switch even in mode 0.
+        moe._finalize_gate_mode = QwenMoeFinalizeGateMode.OFF
+        moe.supports_deferred_finalize = True
+        moe.topk = qwen2_moe.TopK(
+            top_k=10,
+            layer_id=0,
+            is_draft=False,
+            shared_experts=SharedExpertsConfig(),
+            output_format=qwen2_moe.TopKOutputFormat.BYPASSED,
+        )
+        moe._forward_shared_experts = lambda *a, **k: None
+
+        def check(
+            *,
+            expected,
+            enabled=True,
+            a2a=False,
+            capture_tokens=None,
+            tokens=1,
+            compile_enabled=False,
+        ):
+            hs = torch.zeros(tokens, 2560, dtype=torch.bfloat16)
+            moe.topk.leave_torch_compile()
+            if capture_tokens is not None:
+                moe.topk.enter_torch_compile(num_tokens=capture_tokens)
+            moe.moe_a2a_backend.is_none = lambda: not a2a
+            observed = []
+
+            def routed(hidden_states, *, defer_finalize):
+                observed.append(defer_finalize)
+                raise _Stop
+
+            moe._forward_router_experts = routed
+            with (
+                patch.object(qwen2_moe, "_is_cuda", True),
+                patch.object(
+                    qwen2_moe.envs.SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION,
+                    "get",
+                    return_value=enabled,
+                ),
+                patch.object(
+                    qwen2_moe,
+                    "get_flags",
+                    return_value=SimpleNamespace(
+                        capture=SimpleNamespace(
+                            enable_torch_compile=compile_enabled
+                            or capture_tokens is not None
+                        )
+                    ),
+                ),
+                self.assertRaises(_Stop),
+            ):
+                qwen2_moe.Qwen2MoeSparseMoeBlock.forward(moe, hs)
+            self.assertEqual(observed, [expected])
+
+        check(expected=True)
+        check(enabled=False, expected=False)
+        check(a2a=True, expected=False)
+        check(capture_tokens=1, expected=False)
+        check(tokens=2, capture_tokens=1, expected=False)
+        check(tokens=8, compile_enabled=True, expected=True)
+        check(tokens=8, capture_tokens=8, expected=True)
+        check(compile_enabled=True, expected=True)
+
+    def test_gated_shared_expert_skips_folding_for_memory_saver_or_lora(self):
+        # BF16 weights, so only the memory saver or LoRA can stop the folding.
+        moe = _make_block().to(torch.bfloat16)
+        for saver, enabled, paths in (
+            (True, False, None),
+            (False, True, None),
+            (False, False, ["adapter"]),
+        ):
+            with (
+                self.subTest(saver=saver, enabled=enabled, paths=paths),
+                patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=False
+                ),
+                patch.object(
+                    qwen2_moe,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        features=SimpleNamespace(enable_memory_saver=saver)
+                    ),
+                ),
+                patch.object(
+                    qwen2_moe,
+                    "get_lora",
+                    return_value=SimpleNamespace(enable_lora=enabled, lora_paths=paths),
+                ),
+            ):
+                self.assertFalse(moe._gated_shared_expert_ready())
+                self.assertIsNone(moe._gated_gate_up_weight)
 
 
 if __name__ == "__main__":
