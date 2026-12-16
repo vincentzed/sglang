@@ -2,7 +2,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.elementwise.hc_combine import hc_combine
+from sglang.kernels.ops.elementwise.hc_combine import hc_combine, hc_combine_split
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -106,6 +106,16 @@ def test_hc_combine_out_param(dtype):
 
     assert result.data_ptr() == out.data_ptr()
     torch.testing.assert_close(result, expected, **_TOLERANCES[dtype])
+
+
+@pytest.mark.parametrize("hidden_size", [2048, 2560])
+@pytest.mark.parametrize("num_tokens", [1, 4, 16, 32])
+def test_hc_combine_split_matches_hc_combine_bits(hidden_size, num_tokens):
+    """The split combine replays the one-CTA kernel's accumulation order exactly."""
+    inputs = _make_inputs(num_tokens, torch.bfloat16, hs=hidden_size)
+    expected = hc_combine(*inputs, HC_COUNT, hidden_size)
+    out = hc_combine_split(*inputs, HC_COUNT, hidden_size)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 def test_hc_combine_3d_input():

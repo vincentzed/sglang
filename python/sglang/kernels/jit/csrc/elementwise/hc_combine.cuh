@@ -206,8 +206,10 @@ namespace hc_combine_split_detail {
 constexpr uint32_t kSplit = 8;
 constexpr uint32_t kRefThreads = 256;
 constexpr uint32_t kGateThreads = 32;
-constexpr uint32_t kApplyThreads = 160;
 constexpr uint32_t kVecLen = 8;
+// One 16B vector per apply thread: 160 threads for 4x2560, 128 for 4x2048.
+template <int64_t kHcCount, int64_t kHiddenSize>
+constexpr uint32_t kApplyThreads = kHcCount * kHiddenSize / kVecLen / kSplit;
 
 }  // namespace hc_combine_split_detail
 
@@ -280,7 +282,8 @@ __global__ __launch_bounds__(hc_combine_split_detail::kGateThreads) void hc_comb
  * per-CTA scalar.
  */
 template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float>
-__global__ __launch_bounds__(hc_combine_split_detail::kApplyThreads) void hc_combine_apply_kernel(
+__global__
+__launch_bounds__(hc_combine_split_detail::kApplyThreads<kHcCount, kHiddenSize>) void hc_combine_apply_kernel(
     const HcCombineSplitParams __grid_constant__ params) {
   using namespace device;
   using namespace hc_combine_split_detail;
@@ -289,9 +292,11 @@ __global__ __launch_bounds__(hc_combine_split_detail::kApplyThreads) void hc_com
   constexpr int64_t kRowSize = kHcCount * kHiddenSize;
   constexpr uint32_t kVecsPerRow = kRowSize / kVecLen;
   constexpr uint32_t kVecsPerSplit = kVecsPerRow / kSplit;
-  constexpr uint32_t kVecsPerThread = kVecsPerSplit / kApplyThreads;
+  constexpr uint32_t kThreads = kApplyThreads<kHcCount, kHiddenSize>;
+  constexpr uint32_t kVecsPerThread = kVecsPerSplit / kThreads;
   constexpr uint32_t kVecsPerBranch = kHiddenSize / kVecLen;
   static_assert(kVecsPerBranch % kVecsPerSplit == 0);
+  static_assert(kThreads % 32 == 0 && kThreads <= 1024);
 
   const uint32_t m = blockIdx.x;
   const uint32_t split = blockIdx.y;
@@ -313,7 +318,7 @@ __global__ __launch_bounds__(hc_combine_split_detail::kApplyThreads) void hc_com
 
 #pragma unroll
   for (uint32_t j = 0; j < kVecsPerThread; ++j) {
-    const uint32_t vec_idx = vec_base + threadIdx.x + j * kApplyThreads;
+    const uint32_t vec_idx = vec_base + threadIdx.x + j * kThreads;
     const uint32_t col_in_branch = (vec_idx % kVecsPerBranch);
     Storage r_vec;
     r_vec.load(r_ptr, vec_idx);
@@ -374,7 +379,8 @@ struct HcCombineSplitKernel {
     const auto num_tokens = static_cast<uint32_t>(M.unwrap());
     LaunchKernel(dim3(num_tokens, kSplit * kHcCount, 1), kGateThreads, device.unwrap())
         .enable_pdl(kUsePDL)(gate_kernel, params);
-    LaunchKernel(dim3(num_tokens, kSplit, 1), kApplyThreads, device.unwrap()).enable_pdl(kUsePDL)(apply_kernel, params);
+    LaunchKernel(dim3(num_tokens, kSplit, 1), kApplyThreads<kHcCount, kHiddenSize>, device.unwrap())
+        .enable_pdl(kUsePDL)(apply_kernel, params);
   }
 };
 
