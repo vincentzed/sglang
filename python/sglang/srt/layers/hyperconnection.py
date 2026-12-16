@@ -366,7 +366,7 @@ class GatedResidual(nn.Module):
             self._jit_mix_ok
             and hyper_input_normed.is_cuda
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
-            and hyper_input_normed.shape[0] <= 32
+            and hyper_input_normed.shape[0] <= 24
         ):
             from sglang.kernels.ops.gemm.hc_mix_splitk import (
                 hc_mix,
