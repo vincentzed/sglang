@@ -142,9 +142,10 @@ opt3's level 3 and gets none of opt4's gain.
 - opt3 checkpoint level 3: 1410 of 1487 turns now resume at the previous prompt end (337 before), but the
   decode-boundary states fill the 1024 Mamba slots and 18 large sessions (5.35M tokens, median TTFT 7.3 s)
   lost their whole prefix; E2E flat (-1.6% / +0.3%), TTFT p90 +41%, ITL p90 -18%. Superseded by opt4 and
-  inactive under `--strip-thinking-cache` (d9b23dd4a8). Revert recommended; a measured perf commit is reverted
-  only on the owner's call, so it stays until then. It also overrides an explicit
-  `--hybrid-cache-checkpoints-level 2`.
+  inactive under `--strip-thinking-cache` (d9b23dd4a8). Revert approved; the revert commit is not on the
+  branch yet because the repo tooling holds reverts of measured perf commits for a direct confirmation. When it
+  lands, d9b23dd4a8 goes with it: it only switches opt3 off under `--strip-thinking-cache`. The final measured
+  configuration ran with `--strip-thinking-cache`, where opt3 was inactive, so the final numbers stand without it.
 - opt4 prompt-end state under `--strip-thinking-cache`: KEPT. On the retry run (6711), prefilled tokens 13.2M ->
   6.5M (3.2% of prompt tokens; AgentX's theoretical floor is 3.6%), whole-prefix misses 41 -> 1, 1,547 -> 1,665
   requests served in 1200 s; +53.4% E2E-norm p90, +10.8% tokens/GPU-s, gate passed. Needs `--strip-thinking-cache` in the launch:
@@ -168,3 +169,15 @@ opt3's level 3 and gets none of opt4's gain.
 - Prefill is now about 23% of the GPU; the Triton sparse-attention kernel (`_sparse_gqa_chunk_prefill`, about 1 ms
   per QSA layer for 2.3k tokens) is 21% of a typical prefill's kernel time, the largest single kernel there. Open PR #53258 moves it to FlashInfer's
   block-sparse prefill.
+
+## Upstream
+
+- **#58648** (draft, stacked on #55555): `--strip-thinking-cache` keeps #55555's prompt-end checkpoint on a unified
+  server. A/B on its own tree, main `0ca374b100` vs main + #55555 + the layer, both with `--strip-thinking-cache`, c32,
+  pinned AL 2.32, one run per arm (jobs 6718 / 6719): E2E-norm p90 51.7 -> 86.3 (+66.8%), tokens/GPU-s 146,252 ->
+  167,962 (+14.8%), cache 88.6% -> 95.1%. Gate (job 6722): text KL PASS (decode p99 0.193 vs noise 0.227), image KL
+  0.0, GSM8K 99.0 -> 98.0, MMMU-Pro 75.0 -> 75.0. opt4's standalone version is branch
+  `mamba-strip-thinking-prompt-end-standalone` (not opened).
+- **opt1 + opt2:** no PR. On top of #58648 (job 6721) they measured +4.3% / +2.1%, but that point is INVALID (one
+  client-side error the base did not have), and both overlap open PRs: #55227 and #53986 (HC combine and mix at
+  hidden 2048) and #53258 (gvr_2 decode top-k).
