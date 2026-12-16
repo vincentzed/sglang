@@ -39,9 +39,12 @@ from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.device import is_gfx95_supported
+from sglang.srt.utils.device import is_gfx95_supported, is_sm100_supported
 
 _is_npu = is_npu()
+# FlashInfer's gvr_2 top-k (SM100/SM103/SM107) splits a long row across CTAs;
+# fast_topk runs one CTA per row.
+_use_gvr2_decode_topk = is_sm100_supported()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
 # top-k is per row, so tiling rows does not change the selection.
@@ -618,8 +621,8 @@ class QSAIndexer(MultiPlatformOp):
         defer_expansion: bool = False,
         rows_per_request: int = 1,
     ) -> torch.Tensor:
-        # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
-        # their scores, and never reads past a row's length.
+        # fast_topk and gvr_2 (k = 512) write 0..length-1 for rows that fit k without
+        # reading their scores, and never read past a row's length.
         use_fast_topk = (
             not _is_npu
             and q.is_cuda
@@ -639,18 +642,23 @@ class QSAIndexer(MultiPlatformOp):
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
             # skip the generic zero-fill + subtract.
-            from sglang.kernels.ops.attention.fast_topk import fast_topk
-
-            block_indices = fast_topk(
-                logits,
-                (
-                    compressed_lengths
-                    if compressed_lengths.dtype == torch.int32
-                    else compressed_lengths.to(torch.int32)
-                ),
-                topk=self.block_topk,
-                row_starts=None,
+            lengths = (
+                compressed_lengths
+                if compressed_lengths.dtype == torch.int32
+                else compressed_lengths.to(torch.int32)
             )
+            if _use_gvr2_decode_topk and logits.numel():
+                from flashinfer import top_k_varlen
+
+                block_indices = top_k_varlen(
+                    logits, lengths, self.block_topk, backend="gvr_2"
+                )[0]
+            else:
+                from sglang.kernels.ops.attention.fast_topk import fast_topk
+
+                block_indices = fast_topk(
+                    logits, lengths, topk=self.block_topk, row_starts=None
+                )
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
             block_indices = qsa_fast_topk(

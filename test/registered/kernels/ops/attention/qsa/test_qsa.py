@@ -1526,6 +1526,47 @@ def test_qsa_triton_block_expansion_matches_torch_reference():
     assert torch.equal(actual, expected)
 
 
+def test_qsa_decode_topk_selects_only_scored_columns(monkeypatch):
+    """Decode top-k never reads unscored columns: rows that fit k come back as their
+    whole range and longer rows as their top k, valid indices before -1 padding."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(0)
+    lengths = [1, 300, BLOCK_TOPK, BLOCK_TOPK + 1, 5000, 30000]
+    num_cols = 32768
+    # qsa_mqa_decode leaves rows that fit k and columns past a row's length unset.
+    logits = torch.full((len(lengths), num_cols), float("nan"), device="cuda")
+    for row, length in enumerate(lengths):
+        if length > BLOCK_TOPK:
+            logits[row, :length] = torch.randperm(length, device="cuda").float()
+
+    monkeypatch.setattr(
+        qsa_indexer_module, "qsa_mqa_decode", lambda *args, **kwargs: logits
+    )
+    lengths_t = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    indexer = SimpleNamespace(block_topk=BLOCK_TOPK, index_n_heads=4)
+    actual = QSAIndexer.select_decode_tokens(
+        indexer,
+        q=logits,
+        compressed_cache=logits,
+        compressed_page_table=lengths_t,
+        compressed_lengths=lengths_t,
+        max_model_len=num_cols,
+        query_positions=lengths_t,
+        sequence_lengths=lengths_t,
+        defer_expansion=True,
+    )
+
+    for row, length in enumerate(lengths):
+        count = min(length, BLOCK_TOPK)
+        if length > BLOCK_TOPK:
+            expected = torch.topk(logits[row, :length], count).indices
+        else:
+            expected = torch.arange(length, device="cuda")
+        assert torch.equal(actual[row, :count].sort().values, expected.sort().values)
+        assert bool((actual[row, count:] == -1).all())
+
+
 def test_qsa_decode_mqa_reads_paged_cache():
     torch.manual_seed(7)
     q = torch.randn(2, 4, 128, dtype=torch.bfloat16)
