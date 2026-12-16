@@ -70,6 +70,7 @@ def _workspace(width: int, lowrank: int, device: torch.device):
                 splits * MAX_ROWS * lowrank, dtype=torch.float32, device=device
             ),
             torch.empty(MAX_ROWS * lowrank, dtype=torch.bfloat16, device=device),
+            torch.zeros(2, dtype=torch.uint32, device=device),
         )
         _workspace_cache[key] = ws
     return ws
@@ -81,6 +82,7 @@ def hc_mix_rows(
     w_up: torch.Tensor,
     hc_count: int,
     hidden_size: int,
+    fused: bool = True,
 ) -> torch.Tensor:
     rows, width = hyper_input_normed.shape
     lowrank = w_down.shape[0]
@@ -89,8 +91,8 @@ def hc_mix_rows(
         dtype=hyper_input_normed.dtype,
         device=hyper_input_normed.device,
     )
-    partial, h = _workspace(width, lowrank, hyper_input_normed.device)
+    partial, h, sync = _workspace(width, lowrank, hyper_input_normed.device)
     _jit_module(hc_count, hidden_size, lowrank).run(
-        hyper_input_normed, w_down, w_up, partial, h, out
+        hyper_input_normed, w_down, w_up, partial, h, out, sync, fused
     )
     return out

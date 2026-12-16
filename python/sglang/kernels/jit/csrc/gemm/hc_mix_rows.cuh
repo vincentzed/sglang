@@ -123,6 +123,7 @@ struct Params {
   float* partial;        // [HC * H / kKSlice, M, L]
   bf16_t* h;             // [M, L]
   bf16_t* out;           // [M, H]
+  uint32_t* sync;        // fused kernel's grid barrier: [arrivals, generation], zero-initialized once
   int rows;
 };
 
@@ -249,6 +250,147 @@ __global__ __launch_bounds__(kThreads) void up_kernel(const Params __grid_consta
   }
 }
 
+
+SGL_DEVICE uint32_t ld_acquire_gpu(const uint32_t* addr) {
+  uint32_t v;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(addr) : "memory");
+  return v;
+}
+
+// Sense-free grid barrier: the last arrival resets the count and bumps the generation, so CUDA graph replays need
+// no reset. Every CTA must be resident: one CTA per SM, gridDim.x <= SM count, no PDL trigger before the last barrier.
+SGL_DEVICE void grid_barrier(uint32_t* sync) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const uint32_t gen = ld_acquire_gpu(sync + 1);
+    __threadfence();
+    if (atomicAdd(sync, 1u) == gridDim.x - 1) {
+      sync[0] = 0;
+      __threadfence();
+      atomicAdd(sync + 1, 1u);
+    } else {
+      while (ld_acquire_gpu(sync + 1) == gen)
+        __nanosleep(20);
+    }
+    __threadfence();
+  }
+  __syncthreads();
+}
+
+// One persistent kernel: CTA b owns down unit b (split b % kSplits, lowrank tile b / kSplits) and output columns
+// [16 b, 16 b + 16); two grid barriers separate down, the fixed-order reduce and up.
+template <int64_t kHc, int64_t kHidden, int64_t kLowrank, bool kUsePDL>
+__global__ __launch_bounds__(kThreads, 1) void fused_kernel(const Params __grid_constant__ p) {
+  constexpr int64_t kWidth = kHc * kHidden;
+  constexpr int kSplits = kWidth / kKSlice;
+  constexpr int kTileRows = kHc * kJTile;
+  constexpr int kScratchStride = kNTile + 8;
+  constexpr int kProdStride = kJTile + 8;
+  static_assert(kHc == 4 && kSplits * (kLowrank / kNTile) == kHidden / kJTile, "one down and one up unit per CTA");
+  extern __shared__ __align__(128) uint8_t smem[];
+  uint8_t* sA = smem;                                                  // X slice, then h; FP32 scratch after MMAs
+  uint8_t* sWd = sA + kMaxRows * kRowBytes;                            // [kNTile][kKSlice]
+  uint8_t* sWu = sWd + kNTile * kRowBytes;                             // [kTileRows][kLowrank]
+  bf16_t* sX = reinterpret_cast<bf16_t*>(sWu + kTileRows * kRowBytes);  // [kMaxRows][kTileRows]
+  const int b = blockIdx.x, s = b % kSplits, n0 = (b / kSplits) * kNTile, j0 = b * kJTile;
+  const int64_t k0 = static_cast<int64_t>(s) * kKSlice;
+  const int rows = p.rows, rows_pad = (rows + 15) / 16 * 16;
+  const int warp = threadIdx.x / 32, group = warp % 4;
+
+  load_rows(sWd, p.w_down + n0 * kWidth + k0, kWidth, kNTile, kNTile);
+  for (int q = threadIdx.x; q < kTileRows * 32; q += kThreads) {
+    const int r = q / 32, c = q % 32;
+    const int64_t g_row = (r / kJTile) * kHidden + j0 + r % kJTile;
+    device::ptx::cp_async_16B(sWu + swz(r, c), p.w_up + g_row * kLowrank + c * 8);
+  }
+  device::PDLWaitPrimary<kUsePDL>();
+  load_rows(sA, p.x + k0, kWidth, rows, rows_pad);
+  for (int q = threadIdx.x; q < rows * kHc * 2; q += kThreads) {
+    const int r = q / (kHc * 2), seg = q % (kHc * 2), c = seg / 2, half = seg % 2;
+    device::ptx::cp_async_16B(
+        sX + r * kTileRows + c * kJTile + half * 8, p.x + r * kWidth + c * kHidden + j0 + half * 8);
+  }
+  device::ptx::cp_async_wait_all();
+  __syncthreads();
+
+  {  // down: this split's partial of the lowrank tile, written to the workspace
+    float acc[8][2][4] = {};
+    warp_mma(sA, sWd, rows_pad / 16, group * 16, (warp / 4) * (kKSteps / 2), acc);
+    __syncthreads();
+    if (fold_k_halves(reinterpret_cast<float*>(sA) + group * 16, kScratchStride, rows, acc)) {
+      float* out = p.partial + static_cast<int64_t>(s) * rows * kLowrank + n0 + group * 16;
+#pragma unroll
+      for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+          for (int e = 0; e < 4; e += 2)
+            if (frag_row(mt, e) < rows)
+              *reinterpret_cast<float2*>(out + frag_row(mt, e) * kLowrank + frag_col(nt, e)) =
+                  make_float2(acc[mt][nt][e], acc[mt][nt][e + 1]);
+    }
+  }
+  grid_barrier(p.sync);
+
+  {  // reduce: this CTA's slice of h, summing the splits in order
+    const int total = rows * kLowrank, per_cta = (total + gridDim.x - 1) / gridDim.x;
+    const int e = b * per_cta + threadIdx.x;
+    if (threadIdx.x < per_cta && e < total) {
+      float v[kSplits];
+#pragma unroll
+      for (int i = 0; i < kSplits; ++i)
+        v[i] = __ldcg(p.partial + i * total + e);
+      float sum = v[0];
+#pragma unroll
+      for (int i = 1; i < kSplits; ++i)
+        sum += v[i];
+      const float a = bf16_round(sum) / kHc;
+      p.h[e] = __float2bfloat16(a * sigmoid(a));
+    }
+  }
+  grid_barrier(p.sync);
+
+  load_rows(sA, p.h, kLowrank, rows, rows_pad);
+  device::ptx::cp_async_wait_all();
+  __syncthreads();
+  {  // up: sigmoid gate times X, averaged over the branches
+    const int branch = group;
+    float acc[8][2][4] = {};
+    warp_mma(sA, sWu, rows_pad / 16, branch * kJTile, (warp / 4) * (kKSteps / 2), acc);
+    __syncthreads();
+    float* prod = reinterpret_cast<float*>(sA) + branch * kMaxRows * kProdStride;
+    if (fold_k_halves(prod, kProdStride, rows, acc)) {
+#pragma unroll
+      for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int r = frag_row(mt, e), jj = frag_col(nt, e);
+            if (r < rows)
+              prod[r * kProdStride + jj] =
+                  sigmoid(bf16_round(acc[mt][nt][e])) * __bfloat162float(sX[r * kTileRows + branch * kJTile + jj]);
+          }
+    }
+    __syncthreads();
+    const float* all = reinterpret_cast<const float*>(sA);
+    for (int q = threadIdx.x; q < rows * (kJTile / 2); q += kThreads) {
+      const int r = q / (kJTile / 2), jj = (q % (kJTile / 2)) * 2;
+      float v[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        float sum = all[r * kProdStride + jj + i];
+#pragma unroll
+        for (int c = 1; c < kHc; ++c)
+          sum += all[(c * kMaxRows + r) * kProdStride + jj + i];
+        v[i] = sum * (1.0f / kHc);
+      }
+      *reinterpret_cast<bf16x2_t*>(p.out + r * kHidden + j0 + jj) = __floats2bfloat162_rn(v[0], v[1]);
+    }
+  }
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
 }  // namespace hc_mix_rows
 
 template <int64_t kHc, int64_t kHidden, int64_t kLowrank, bool kUsePDL>
@@ -260,9 +402,12 @@ struct HcMixRows {
   static constexpr uint32_t kDownSmem = (hc_mix_rows::kMaxRows + hc_mix_rows::kNTile) * hc_mix_rows::kRowBytes;
   static constexpr uint32_t kUpSmem = (hc_mix_rows::kMaxRows + kHc * hc_mix_rows::kJTile) * hc_mix_rows::kRowBytes +
                                       hc_mix_rows::kMaxRows * kHc * hc_mix_rows::kJTile * 2;
+  static constexpr uint32_t kFusedSmem = (hc_mix_rows::kMaxRows + hc_mix_rows::kNTile + kHc * hc_mix_rows::kJTile) *
+                                             hc_mix_rows::kRowBytes +
+                                         hc_mix_rows::kMaxRows * kHc * hc_mix_rows::kJTile * 2;
   using Tensor = tvm::ffi::TensorView;
 
-  static void run(Tensor x, Tensor w_down, Tensor w_up, Tensor partial, Tensor h, Tensor out) {
+  static void run(Tensor x, Tensor w_down, Tensor w_up, Tensor partial, Tensor h, Tensor out, Tensor sync, int64_t fused) {
     using namespace host;
     SymbolicSize m{"num_tokens"};
     SymbolicDevice dev;
@@ -273,6 +418,7 @@ struct HcMixRows {
     TensorMatcher({kSplits * hc_mix_rows::kMaxRows * kLowrank}).with_dtype<fp32_t>().with_device(dev).verify(partial);
     TensorMatcher({hc_mix_rows::kMaxRows * kLowrank}).with_dtype<bf16_t>().with_device(dev).verify(h);
     TensorMatcher({m, kHidden}).with_dtype<bf16_t>().with_device(dev).verify(out);
+    TensorMatcher({2}).with_dtype<uint32_t>().with_device(dev).verify(sync);
     const int64_t rows = m.unwrap();
     RuntimeCheck(rows <= hc_mix_rows::kMaxRows, "hc_mix_rows supports at most 128 rows, got ", rows);
     if (rows == 0) return;
@@ -283,8 +429,16 @@ struct HcMixRows {
         static_cast<float*>(partial.data_ptr()),
         static_cast<bf16_t*>(h.data_ptr()),
         static_cast<bf16_t*>(out.data_ptr()),
+        static_cast<uint32_t*>(sync.data_ptr()),
         static_cast<int>(rows)};
     const auto device_id = dev.unwrap().device_id;
+    if (fused) {
+      constexpr auto kernel = hc_mix_rows::fused_kernel<kHc, kHidden, kLowrank, kUsePDL>;
+      runtime::set_max_dynamic_smem_per_device<kernel>(device_id, kFusedSmem);
+      LaunchKernel(kHidden / hc_mix_rows::kJTile, hc_mix_rows::kThreads, dev.unwrap(), kFusedSmem)
+          .enable_pdl(kUsePDL)(kernel, params);
+      return;
+    }
     constexpr auto down = hc_mix_rows::down_kernel<kHc, kHidden, kLowrank, kUsePDL>;
     constexpr auto reduce = hc_mix_rows::reduce_kernel<kHc, kHidden, kLowrank, kUsePDL>;
     constexpr auto up = hc_mix_rows::up_kernel<kHc, kHidden, kLowrank, kUsePDL>;
