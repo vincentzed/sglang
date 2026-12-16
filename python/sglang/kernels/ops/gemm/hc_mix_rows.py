@@ -1,9 +1,6 @@
-"""HC low-rank mix for 25..128 rows: split-K down, fixed-order reduce + SiLU, up + gate/mix epilogue.
+"""HC low-rank mix for 25..128 rows (HC 4, lowrank 256, BF16): split-K down, fixed-order reduce + SiLU, up + gate.
 
-Covers BF16, HC = 4, lowrank 256, HC * H a multiple of 256 and H a multiple of 16 (Qwen4-35B-A3B: H = 2048);
-mma.sync, tested on SM103 only, so callers gate on the architecture. Deterministic (no atomics); not bit-equal
-to the cuBLAS path it replaces, whose split-K order is opaque. Callers keep hc_mix_splitk below 25 rows
-and the torch.compile path above 128.
+Deterministic, not bit-equal to the cuBLAS chain; mma.sync, tested on SM103, so callers gate on the architecture.
 """
 
 from __future__ import annotations

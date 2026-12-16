@@ -1,9 +1,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/runtime.cuh>
-#include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 
 #include <sgl_kernel/ptx/async.cuh>
@@ -15,13 +13,8 @@
 
 namespace sglang {
 
-// HyperConnection low-rank mix for 25..128 rows (verify-sized batches), as three PDL-chained kernels:
-//   down:   partial[s] = X[:, slice s] @ Wd[:, slice s]^T          (split-K over HC * H, plain FP32 stores)
-//   reduce: h = bf16(silu(bf16(sum_s partial[s]) / HC))             (fixed split order: deterministic)
-//   up:     out = bf16(mean_c(sigmoid(bf16(h @ Wu^T))[:, c] * X[:, c]))
-// Rounding points follow GatedResidual._mix_compute (BF16 GEMM outputs, FP32 pointwise); only the GEMM
-// accumulation order differs. Weights do not depend on the previous kernel, so each kernel prefetches its weight
-// tile before griddepcontrol.wait. One shared workspace: HC sites run in stream order.
+// Rounding points follow GatedResidual._mix_compute (BF16 GEMM outputs, FP32 pointwise); only GEMM order differs.
+// One shared workspace: HC sites run in stream order. Weight tiles are prefetched before griddepcontrol.wait.
 namespace hc_mix_rows {
 
 constexpr int kMaxRows = 128;
