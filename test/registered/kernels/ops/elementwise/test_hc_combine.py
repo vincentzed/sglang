@@ -309,6 +309,8 @@ def test_gated_residual_decode_combine_and_normalize(
     torch.testing.assert_close(mixed, mixed_ref, **_TOLERANCES[dtype])
     torch.testing.assert_close(combined, combined_ref, rtol=0, atol=0)
     torch.testing.assert_close(mixed2, mixed2_ref, **_TOLERANCES[dtype])
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="CUDA-only early gate JIT kernel",

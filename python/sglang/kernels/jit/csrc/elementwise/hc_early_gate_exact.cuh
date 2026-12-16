@@ -20,8 +20,7 @@ struct HcInjectGateParams {
 // Preserve hc_combine's 16B stripes, pair sums, and serial eight-warp fold
 // so gates match hc_combine bit-for-bit while reading normed_residual L2-hot.
 template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float>
-__global__ __launch_bounds__(256) void hc_inject_gate_exact_kernel(
-    const HcInjectGateParams __grid_constant__ params) {
+__global__ __launch_bounds__(256) void hc_inject_gate_exact_kernel(const HcInjectGateParams __grid_constant__ params) {
   using namespace device;
   using Float2 = packed_t<Float>;
   using Storage = AlignedVector<Float2, 4>;
@@ -60,13 +59,15 @@ __global__ __launch_bounds__(256) void hc_inject_gate_exact_kernel(
   __shared__ float smem[kHcCount][kNumWarps];
   if (threadIdx.x % kWarpThreads == 0) {
 #pragma unroll
-    for (int c = 0; c < kHcCount; ++c) smem[c][threadIdx.x / kWarpThreads] = acc[c];
+    for (int c = 0; c < kHcCount; ++c)
+      smem[c][threadIdx.x / kWarpThreads] = acc[c];
   }
   __syncthreads();
   for (uint32_t c = threadIdx.x; c < kHcCount; c += kNumThreads) {
     float total = 0.0f;
 #pragma unroll
-    for (uint32_t w = 0; w < kNumWarps; ++w) total += smem[c][w];
+    for (uint32_t w = 0; w < kNumWarps; ++w)
+      total += smem[c][w];
     params.gates[m * kHcCount + c] = 2.0f / (1.0f + math::exp(-total / kHcCount));
   }
   PDLTriggerSecondary<kUsePDL>();
@@ -136,8 +137,8 @@ struct HcEarlyGateExact {
     TensorMatcher({m, kHcCount}).with_dtype<fp32_t>().with_device(dev).verify(gates);
     if (!m.unwrap()) return;
     const HcInjectGateParams params{x.data_ptr(), inject.data_ptr(), static_cast<float*>(gates.data_ptr())};
-    LaunchKernel(m.unwrap(), 256, dev.unwrap()).enable_pdl(kUsePDL)(
-        hc_inject_gate_exact_kernel<kHcCount, kHiddenSize, kUsePDL, Float>, params);
+    LaunchKernel(m.unwrap(), 256, dev.unwrap())
+        .enable_pdl(kUsePDL)(hc_inject_gate_exact_kernel<kHcCount, kHiddenSize, kUsePDL, Float>, params);
   }
 
   static void apply(Tensor y, Tensor r, Tensor gates, Tensor out) {
@@ -149,10 +150,10 @@ struct HcEarlyGateExact {
     TensorMatcher({m, kWidth}).with_dtype<Float>().with_device(dev).verify(r).verify(out);
     TensorMatcher({m, kHcCount}).with_dtype<fp32_t>().with_device(dev).verify(gates);
     if (!m.unwrap()) return;
-    const HcEarlyApplyParams params{y.data_ptr(), r.data_ptr(), static_cast<const float*>(gates.data_ptr()),
-                                    out.data_ptr()};
-    LaunchKernel(m.unwrap() * kHcCount, kHiddenSize / 16, dev.unwrap()).enable_pdl(kUsePDL)(
-        hc_combine_apply_exact_kernel<kHcCount, kHiddenSize, kUsePDL, Float>, params);
+    const HcEarlyApplyParams params{
+        y.data_ptr(), r.data_ptr(), static_cast<const float*>(gates.data_ptr()), out.data_ptr()};
+    LaunchKernel(m.unwrap() * kHcCount, kHiddenSize / 16, dev.unwrap())
+        .enable_pdl(kUsePDL)(hc_combine_apply_exact_kernel<kHcCount, kHiddenSize, kUsePDL, Float>, params);
   }
 };
 
