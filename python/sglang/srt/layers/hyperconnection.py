@@ -478,9 +478,19 @@ class GatedResidual(nn.Module):
                 hc_inject_gate_exact,
             )
 
-            gates = hc_inject_gate_exact(
-                hyper_input_normed, self.block_inject_weight.weight
-            )
+            stream = self._gate_stream
+            if stream is None:
+                gates = hc_inject_gate_exact(
+                    hyper_input_normed, self.block_inject_weight.weight
+                )
+            else:
+                # Same kernel off the critical path; combine() waits for the stream.
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    gates = hc_inject_gate_exact(
+                        hyper_input_normed, self.block_inject_weight.weight
+                    )
+                hyper_input_normed.record_stream(stream)
             return mixed_input, (hyper_input, hyper_input, _EarlyExactGate(gates))
         partials = None
         stream = self._gate_stream
@@ -601,6 +611,10 @@ class GatedResidual(nn.Module):
                 return hyper_input.to(self.params_dtype)
             block_2d = block_output.reshape(-1, self.hidden_size)
             hyper_2d = hyper_input.reshape(-1, self.hc_count * self.hidden_size)
+            if self._gate_stream is not None:
+                current = torch.cuda.current_stream()
+                current.wait_stream(self._gate_stream)
+                partials.gates.record_stream(current)
             if partials.can_apply(block_2d, hyper_2d, self.hidden_size):
                 from sglang.kernels.ops.elementwise.hc_early_gate_exact import (
                     hc_combine_apply_exact,
