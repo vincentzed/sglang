@@ -20,6 +20,9 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 from sglang.srt.utils.aiter import use_aiter
 
@@ -36,9 +39,14 @@ _HIP_PREFILL_MIX_MIN_ROWS = 2048
 
 class _EarlyExactGate(NamedTuple):
     gates: torch.Tensor
+    # Computed on GatedResidual._gate_stream; the consumer waits for that stream.
+    on_gate_stream: bool = False
 
     def tensor_split(self, sections: int) -> list["_EarlyExactGate"]:
-        return [_EarlyExactGate(g) for g in self.gates.tensor_split(sections)]
+        return [
+            _EarlyExactGate(g, self.on_gate_stream)
+            for g in self.gates.tensor_split(sections)
+        ]
 
     def can_apply(
         self, block_2d: torch.Tensor, hyper_2d: torch.Tensor, hidden_size: int
@@ -479,19 +487,20 @@ class GatedResidual(nn.Module):
             )
 
             stream = self._gate_stream
-            if stream is None:
+            # A breakable prefill graph ends its segments inside the sublayer, before the join.
+            if stream is None or is_in_prefill_graph_scope():
                 gates = hc_inject_gate_exact(
                     hyper_input_normed, self.block_inject_weight.weight
                 )
-            else:
-                # Same kernel off the critical path; combine() waits for the stream.
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    gates = hc_inject_gate_exact(
-                        hyper_input_normed, self.block_inject_weight.weight
-                    )
-                hyper_input_normed.record_stream(stream)
-            return mixed_input, (hyper_input, hyper_input, _EarlyExactGate(gates))
+                return mixed_input, (hyper_input, hyper_input, _EarlyExactGate(gates))
+            # Same kernel off the critical path; combine() waits for the stream.
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                gates = hc_inject_gate_exact(
+                    hyper_input_normed, self.block_inject_weight.weight
+                )
+            hyper_input_normed.record_stream(stream)
+            return mixed_input, (hyper_input, hyper_input, _EarlyExactGate(gates, True))
         partials = None
         stream = self._gate_stream
         if (
@@ -611,7 +620,7 @@ class GatedResidual(nn.Module):
                 return hyper_input.to(self.params_dtype)
             block_2d = block_output.reshape(-1, self.hidden_size)
             hyper_2d = hyper_input.reshape(-1, self.hc_count * self.hidden_size)
-            if self._gate_stream is not None:
+            if partials.on_gate_stream:
                 current = torch.cuda.current_stream()
                 current.wait_stream(self._gate_stream)
                 partials.gates.record_stream(current)
