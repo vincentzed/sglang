@@ -193,7 +193,7 @@ def test_hc_combine_split(hidden_size, num_tokens):
     not _IS_CUDA_SM90_PLUS, reason="hc_combine_decode requires CUDA SM90+ (PDL)"
 )
 @pytest.mark.parametrize("hidden_size", [2048, 2560])
-@pytest.mark.parametrize("num_tokens", [1, 4, 8, 32])
+@pytest.mark.parametrize("num_tokens", [1, 4, 8, 32, 33, 64, 128])
 def test_hc_combine_decode_apply(hidden_size, num_tokens):
     dtype = torch.bfloat16
     block_output, residual, normed_residual, inject_weight = _make_inputs(
@@ -218,7 +218,7 @@ def test_hc_combine_decode_apply(hidden_size, num_tokens):
 )
 @pytest.mark.parametrize("hidden_size", [2048, 2560])
 @pytest.mark.parametrize("per_branch_norm", [False, True])
-@pytest.mark.parametrize("num_tokens", [1, 4, 5, 16, 32])
+@pytest.mark.parametrize("num_tokens", [1, 4, 5, 16, 32, 48, 128])
 def test_hc_combine_apply_norm_decode(hidden_size, per_branch_norm, num_tokens):
     from sglang.srt.layers.hyperconnection import GroupedGemmaRMSNorm
 
@@ -264,7 +264,7 @@ def test_hc_combine_apply_norm_decode(hidden_size, per_branch_norm, num_tokens):
 )
 @pytest.mark.parametrize("hidden_size", [2048, 2560])
 @pytest.mark.parametrize("per_branch_norm", [False, True])
-@pytest.mark.parametrize("num_tokens", [1, 4, 8, 32])
+@pytest.mark.parametrize("num_tokens", [1, 4, 8, 32, 48, 128])
 def test_gated_residual_decode_combine_and_normalize(
     hidden_size, per_branch_norm, num_tokens
 ):
@@ -403,45 +403,47 @@ def test_gated_residual_early_gate_integration():
         GroupedGemmaRMSNorm(HC_COUNT * hs, group_size=hs).cuda().to(torch.bfloat16)
     )
 
-    # M=32 stays below the M>32 threshold (no _EarlyExactGate).
-    x32 = torch.randn(32, HC_COUNT * hs, dtype=torch.bfloat16, device="cuda")
-    _, res32 = hc.mix(x32)
-    assert not isinstance(res32[2], _EarlyExactGate)
+    # M=128 stays on the decode combine (no _EarlyExactGate).
+    x_dec = torch.randn(128, HC_COUNT * hs, dtype=torch.bfloat16, device="cuda")
+    _, res_dec = hc.mix(x_dec)
+    assert not isinstance(res_dec[2], _EarlyExactGate)
 
-    # M=33 activates _EarlyExactGate and matches hc_combine bit-for-bit across
+    # M=129 activates _EarlyExactGate and matches hc_combine bit-for-bit across
     # combine(), combine_and_normalize(), non-contiguous block_output, and 3D views.
-    x33 = torch.randn(33, HC_COUNT * hs, dtype=torch.bfloat16, device="cuda")
-    x33_normed = hc.hc_norm(x33)
-    _, res33 = hc.mix(x33)
-    assert isinstance(res33[2], _EarlyExactGate)
+    x_exact = torch.randn(129, HC_COUNT * hs, dtype=torch.bfloat16, device="cuda")
+    x_exact_normed = hc.hc_norm(x_exact)
+    _, res_exact = hc.mix(x_exact)
+    assert isinstance(res_exact[2], _EarlyExactGate)
 
-    y33 = torch.randn(33, hs, dtype=torch.bfloat16, device="cuda")
-    want33 = hc_combine(
-        y33, x33, x33_normed, hc.block_inject_weight.weight, HC_COUNT, hs
+    y_exact = torch.randn(129, hs, dtype=torch.bfloat16, device="cuda")
+    want_exact = hc_combine(
+        y_exact, x_exact, x_exact_normed, hc.block_inject_weight.weight, HC_COUNT, hs
     )
-    got33 = hc.combine(y33, res33)
-    assert torch.equal(got33.view(torch.int16), want33.view(torch.int16))
+    got_exact = hc.combine(y_exact, res_exact)
+    assert torch.equal(got_exact.view(torch.int16), want_exact.view(torch.int16))
 
-    got33_cn, prep = hc.combine_and_normalize(y33, res33, next_norm)
+    got_exact_cn, prep = hc.combine_and_normalize(y_exact, res_exact, next_norm)
     assert prep is None
-    assert torch.equal(got33_cn.view(torch.int16), want33.view(torch.int16))
+    assert torch.equal(got_exact_cn.view(torch.int16), want_exact.view(torch.int16))
 
     # Non-contiguous block_output retains exact CUDA parity.
-    y33_nc = y33.t().contiguous().t()
-    assert not y33_nc.is_contiguous()
-    got33_nc = hc.combine(y33_nc, res33)
-    assert torch.equal(got33_nc.view(torch.int16), want33.view(torch.int16))
+    y_exact_nc = y_exact.t().contiguous().t()
+    assert not y_exact_nc.is_contiguous()
+    got_exact_nc = hc.combine(y_exact_nc, res_exact)
+    assert torch.equal(got_exact_nc.view(torch.int16), want_exact.view(torch.int16))
 
-    # 3D view [33, 1, H] flattens cleanly without broadcast corruption.
-    res33_3d = (res33[0].unsqueeze(1), res33[1].unsqueeze(1), res33[2])
-    got33_3d = hc.combine(y33.unsqueeze(1), res33_3d)
-    assert got33_3d.shape == (33, 1, HC_COUNT * hs)
-    assert torch.equal(got33_3d.squeeze(1).view(torch.int16), want33.view(torch.int16))
+    # 3D view [129, 1, H] flattens cleanly without broadcast corruption.
+    res_exact_3d = (res_exact[0].unsqueeze(1), res_exact[1].unsqueeze(1), res_exact[2])
+    got_exact_3d = hc.combine(y_exact.unsqueeze(1), res_exact_3d)
+    assert got_exact_3d.shape == (129, 1, HC_COUNT * hs)
+    assert torch.equal(
+        got_exact_3d.squeeze(1).view(torch.int16), want_exact.view(torch.int16)
+    )
 
     # Empty TP shard (M=0) returns empty residual cleanly.
-    empty_gate = res33[2].tensor_split(40)[-1]
-    empty_r = x33[:0]
-    empty_y = y33[:0]
+    empty_gate = res_exact[2].tensor_split(40)[-1]
+    empty_r = x_exact[:0]
+    empty_y = y_exact[:0]
     out_empty = hc.combine(empty_y, (empty_r, empty_r, empty_gate))
     assert out_empty.shape == (0, HC_COUNT * hs)
     assert out_empty.dtype == torch.bfloat16
@@ -450,7 +452,7 @@ def test_gated_residual_early_gate_integration():
     from unittest.mock import patch
 
     with patch("torch.compiler.is_compiling", return_value=True):
-        _, res_compiled = hc.mix(x33)
+        _, res_compiled = hc.mix(x_exact)
     assert not isinstance(res_compiled[2], _EarlyExactGate)
 
 

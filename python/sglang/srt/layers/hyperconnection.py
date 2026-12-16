@@ -20,6 +20,9 @@ from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_weights_supported,
     weight_cache_key,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 from sglang.srt.utils.aiter import use_aiter
 
@@ -32,6 +35,18 @@ _HIP_COMBINE_NORM_MAX_ROWS = 512
 # From here the BLAS + fused-epilogue mix beats the torch.compile one on MI355X
 # (87 vs 129 us at 4096 rows; 44 vs 39 us at 1024).
 _HIP_PREFILL_MIX_MIN_ROWS = 2048
+# Up to this many rows the inject gate runs on the HC gate stream and the combine fuses the
+# next norm (hc_combine_decode); larger sites use the exact gate. Both match hc_combine bit
+# for bit, so the cut only moves work.
+_DECODE_COMBINE_MAX_ROWS = 128
+
+
+def _gate_stream_rows(rows: int) -> bool:
+    # A breakable prefill graph ends its segments inside the sublayer, before combine()
+    # joins the gate stream; past 32 rows prefill graphs keep the exact gate.
+    return 1 <= rows <= 32 or (
+        rows <= _DECODE_COMBINE_MAX_ROWS and not is_in_prefill_graph_scope()
+    )
 
 
 class _EarlyExactGate(NamedTuple):
@@ -459,6 +474,16 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        stream = self._gate_stream
+        use_gate_stream = (
+            stream is not None
+            and hyper_input.is_cuda
+            and hyper_input.ndim == 2
+            and _gate_stream_rows(hyper_input.shape[0])
+            and hyper_input.dtype == torch.bfloat16
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+        )
         if (
             self.block_inject_weight is not None
             and self._jit_combine_ok
@@ -466,6 +491,7 @@ class GatedResidual(nn.Module):
             and not torch.compiler.is_compiling()
             and hyper_input_normed.ndim == 2
             and hyper_input_normed.shape[0] > 32
+            and not use_gate_stream
             and self.hidden_size % 512 == 0
             and self.hidden_size <= 4096
             and hyper_input_normed.is_cuda
@@ -483,16 +509,7 @@ class GatedResidual(nn.Module):
             )
             return mixed_input, (hyper_input, hyper_input, _EarlyExactGate(gates))
         partials = None
-        stream = self._gate_stream
-        if (
-            stream is not None
-            and hyper_input.is_cuda
-            and hyper_input.ndim == 2
-            and 1 <= hyper_input.shape[0] <= 32
-            and hyper_input.dtype == torch.bfloat16
-            and self.block_inject_weight.weight.dtype == torch.bfloat16
-            and not torch.compiler.is_compiling()
-        ):
+        if use_gate_stream:
             from sglang.kernels.ops.elementwise.hc_combine_decode import hc_combine_gate
 
             stream.wait_stream(torch.cuda.current_stream())

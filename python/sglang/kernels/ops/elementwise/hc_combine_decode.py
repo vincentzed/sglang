@@ -1,7 +1,7 @@
 """Separate HC gate preparation and combine, with optional next-branch norm.
 
 Supports four branches of 2048 or 2560 BF16 values (both per-branch and shared
-norm weights) for decode/verify batches up to 32 rows. Gate partials belong to
+norm weights) for decode/verify batches up to 128 rows. Gate partials belong to
 each invocation, so overlapping sublayers never reuse them.
 """
 
