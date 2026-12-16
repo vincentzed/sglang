@@ -142,6 +142,7 @@ for _op in ("mamba.fused_lfm_short_conv_prefill", "mamba.fused_lfm_short_conv_de
         _op, KernelBackend.TRITON, module="lfm_short_conv", capabilities=CUDA_ONLY
     )
 del _op
+_register_op("mamba.gdn_verify_conv", KernelBackend.JIT, capabilities=CUDA_ONLY)
 _register_op(
     "mamba.fill_track_conv_indices",
     KernelBackend.TRITON,
