@@ -50,7 +50,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec
+from sglang.srt.runtime_context import get_disagg, get_exec, get_serving
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -991,7 +991,8 @@ class MambaComponent(TreeComponent):
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
         """Below checkpoint level 3 a running request publishes a state only at
-        its branching point or, on a PD prefill worker, once its prompt is complete.
+        its branching point or, when its finished insert keeps only the prompt
+        (a PD prefill worker or --strip-thinking-cache), once its prompt is complete.
         A sliding-window tree keeps every chunk: prefill frees window rows only
         behind a checkpoint the tree takes. A streaming turn that publishes its
         KV keeps every checkpoint: its finish inserts nothing."""
@@ -1008,10 +1009,11 @@ class MambaComponent(TreeComponent):
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
-        return not (
-            get_disagg().disaggregation_mode == "prefill"
-            and completed_len >= len(req.origin_input_ids)
-        )
+        prompt_len = len(req.origin_input_ids)
+        if get_disagg().disaggregation_mode == "prefill":
+            return completed_len < prompt_len
+        # A retracted request re-prefills its outputs too, which the finish frees.
+        return not (get_serving().strip_thinking_cache and completed_len == prompt_len)
 
     # A state-only block-bidirectional prefill ends where its key ends,
     # so keeping its exact state spares later questions a recompute.

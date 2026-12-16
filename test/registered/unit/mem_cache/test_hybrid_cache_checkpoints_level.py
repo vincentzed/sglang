@@ -26,7 +26,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.runtime_context import get_context, get_disagg
+from sglang.srt.runtime_context import get_context, get_disagg, get_serving
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
@@ -230,17 +230,43 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     cache.unlock(req.lock)
                     cache.sanity_check()
 
-    def test_level2_publishes_complete_prompt_on_prefill_worker(self):
-        cache, allocator, pool = _build(2)
-        with get_disagg().override(disaggregation_mode="prefill"):
-            partial = _running_req(cache, allocator, pool, up_to=8)
-            cache.checkpoint(partial, up_to=8)
-            self.assertEqual(_cached_len(cache, PROMPT), 0)
+    def test_level2_publishes_complete_prompt_when_finish_keeps_only_prompt(self):
+        """A PD prefill worker and --strip-thinking-cache keep only the prompt at
+        finish, so the next turn resumes at the prompt end only if prefill published it."""
+        for name, keeps_only_prompt in (
+            (
+                "pd_prefill",
+                lambda: get_disagg().override(disaggregation_mode="prefill"),
+            ),
+            (
+                "strip_thinking",
+                lambda: get_serving().override(strip_thinking_cache=True),
+            ),
+        ):
+            with self.subTest(name):
+                cache, allocator, pool = _build(2)
+                with keeps_only_prompt():
+                    partial = _running_req(cache, allocator, pool, up_to=8)
+                    cache.checkpoint(partial, up_to=8)
+                    self.assertEqual(_cached_len(cache, PROMPT), 0)
 
+                    req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+                    cache.checkpoint(req, up_to=len(PROMPT))
+                self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+                cache.unlock(req.lock)
+                cache.sanity_check()
+
+    def test_strip_thinking_publishes_nothing_past_the_prompt(self):
+        """A retracted request re-prefills its outputs, which its finish frees as
+        overallocated, so no state or KV past the prompt may enter the tree."""
+        cache, allocator, pool = _build(2)
+        with get_serving().override(strip_thinking_cache=True):
             req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+            req.origin_input_ids = array("q", PROMPT[:12])
+            req.output_ids = array("q", PROMPT[12:])
+            req.refresh_fill_ids()
             cache.checkpoint(req, up_to=len(PROMPT))
-        self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
-        cache.unlock(req.lock)
+        self.assertEqual(_cached_len(cache, PROMPT), 0)
         cache.sanity_check()
 
     def test_deferred_frees_hold_a_trimmed_state_not_a_duplicate_checkpoint(self):
