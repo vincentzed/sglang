@@ -232,7 +232,6 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "decode_state_free_radix_default",
                     "mamba_radix_cache_strategy",
                     "mamba_full_memory_ratio",
-                    "hybrid_cache_checkpoints_level",
                     "ple_offload_embedding",
                     "speculative_moe_runner_backend",
                     "speculative_moe_a2a_backend",
@@ -1707,10 +1706,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         def kv_dtype(*args, **kw):
             return kv_overrides(*args, **kw).get("kv_cache_dtype")
 
-        level = "hybrid_cache_checkpoints_level"
-        self.assertEqual(kv_overrides()[level], 3)
-        self.assertNotIn(level, kv_overrides(strip_thinking_cache=True))
-        self.assertNotIn(level, kv_overrides(disaggregation_mode="prefill"))
         self.assertEqual(kv_dtype(), "fp4_e4m3_block16")
         self.assertEqual(kv_dtype("qwen4"), "fp4_e4m3_block16")
         self.assertIsNone(kv_dtype(None))

@@ -127,8 +127,8 @@ Top kernels in the GPU-only window (share of window; sum 140% because of PDL and
 
 ## Recommended launch (what the final row measured)
 
-The launch above plus `--strip-thinking-cache`, on branch `qwen4-sota-v2`. Without that flag the branch runs
-opt3's level 3 and gets none of opt4's gain.
+The launch above plus `--strip-thinking-cache`, on branch `qwen4-sota-v2`. Without that flag the branch keeps
+checkpoint level 2's default behavior and gets none of opt4's gain.
 
 ## Verdicts
 
@@ -142,10 +142,9 @@ opt3's level 3 and gets none of opt4's gain.
 - opt3 checkpoint level 3: 1410 of 1487 turns now resume at the previous prompt end (337 before), but the
   decode-boundary states fill the 1024 Mamba slots and 18 large sessions (5.35M tokens, median TTFT 7.3 s)
   lost their whole prefix; E2E flat (-1.6% / +0.3%), TTFT p90 +41%, ITL p90 -18%. Superseded by opt4 and
-  inactive under `--strip-thinking-cache` (d9b23dd4a8). Revert approved; the revert commit is not on the
-  branch yet because the repo tooling holds reverts of measured perf commits for a direct confirmation. When it
-  lands, d9b23dd4a8 goes with it: it only switches opt3 off under `--strip-thinking-cache`. The final measured
-  configuration ran with `--strip-thinking-cache`, where opt3 was inactive, so the final numbers stand without it.
+  inactive under `--strip-thinking-cache` (d9b23dd4a8). REVERTED (owner-approved) together with d9b23dd4a8,
+  which only switched opt3 off under `--strip-thinking-cache`. The final measured configuration ran with
+  `--strip-thinking-cache`, where opt3 was inactive, so the final numbers stand without it.
 - opt4 prompt-end state under `--strip-thinking-cache`: KEPT. On the retry run (6711), prefilled tokens 13.2M ->
   6.5M (3.2% of prompt tokens; AgentX's theoretical floor is 3.6%), whole-prefix misses 41 -> 1, 1,547 -> 1,665
   requests served in 1200 s; +53.4% E2E-norm p90, +10.8% tokens/GPU-s, gate passed. Needs `--strip-thinking-cache` in the launch:
