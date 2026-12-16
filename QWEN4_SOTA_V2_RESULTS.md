@@ -155,3 +155,15 @@ opt3's level 3 and gets none of opt4's gain.
 - Smaller prefill chunks with a decode round between prefill batches (launch change): -8.0% / -0.4%; not adopted.
 - Host overhead and CUDA-graph coverage: no action; the GPU is busy 98.4% of the decode window and every
   forward already runs in a graph.
+
+## Not done (next candidates, by expected size)
+
+- Decode is now about 70% of the GPU. Its largest kernels are the BF16 dense split-K linears (19%), the HC mix
+  split-K pair (16%, about 7 us per mix against a sub-microsecond weight read) and the lm_head (11%, four calls per
+  step, three of them for MTP drafts). A fused HC mix and a cheaper draft lm_head are the largest single targets.
+- MTP depth was not re-measured with real acceptance: going from 3 to 5 steps adds two draft forwards (each one
+  MTP layer plus a 156 us lm_head on a step of about 6 ms) for an accept-length gain of about 10%, so it was
+  judged a wash; DFlash2 (real AL 2.90 vs 2.65) measured flat.
+- Prefill is now about 23% of the GPU; a third of a typical prefill is the Triton sparse-attention kernel
+  (`_sparse_gqa_chunk_prefill`, about 1 ms per QSA layer for 2.3k tokens). Open PR #53258 moves it to FlashInfer's
+  block-sparse prefill.
