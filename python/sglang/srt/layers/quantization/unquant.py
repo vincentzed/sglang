@@ -252,8 +252,10 @@ _run_warp_splitk_dense = None
 _enable_bf16_splitk_gemm = False
 _mm_bf16 = None
 _flashinfer_autotuner = None
-# CuTe DSL tactics lose to the hand tables and TGV/cuBLAS at M = 24/32.
-_BF16_LOW_M_AUTOTUNE_MAX_M = 16
+# Autotuned CuTe DSL tactics up to M = 32. On B300 (CUPTI, CUDA graph, cold L2) at Qwen4-35B-A3B's
+# TP1 shapes and M = 20-32 they beat the TGV/cuBLAS fallback by 0.2-2.3 us per call (e.g. N=1024,
+# K=2048: 3.5 vs 5.4-5.8 us; N=2048, K=4096: 6.0 vs 7.1 us).
+_BF16_LOW_M_AUTOTUNE_MAX_M = 32
 # FlashInfer's cute-dsl mm_bf16 raises, rather than falling back, unless K % CTA_K == 0.
 _CUTE_DSL_BF16_CTA_K = 128
 
