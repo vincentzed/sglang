@@ -725,9 +725,8 @@ class QSAIndexer(MultiPlatformOp):
                     logits, lengths, topk=self.block_topk, row_starts=None
                 )
         else:
-            row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
-            block_indices = qsa_fast_topk(
-                logits, row_starts, compressed_lengths, topk=self.block_topk
+            block_indices = qsa_fast_topk_zero_start(
+                logits, compressed_lengths, topk=self.block_topk
             )
         if defer_expansion:
             return block_indices

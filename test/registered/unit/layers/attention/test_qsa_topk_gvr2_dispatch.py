@@ -36,6 +36,9 @@ class _Fake:
     def data_ptr(self) -> int:
         return self._p
 
+    def numel(self) -> int:
+        return self.shape[0] * self.shape[1] if self.ndim == 2 else self.shape[0]
+
     def to(self, *a, **kw):
         return self
 
@@ -127,21 +130,22 @@ class TestQsaTopkGvr2Dispatch(CustomTestCase):
             (mins, len(ragged), ragged[0]["deterministic"]), ([0], 1, True)
         )
 
-        # Regular Blackwell mode: gvr_2 + min_scored_len=512.
+        # Regular Blackwell mode: decode keeps its own gvr_2 call + min_scored_len=512.
         lg, ln = _Fake((8, 2048)), torch.full((8,), 2048, dtype=I32)
         exp, mins, gcalls = torch.zeros((8, 512), dtype=I32), [], []
-        out = self._run_decode(
-            lg,
-            ln,
-            2048,
-            env_kw=dict(
-                gvr2=(
-                    lambda *a, **k: gcalls.append(k) or (exp, None),
-                    lambda *a, **k: 1,
-                )
-            ),
-            fake_mqa=mqa,
-        )
+        fi = ModuleType("flashinfer")
+        fi.top_k_varlen = lambda *a, **k: gcalls.append(k) or (exp, None)
+        with mock.patch.object(qi, "_use_gvr2_decode_topk", True):
+            out = self._run_decode(
+                lg,
+                ln,
+                2048,
+                env_kw=dict(
+                    err=AssertionError("decode skips the helper"),
+                    mods={"flashinfer": fi},
+                ),
+                fake_mqa=mqa,
+            )
         self.assertIs(out, exp)
         self.assertEqual((mins, gcalls[0]["backend"]), ([512], "gvr_2"))
 
