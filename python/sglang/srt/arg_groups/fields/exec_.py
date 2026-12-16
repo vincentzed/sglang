@@ -628,6 +628,7 @@ class ExecMamba(msgspec.Struct):
             "sliding-window layers still checkpoint every chunk. 3: every "
             "prefill chunk and decode tracking boundary.",
             choices=[2, 3],
+            resolvable=True,
         ),
     ] = 2
     enable_mamba_cache_stochastic_rounding: A[

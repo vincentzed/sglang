@@ -232,6 +232,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "decode_state_free_radix_default",
                     "mamba_radix_cache_strategy",
                     "mamba_full_memory_ratio",
+                    "hybrid_cache_checkpoints_level",
                     "ple_offload_embedding",
                     "speculative_moe_runner_backend",
                     "speculative_moe_a2a_backend",

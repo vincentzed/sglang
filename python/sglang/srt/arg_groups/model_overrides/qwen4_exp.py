@@ -189,4 +189,8 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     # multi-turn prefixes stay resident. Yields to an explicit value.
     if cfg.max_mamba_cache_size is None and cfg.mamba_full_memory_ratio is None:
         overrides["mamba_full_memory_ratio"] = 0.4
+    # A follow-up turn re-renders the previous answer, so it leaves the cached path
+    # at the previous prompt's end; level 2 keeps no state there.
+    if cfg.disaggregation_mode == "null":
+        overrides["hybrid_cache_checkpoints_level"] = 3
     return overrides
