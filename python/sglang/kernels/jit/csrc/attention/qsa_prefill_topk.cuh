@@ -1,5 +1,5 @@
 // QSA (Qwen4-Exp) prefill block selection over packed FP8 E4M3 keys: per row, the 512 keys with the largest sum of
-// relu(q . key) over 4 index heads, ties to the lower key index; rows with at most 512 keys get 0..len-1, then -1.
+// relu(q . key) over 4 index heads, ties to the higher key index; rows with at most 512 keys get 0..len-1, then -1.
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -324,6 +324,11 @@ SGL_DEVICE void scan(
   const bool issuer = warp == kEpiWarps;
   const int num_tiles = (seg_len + kTileSpan - 1) / kTileSpan;
   const int mine = first < num_tiles ? (num_tiles - first + step - 1) / step : 0;
+  // The limited tie collection keeps the first ties it meets; scanning from the row's end keeps the highest indices.
+  const auto tile_at = [&](const int j) {
+    const int t = first + j * step;
+    return kMode == kCollectLimited ? num_tiles - 1 - t : t;
+  };
   const uint32_t g0 = sh.mma_count;
   uint8_t* s_k = smem + kQBytes;
   int act = 0, shift = 0, limit = INT_MAX;
@@ -345,9 +350,9 @@ SGL_DEVICE void scan(
   for (int r = 0; r < kWarpRows; ++r)
     los[r] = __shfl_sync(kFull, lo, r);
   if (!issuer) {
-    if (mine > 0) load_keys(p, s_k, seg_start + first * kTileSpan, kKeyStep);
+    if (mine > 0) load_keys(p, s_k, seg_start + tile_at(0) * kTileSpan, kKeyStep);
     cp_async_commit();
-    if (mine > 1) load_keys(p, s_k + kTileBytes, seg_start + (first + step) * kTileSpan, kKeyStep);
+    if (mine > 1) load_keys(p, s_k + kTileBytes, seg_start + tile_at(1) * kTileSpan, kKeyStep);
     cp_async_commit();
   }
   const auto qdesc = tcgen05::make_desc_kmajor_sw128(smem);
@@ -383,13 +388,13 @@ SGL_DEVICE void scan(
         open = lane < kWarpRows && act > 0 && *reinterpret_cast<volatile uint32_t*>(count_of(p, grow)) < limit;
         device::ptx::bar_sync(2, kEpiThreads);
       }
-      const int tile_pos = (first + (n - 1) * step) * kTileKeys;
+      const int tile_pos = tile_at(n - 1) * kTileKeys;
       const int pos = (tile_pos + key_in_tile) * kKeyStep;
       epilogue<kMode>(
           p, sh, hist, g - 1, row0, pos, act, lo, hi, shift, open, (tile_pos + kTileKeys - 1) * kKeyStep, los);
     }
     if (n + 2 < mine) {
-      load_keys(p, s_k + ((n + 2) % kStages) * kTileBytes, seg_start + (first + (n + 2) * step) * kTileSpan, kKeyStep);
+      load_keys(p, s_k + ((n + 2) % kStages) * kTileBytes, seg_start + tile_at(n + 2) * kTileSpan, kKeyStep);
     }
     cp_async_commit();
   }
@@ -643,21 +648,21 @@ SGL_DEVICE void pick_row(
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1)
     ties += __shfl_xor_sync(kFull, ties, o);
-  uint32_t cut = 0xffffffffu;
+  uint32_t cut = 0;
   if (ties > need) {
     uint32_t a = 0, b = 0xffffffffu;
     while (a < b) {
-      const uint32_t mid = a + (b - a) / 2;
+      const uint32_t mid = a + static_cast<uint32_t>((static_cast<uint64_t>(b) - a + 1) / 2);
       int n = 0;
       for (int i = lane; i < count; i += 32)
-        n += keys[i] == prefix && idx[i] <= mid;
+        n += keys[i] == prefix && idx[i] >= mid;
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1)
         n += __shfl_xor_sync(kFull, n, o);
       if (n >= need) {
-        b = mid;
+        a = mid;
       } else {
-        a = mid + 1;
+        b = mid - 1;
       }
     }
     cut = a;
@@ -668,7 +673,7 @@ SGL_DEVICE void pick_row(
     const int i = i0 + lane;
     const uint32_t key = i < count ? keys[i] : 0u;
     const bool tie = i < count && key == prefix;
-    const bool take = i < count && (key > prefix || (tie && idx[i] <= cut));
+    const bool take = i < count && (key > prefix || (tie && idx[i] >= cut));
     const unsigned m = __ballot_sync(kFull, take);
     if (take) out[written + __popc(m & below)] = static_cast<int32_t>(idx[i]);
     written += __popc(m);
@@ -787,18 +792,18 @@ SGL_DEVICE void pick_row_block(
   for (int i = tid; i < count; i += kPickRowThreads)
     local += keys[i] == prefix;
   const int ties = static_cast<int>(block_sum(local, red));
-  uint32_t cut = 0xffffffffu;
+  uint32_t cut = 0;
   if (ties > need) {
     uint32_t a = 0, b = 0xffffffffu;
     while (a < b) {
-      const uint32_t mid = a + (b - a) / 2;
+      const uint32_t mid = a + static_cast<uint32_t>((static_cast<uint64_t>(b) - a + 1) / 2);
       uint32_t n = 0;
       for (int i = tid; i < count; i += kPickRowThreads)
-        n += keys[i] == prefix && idx[i] <= mid;
+        n += keys[i] == prefix && idx[i] >= mid;
       if (static_cast<int>(block_sum(n, red + 12)) >= need) {
-        b = mid;
+        a = mid;
       } else {
-        a = mid + 1;
+        b = mid - 1;
       }
     }
     cut = a;
@@ -810,7 +815,7 @@ SGL_DEVICE void pick_row_block(
   for (int i0 = 0; i0 < count; i0 += kPickRowThreads) {
     const int i = i0 + tid;
     const uint32_t key = i < count ? keys[i] : 0u;
-    const bool take = i < count && (key > prefix || (key == prefix && idx[i] <= cut));
+    const bool take = i < count && (key > prefix || (key == prefix && idx[i] >= cut));
     const unsigned m = __ballot_sync(kFull, take);
     uint32_t base = 0;
     if (lane == 0 && m) base = atomicAdd(written, static_cast<uint32_t>(__popc(m)));

@@ -69,7 +69,7 @@ def qsa_prefill_topk(
     scores: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Each row's 512 best keys as int32 [rows, 512] indices relative to ``row_starts``,
-    unordered, ties to the lower index; rows of at most 512 keys get 0..len-1, then -1.
+    unordered, ties to the higher index; rows of at most 512 keys get 0..len-1, then -1.
     SM100/SM103 only.
 
     ``q``: fp8 e4m3 [rows, >= 4 heads, 128], 16-byte-aligned rows; heads 0-3 are scored.

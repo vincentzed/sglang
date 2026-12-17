@@ -45,7 +45,7 @@ def _packed_prefill_case(
 
 def test_cuda_prefill_topk_is_exact_topk_of_its_scores(monkeypatch):
     """Each row gets the 512 best of the kernel's raw head sums at any split count,
-    ties to the lower key index; sums match fp64; short rows get 0..len-1, then -1."""
+    ties to the higher key index; sums match fp64; short rows get 0..len-1, then -1."""
     from sglang.kernels.ops.attention import qsa_prefill_topk as topk_module
     from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_module
     from sglang.srt.utils.device import is_sm100_supported
@@ -106,7 +106,9 @@ def test_cuda_prefill_topk_is_exact_topk_of_its_scores(monkeypatch):
         cut = torch.topk(row_scores, indexer.block_topk).values[-1]
         above = torch.nonzero(row_scores > cut).flatten()
         ties = torch.nonzero(row_scores == cut).flatten()
-        expect = torch.cat([above, ties[: indexer.block_topk - above.numel()]])
+        expect = torch.cat(
+            [above, ties[ties.numel() - (indexer.block_topk - above.numel()) :]]
+        )
         assert torch.equal(blocks[row].long().sort().values, expect.sort().values), row
         picked = torch.unique(full[row][full[row] >= 0].long() // RATIO)
         assert torch.equal(picked[picked < length], expect.sort().values), row
