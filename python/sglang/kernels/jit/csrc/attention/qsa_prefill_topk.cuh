@@ -1,5 +1,8 @@
 // QSA (Qwen4-Exp) prefill block selection over packed FP8 E4M3 keys: per row, the 512 keys with the largest sum of
 // relu(q . key) over 4 index heads, ties to the lower key index; rows with at most 512 keys get 0..len-1, then -1.
+// `score` alone writes those sums divided by the indexer score scale as request-relative fp32 logits, for a
+// separate top-k (the TileLang relative scorer's contract: rows of at most 512 keys and columns past a row are left
+// unset).
 
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -67,7 +70,7 @@ constexpr int kCollectSmem = kOpBytes + 1024;
 constexpr int kExactSmem = kOpBytes + kExactScratch + 1024;
 static_assert(kWarpRows == 16 && kRows % kExactPickWarps == 0);
 
-enum Mode { kSample, kCollect, kCollectScores, kHist, kCollectLimited };
+enum Mode { kSample, kCollect, kCollectScores, kHist, kCollectLimited, kScore };
 
 struct Params {
   const uint8_t* q;  // fp8 e4m3 [rows, q_heads, 128]
@@ -80,6 +83,7 @@ struct Params {
   float* scores;   // optional [rows, score_width]: raw sums of the collect pass
   int64_t stride_q, score_stride, cand_stride;
   int32_t rows, keys, splits, split_cap, score_width;
+  float score_scale;  // kScore: logits = sum * approximate (1 / score_scale)
 };
 
 struct RowInfo {
@@ -245,7 +249,16 @@ SGL_DEVICE void epilogue(
     }
   }
   tcgen05::fence_before_thread_sync();
-  if constexpr (kMode == kSample) {
+  if constexpr (kMode == kScore) {
+    // TileLang's fast-math scaling (as in qsa_index_score.cuh): the sum times an approximate reciprocal.
+    const float inv_scale = __fdividef(1.f, p.score_scale);
+#pragma unroll
+    for (int r = 0; r < kWarpRows; ++r) {
+      if (pos < __shfl_sync(kFull, act, r) && pos < p.score_width) {
+        p.scores[static_cast<int64_t>(row0 + rbase + r) * p.score_stride + pos] = __uint_as_float(s[r]) * inv_scale;
+      }
+    }
+  } else if constexpr (kMode == kSample) {
 #pragma unroll
     for (int r = 0; r < kWarpRows; ++r) {
       const int act_r = __shfl_sync(kFull, act, r);
@@ -548,6 +561,35 @@ __global__ void __launch_bounds__(kThreads, 1) collect_kernel(const __grid_const
     if (threadIdx.x < kRows && sh.owned[threadIdx.x]) {
       p.work[static_cast<int64_t>(row0 + threadIdx.x) * kWorkStride + kBins + 2 + blockIdx.y] = sh.counts[threadIdx.x];
     }
+    cta_teardown(sh);
+  }
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
+template <bool kUsePDL>
+__global__ void __launch_bounds__(kThreads, 1) score_kernel(const __grid_constant__ Params p) {
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  __shared__ Shared sh;
+  uint8_t* smem = align_smem(smem_raw);
+  device::PDLWaitPrimary<kUsePDL>();
+  RowInfo* info = sh.info;
+  const int row0 = blockIdx.x * kRows;
+  load_rows(p, info, row0, false);
+  const int first = first_segment(info);
+  int seg_start, seg_len;
+  if (next_segment(info, seg_start, seg_len, first)) {
+    cta_setup(p, sh, smem, row0, true);
+    do {
+      __syncthreads();
+      if (threadIdx.x < kRows) {
+        RowInfo& r = info[threadIdx.x];
+        r.act = r.mode && r.start == seg_start ? r.len : 0;
+      }
+      __syncthreads();
+      scan<kScore>(p, sh, smem, nullptr, row0, seg_start, seg_len, blockIdx.y, p.splits);
+      if (threadIdx.x < kRows && info[threadIdx.x].act) info[threadIdx.x].mode = 0;
+      __syncthreads();
+    } while (next_segment(info, seg_start, seg_len, first));
     cta_teardown(sh);
   }
   device::PDLTriggerSecondary<kUsePDL>();
@@ -1044,6 +1086,7 @@ struct QsaPrefillTopk {
         .splits = static_cast<int32_t>(splits),
         .split_cap = static_cast<int32_t>(split_cap),
         .score_width = static_cast<int32_t>(W_.unwrap()),
+        .score_scale = 1.0f,
     };
     const uint32_t tiles = static_cast<uint32_t>((rows + kRows - 1) / kRows);
     const dim3 split_grid(tiles, static_cast<uint32_t>(splits), 2);
@@ -1065,6 +1108,60 @@ struct QsaPrefillTopk {
         device.unwrap(),
         kExactSmem)
         .enable_pdl(kUsePDL)(exact, params);
+  }
+
+  static void score(
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView k,
+      const tvm::ffi::TensorView starts,
+      const tvm::ffi::TensorView ends,
+      const tvm::ffi::TensorView logits,
+      const int64_t splits,
+      const double scale) {
+    using namespace host;
+    using namespace qsa_prefill_topk;
+    auto R_ = SymbolicSize{"rows"};
+    auto HQ_ = SymbolicSize{"q_heads"};
+    auto N_ = SymbolicSize{"keys"};
+    auto W_ = SymbolicSize{"width"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    TensorMatcher({R_, HQ_, kD}).with_dtype<uint8_t>().with_device(device).with_strides({-1, kD, 1}).verify(q);
+    TensorMatcher({N_, kD}).with_dtype<uint8_t>().with_device(device).with_strides({kD, 1}).verify(k);
+    TensorMatcher({R_}).with_dtype<int32_t>().with_device(device).with_strides({1}).verify(starts);
+    TensorMatcher({R_}).with_dtype<int32_t>().with_device(device).with_strides({1}).verify(ends);
+    TensorMatcher({R_, W_}).with_dtype<float>().with_device(device).with_strides({-1, 1}).verify(logits);
+    const int64_t rows = R_.unwrap();
+    RuntimeCheck(HQ_.unwrap() >= kHeads, "q needs at least 4 heads");
+    RuntimeCheck(splits >= 1 && splits <= kMaxSplits, "splits must be in [1, 64]");
+    RuntimeCheck(
+        reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 && q.stride(0) % 16 == 0, "q rows must be 16-byte aligned");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(k.data_ptr()) % 16 == 0, "keys must be 16-byte aligned");
+    if (rows == 0) return;
+    const auto params = Params{
+        .q = static_cast<const uint8_t*>(q.data_ptr()),
+        .k = static_cast<const uint8_t*>(k.data_ptr()),
+        .starts = static_cast<const int32_t*>(starts.data_ptr()),
+        .ends = static_cast<const int32_t*>(ends.data_ptr()),
+        .out = nullptr,
+        .cand = nullptr,
+        .work = nullptr,
+        .scores = static_cast<float*>(logits.data_ptr()),
+        .stride_q = q.stride(0),
+        .score_stride = logits.stride(0),
+        .cand_stride = 0,
+        .rows = static_cast<int32_t>(rows),
+        .keys = static_cast<int32_t>(N_.unwrap()),
+        .splits = static_cast<int32_t>(splits),
+        .split_cap = 0,
+        .score_width = static_cast<int32_t>(W_.unwrap()),
+        .score_scale = static_cast<float>(scale),
+    };
+    const uint32_t tiles = static_cast<uint32_t>((rows + kRows - 1) / kRows);
+    const auto kernel = score_kernel<kUsePDL>;
+    RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kCollectSmem));
+    LaunchKernel(dim3(tiles, static_cast<uint32_t>(splits), 2), kThreads, device.unwrap(), kCollectSmem)
+        .enable_pdl(kUsePDL)(kernel, params);
   }
 };
 
