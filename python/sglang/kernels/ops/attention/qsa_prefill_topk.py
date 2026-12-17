@@ -35,7 +35,10 @@ def _jit_qsa_prefill_topk_module() -> Module:
         "qsa_prefill_topk",
         *args,
         cuda_files=["attention/qsa_prefill_topk.cuh"],
-        cuda_wrappers=[("select", f"QsaPrefillTopk<{args}>::run")],
+        cuda_wrappers=[
+            ("select", f"QsaPrefillTopk<{args}>::run"),
+            ("score", f"QsaPrefillTopk<{args}>::score"),
+        ],
     )
 
 
@@ -88,6 +91,34 @@ def qsa_prefill_topk(
         scores,
     )
     return out
+
+
+def qsa_prefill_scores(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    width: int,
+    scale: float,
+) -> torch.Tensor:
+    """fp32 [rows, width] request-relative logits: column j of a row over 512 keys holds
+    (sum over heads 0-3 of relu(q . k[row_starts + j])) / ``scale``, rounded as the TileLang
+    relative scorer rounds it; rows of at most 512 keys and columns past a row are left unset.
+    Same q / k layout as ``qsa_prefill_topk``. SM100/SM103 only.
+    """
+    rows = q.shape[0]
+    k2 = k.view(torch.uint8).view(k.shape[0], -1)
+    logits = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    _jit_qsa_prefill_topk_module().score(
+        q.view(torch.uint8),
+        k2,
+        row_starts.to(device=q.device, dtype=torch.int32),
+        row_ends.to(device=q.device, dtype=torch.int32),
+        logits,
+        qsa_prefill_topk_splits(rows, k2.shape[0], q.device),
+        float(scale),
+    )
+    return logits
 
 
 def _select(

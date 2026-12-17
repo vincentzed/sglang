@@ -1856,7 +1856,7 @@ class Envs:
     # ===================================================================
     # Top-k kernels
     # ===================================================================
-    # Fused tcgen05 scoring and exact top-512 for QSA (Qwen4-Exp) prefill block selection.
+    # tcgen05 scoring for QSA (Qwen4-Exp) prefill block selection; the top-512 stays gvr_2 / fast_topk.
     SGLANG_ENABLE_QSA_PREFILL_TOPK_CUDA = EnvBool(False)
     SGLANG_OPT_USE_FUSED_HASH_TOPK = EnvBool(True)
     # Opt-in: route DeepSeek-V3 grouped topk through the unified Triton router

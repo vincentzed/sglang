@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Optional, Tuple
 
 import torch
@@ -564,19 +565,6 @@ class QSAIndexer(MultiPlatformOp):
         indices ``[rows, block_topk]`` directly (consumed by block-sparse
         prefill kernels such as FlashInfer ``q_token_kv_block_sparse``).
         """
-        if _use_cuda_prefill_topk(q, compressed_keys, self.block_topk, max_row_keys):
-            from sglang.kernels.ops.attention.qsa_prefill_topk import qsa_prefill_topk
-
-            block_indices = qsa_prefill_topk(q, compressed_keys, row_starts, row_ends)
-            if defer_expansion:
-                return block_indices
-            return expand_qsa_block_indices(
-                block_indices,
-                query_positions,
-                sequence_lengths_for_rows,
-                compress_ratio=self.compress_ratio,
-                token_topk=self.token_topk,
-            )
         rows = q.shape[0]
         output_cols = (
             self.block_topk
@@ -601,6 +589,10 @@ class QSAIndexer(MultiPlatformOp):
         relative_width = ((max_row_keys + 3) // 4) * 4 if relative else 0
         min_scored_len = QSAIndexer.prefill_min_scored_len(self.block_topk)
         use_fast_topk = relative and min_scored_len > 0
+        # The tcgen05 scorer leaves rows of at most 512 keys unset, like TileLang's min_scored_len.
+        cuda_scores = use_fast_topk and _use_cuda_prefill_topk(
+            q, compressed_keys, self.block_topk, max_row_keys
+        )
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows,
             relative_width if relative else compressed_keys.shape[0],
@@ -633,15 +625,29 @@ class QSAIndexer(MultiPlatformOp):
                     chunk_lengths = (row_ends[chunk_slice] - chunk_starts).to(
                         device=q.device, dtype=torch.int32
                     )
-                logits = qsa_mqa_prefill_relative(
-                    q[chunk_slice],
-                    compressed_keys,
-                    chunk_starts,
-                    row_ends[chunk_slice],
-                    relative_width,
-                    None,
-                    min_scored_len if use_fast_topk else 0,
-                )
+                if cuda_scores:
+                    from sglang.kernels.ops.attention.qsa_prefill_topk import (
+                        qsa_prefill_scores,
+                    )
+
+                    logits = qsa_prefill_scores(
+                        q[chunk_slice],
+                        compressed_keys,
+                        chunk_starts,
+                        row_ends[chunk_slice],
+                        relative_width,
+                        math.sqrt(q.shape[-1]),
+                    )
+                else:
+                    logits = qsa_mqa_prefill_relative(
+                        q[chunk_slice],
+                        compressed_keys,
+                        chunk_starts,
+                        row_ends[chunk_slice],
+                        relative_width,
+                        None,
+                        min_scored_len if use_fast_topk else 0,
+                    )
                 block_indices = qsa_fast_topk_zero_start(
                     logits,
                     chunk_lengths,
