@@ -1975,6 +1975,8 @@ class Envs:
     # (non-overlap schedule, no DP attention).
     SGLANG_ENABLE_PP_SPEC = EnvBool(False)
     SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION = EnvBool(False)
+    # SM100 / SM103: the EAGLE/MTP draft reads a private NVFP4 copy of its BF16 lm_head.
+    SGLANG_ENABLE_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     # Capture the per-replay attention-metadata prep (init_forward_metadata_out_graph)
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.
     # Experimental; auto-falls back to eager if the backend's prep is not capturable.

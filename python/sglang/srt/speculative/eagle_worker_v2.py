@@ -499,6 +499,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)
             maybe_share_target_lm_head()
+            self._maybe_quantize_draft_lm_head()
+
+    def _maybe_quantize_draft_lm_head(self):
+        """Give the draft a private NVFP4 lm_head; the target verifies in BF16."""
+        from sglang.srt.speculative.draft_lm_head_nvfp4 import (
+            make_nvfp4_draft_lm_head,
+            nvfp4_draft_lm_head_applies,
+        )
+
+        draft_model = self.draft_runner.model
+        if nvfp4_draft_lm_head_applies(draft_model.lm_head):
+            draft_model.lm_head = make_nvfp4_draft_lm_head(draft_model.lm_head)
 
     def _resolve_shared_embed_and_head(self):
         target_runner = self.target_worker.model_runner
