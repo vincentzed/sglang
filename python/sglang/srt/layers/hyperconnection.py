@@ -392,6 +392,30 @@ class GatedResidual(nn.Module):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
+
+        # Gate and mix both read the normalized input. Start the gate before
+        # enqueuing the mix so the side stream waits only for normalization.
+        stream = self._gate_stream
+        use_gate_stream = (
+            stream is not None
+            and hyper_input.is_cuda
+            and hyper_input.ndim == 2
+            and _gate_stream_rows(hyper_input.shape[0])
+            and hyper_input.dtype == torch.bfloat16
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+        )
+        partials = None
+        if use_gate_stream:
+            from sglang.kernels.ops.elementwise.hc_combine_decode import hc_combine_gate
+
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                partials = hc_combine_gate(
+                    hyper_input_normed, self.block_inject_weight.weight
+                )
+            hyper_input_normed.record_stream(stream)
+
         if _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 
@@ -474,16 +498,6 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
-        stream = self._gate_stream
-        use_gate_stream = (
-            stream is not None
-            and hyper_input.is_cuda
-            and hyper_input.ndim == 2
-            and _gate_stream_rows(hyper_input.shape[0])
-            and hyper_input.dtype == torch.bfloat16
-            and self.block_inject_weight.weight.dtype == torch.bfloat16
-            and not torch.compiler.is_compiling()
-        )
         if (
             self.block_inject_weight is not None
             and self._jit_combine_ok
@@ -508,16 +522,6 @@ class GatedResidual(nn.Module):
                 hyper_input_normed, self.block_inject_weight.weight
             )
             return mixed_input, (hyper_input, hyper_input, _EarlyExactGate(gates))
-        partials = None
-        if use_gate_stream:
-            from sglang.kernels.ops.elementwise.hc_combine_decode import hc_combine_gate
-
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                partials = hc_combine_gate(
-                    hyper_input_normed, self.block_inject_weight.weight
-                )
-            hyper_input_normed.record_stream(stream)
         return mixed_input, (hyper_input, hyper_input_normed, partials)
 
     def combine_and_normalize(
