@@ -159,4 +159,10 @@ Cold-L2 CUDA graph CUPTI measurements on the NVFP4 track. The table shows the la
 
 ## Profile and follow-up
 
-The final serving paths did not change, so the existing profiles apply. NVIDIA’s top five were HC (~23%), NVFP4 MoE (~14.7%), BF16 dense projections (~11%), prefill NVJET (3.42%) and QSA scoring (3.29%). FP8’s were MoE FC1+FC2 (24.55%), HC (~19%), TGV (3.41%), prefill FMHA (3.08%) and MoE activation (2.57%). The separate RadixArk trace had 4.5% idle time, 13.4% in the two NVFP4 BMM kernels and 2.2% in QSA scoring. Next, check whether the M=20 GDN projection outlier persists under repeated autotuning before changing dispatch.
+The final serving paths did not change, so the existing profiles apply. NVIDIA’s top five were HC (~23%), NVFP4 MoE (~14.7%), BF16 dense projections (~11%), prefill NVJET (3.42%) and QSA scoring (3.29%). FP8’s were MoE FC1+FC2 (24.55%), HC (~19%), TGV (3.41%), prefill FMHA (3.08%) and MoE activation (2.57%). The separate RadixArk trace had 4.5% idle time, 13.4% in the two NVFP4 BMM kernels and 2.2% in QSA scoring.
+
+### GDN projection follow-up on B300
+
+Three fresh processes each measured seven BF16 shapes at M=20, 24 and 48 with cold L2 and CUDA graphs. For GDN (N=12352, K=2048), starting at M=20 gave 16.10 µs for FlashInfer cute-dsl in all three runs versus 10.69–10.72 µs for the fastest alternative. At M=24 the same backend already matched the best time of 10.75 µs.
+
+A separate synthetic check called SGLang’s BF16 dispatcher with automatic backend selection and capture mode enabled, tuning M=16 before M=20. At M=20 the dispatcher took 10.848 µs, cuBLAS took 10.880 µs and TGV took 10.720 µs. All three produced identical BF16 values on that input. The two setups differed in both call path and tuning order. The 33% saving did not reproduce through the dispatcher. Keep the existing dispatch unless a serving trace confirms the slow path. These timings measure individual calls only.
