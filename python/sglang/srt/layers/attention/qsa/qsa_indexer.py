@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -89,6 +90,47 @@ def _use_cuda_prefill_topk(
         and compressed_keys.shape[0] > 0
         and block_topk == 512
         and not is_batch_invariant_mode_enabled()
+    )
+
+
+# Diagnostic only (round 8, never merged): dump the prefill selection inputs of every call
+# the #55099 dispatch would take, to compare both selectors offline on real activations.
+_QSA_DIAG_DIR = os.environ.get("SGLANG_QSA_DIAG_DIR", "")
+_QSA_DIAG_MAX = int(os.environ.get("SGLANG_QSA_DIAG_MAX", "400"))
+_qsa_diag_count = [0]
+
+
+def _qsa_diag_dump(layer_id, q, compressed_keys, row_starts, row_ends, max_row_keys,
+                   query_positions, sequence_lengths_for_rows):
+    if (
+        not _QSA_DIAG_DIR
+        or _qsa_diag_count[0] >= _QSA_DIAG_MAX
+        or max_row_keys is None
+        or not q.is_cuda
+        or torch.cuda.is_current_stream_capturing()
+        or compressed_keys.shape[0] == 0
+        or q.shape[0] * max_row_keys < _QSA_PREFILL_TOPK_MIN_SCORES
+    ):
+        return
+    i = _qsa_diag_count[0]
+    _qsa_diag_count[0] += 1
+    u8 = lambda t: t.contiguous().view(torch.uint8).cpu()  # noqa: E731
+    torch.save(
+        {
+            "layer_id": int(layer_id),
+            "q_dtype": str(q.dtype),
+            "k_dtype": str(compressed_keys.dtype),
+            "q": u8(q) if q.dtype == torch.float8_e4m3fn else q.cpu(),
+            "q_shape": tuple(q.shape),
+            "k": u8(compressed_keys) if compressed_keys.dtype == torch.float8_e4m3fn else compressed_keys.cpu(),
+            "k_shape": tuple(compressed_keys.shape),
+            "row_starts": row_starts.cpu(),
+            "row_ends": row_ends.cpu(),
+            "max_row_keys": int(max_row_keys),
+            "query_positions": query_positions.cpu(),
+            "sequence_lengths": sequence_lengths_for_rows.cpu(),
+        },
+        os.path.join(_QSA_DIAG_DIR, f"{os.getpid()}_{i:05d}_L{int(layer_id)}.pt"),
     )
 
 
@@ -564,6 +606,11 @@ class QSAIndexer(MultiPlatformOp):
         indices ``[rows, block_topk]`` directly (consumed by block-sparse
         prefill kernels such as FlashInfer ``q_token_kv_block_sparse``).
         """
+        if _QSA_DIAG_DIR:
+            _qsa_diag_dump(
+                getattr(self, "layer_id", -1), q, compressed_keys, row_starts, row_ends,
+                max_row_keys, query_positions, sequence_lengths_for_rows,
+            )
         if _use_cuda_prefill_topk(q, compressed_keys, self.block_topk, max_row_keys):
             from sglang.kernels.ops.attention.qsa_prefill_topk import qsa_prefill_topk
 
