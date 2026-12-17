@@ -105,6 +105,8 @@ def _qsa_diag_dump(layer_id, q, compressed_keys, row_starts, row_ends, max_row_k
     if (
         not _QSA_DIAG_DIR
         or _qsa_diag_count[0] >= _QSA_DIAG_MAX
+        # Armed by the capture script after engine start, so warmup and graph capture are not dumped.
+        or not os.path.exists(os.path.join(_QSA_DIAG_DIR, "ARMED"))
         or max_row_keys is None
         or not q.is_cuda
         or torch.cuda.is_current_stream_capturing()
