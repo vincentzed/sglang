@@ -205,7 +205,9 @@ def test_graphs_stay_off_when_auto_resolves_to_sdpa(monkeypatch) -> None:
     monkeypatch.setattr("sglang.srt.models.kimi_k3_vl._is_fa4_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (9, 0))
     assert not runner.enabled
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 3))
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda device=None: (10, 3)
+    )
     assert runner.enabled
 
 
