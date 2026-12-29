@@ -1,4 +1,4 @@
-"""CPU unit tests for which ranks join the DeepGEMM layout budget reduction."""
+"""CPU unit tests for DeepGEMM layout budget participation and deterministic pinning."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -10,6 +10,8 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
@@ -18,6 +20,7 @@ from sglang.srt.configs.model_execution import (
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.moe_runner import deep_gemm as deep_gemm_runner
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import initialize_moe_config
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
@@ -51,6 +54,7 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
         speculative_moe_runner_backend=None,
         target_quantization=None,
         draft_quantization=None,
+        enable_deterministic_inference=False,
     ):
         """Record WORLD reductions and draft budgets across target capture, optional
         draft capture, and final refresh; the DFlash draft inherits target MoE choices.
@@ -73,6 +77,7 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
                     speculative_algorithm="DFLASH",
                     speculative_moe_runner_backend=speculative_moe_runner_backend,
                     speculative_moe_a2a_backend=None,
+                    enable_deterministic_inference=enable_deterministic_inference,
                 )
             )
             initialize_moe_config()
@@ -202,6 +207,98 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
         self.assertEqual(
             budget_seen_by_draft, [int(_FREE_AFTER_TARGET_CAPTURE_GB * (1 << 30))]
         )
+
+    def _layout_inputs(self):
+        config = MoeRunnerConfig(
+            num_experts=128,
+            num_local_experts=128,
+            hidden_size=2048,
+            intermediate_size_per_partition=768,
+            top_k=4,
+            activation="silu",
+            is_gated=True,
+            inplace=False,
+        )
+        quant_info = deep_gemm_runner.DeepGemmMoeQuantInfo(
+            w13_weight=torch.empty((1, 1536, 1), dtype=torch.float8_e4m3fn),
+            w2_weight=torch.empty((1, 2048, 1), dtype=torch.float8_e4m3fn),
+            use_fp8=True,
+            block_shape=[128, 128],
+        )
+        hidden_states = torch.empty((128, 2048), device="meta")
+        return config, quant_info, hidden_states
+
+    def test_deterministic_mode_skips_world_reductions_and_pins_auto_to_compact(self):
+        per_stage = [
+            self._world_reductions(
+                owns_draft=owns_draft,
+                moe_runner_backend="deep_gemm",
+                enable_deterministic_inference=True,
+            )
+            for owns_draft in (False, True)
+        ]
+        self.assertEqual(per_stage, [(0, []), (0, [None])])
+
+        config, quant_info, hidden_states = self._layout_inputs()
+        for budget_bytes in (None, 1 << 40):
+            with (
+                get_context().override_server_args(
+                    enable_deterministic_inference=True,
+                    moe_a2a_backend="none",
+                ),
+                envs.SGLANG_DEEPGEMM_STANDARD_LAYOUT.override("auto"),
+                envs.SGLANG_OPT_DG_COMPACT_EAGER.override(False),
+                mock.patch.object(
+                    deep_gemm_runner,
+                    "_masked_standard_layout_memory_budget_bytes",
+                    budget_bytes,
+                ),
+                mock.patch.object(
+                    deep_gemm_runner,
+                    "_masked_standard_layout_budget_is_all_rank",
+                    budget_bytes is not None,
+                ),
+                mock.patch.object(
+                    torch.cuda,
+                    "mem_get_info",
+                    side_effect=AssertionError("must not query free GPU memory"),
+                ),
+            ):
+                initialize_moe_config()
+                self.assertIs(
+                    deep_gemm_runner.rank_uniform_masked_layout_choice(
+                        config, quant_info, hidden_states.shape[0], 2048
+                    ),
+                    False,
+                )
+                self.assertIs(
+                    deep_gemm_runner._should_use_masked_standard_layout(
+                        config, quant_info, hidden_states
+                    ),
+                    False,
+                )
+
+    def test_deterministic_mode_keeps_explicit_layout_override_and_validation(self):
+        config, quant_info, hidden_states = self._layout_inputs()
+        with (
+            get_context().override_server_args(
+                enable_deterministic_inference=True,
+                moe_a2a_backend="none",
+            ),
+            envs.SGLANG_OPT_DG_COMPACT_EAGER.override(False),
+        ):
+            initialize_moe_config()
+            with envs.SGLANG_DEEPGEMM_STANDARD_LAYOUT.override("masked"):
+                self.assertTrue(
+                    deep_gemm_runner._should_use_masked_standard_layout(
+                        config, quant_info, hidden_states
+                    )
+                )
+            with envs.SGLANG_DEEPGEMM_STANDARD_LAYOUT.override("invalid"):
+                with self.assertRaises(ValueError):
+                    deep_gemm_runner._should_use_masked_standard_layout(
+                        config, quant_info, hidden_states
+                    )
 
 
 if __name__ == "__main__":

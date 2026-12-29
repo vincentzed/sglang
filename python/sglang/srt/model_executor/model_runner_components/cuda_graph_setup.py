@@ -303,6 +303,7 @@ def refresh_deep_gemm_layout_memory_budget(
     if (
         model_runner.device != "cuda"
         or envs.SGLANG_DEEPGEMM_STANDARD_LAYOUT.get().lower() != "auto"
+        or get_exec().deterministic.enable_deterministic_inference
     ):
         return
 

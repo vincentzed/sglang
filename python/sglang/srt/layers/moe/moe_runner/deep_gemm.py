@@ -34,6 +34,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
 from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_a2a_backend
 from sglang.srt.layers.offloader import forbid_copy_engine_usage
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_flags,
     get_parallel,
@@ -274,6 +275,12 @@ def _masked_standard_layout_choice(
         )
     if mode != "auto":
         return mode == "masked"
+    if (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    ):
+        # Masked and compact differ in activation rounding; avoid free-memory-dependent switching.
+        return False
     if (
         quant_info.is_fp4_experts
         and runner_config.num_local_experts is not None
