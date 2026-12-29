@@ -1214,7 +1214,7 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
 
-        for mode in ("gdn_circular", "gdn_fold", "kda_fold"):
+        for mode in ("gdn_circular", "kda_fold"):
             with self.subTest(mode=mode):
                 storage, _, _ = _build(
                     state=True,
@@ -1230,7 +1230,6 @@ class TestDeclaredParts(CustomTestCase):
                 a, req = storage.allocator, storage.requests
                 pool = a.get_kvcache()
                 a.state.bind_routes(pool.layer_router)
-                a.state.pool.replayssm_spec_fold = mode != "gdn_circular"
                 slots = a.alloc_state_slots(8)
                 a.state_slots.free(slots[:4])
                 a.mamba_allocator.flush_for_allocation()
@@ -1304,15 +1303,13 @@ class TestDeclaredParts(CustomTestCase):
                     outputs.append(
                         (kw["state_batch_indices"], kw["mamba_track_indices"])
                     )
-                    if mode in ring_keyword:
-                        ring_rows.append(kw[ring_keyword[mode]])
+                    ring_rows.append(kw[ring_keyword[mode]])
 
                 def scatter(*args, **kwargs):
                     conv_destinations.append(args[2])
 
                 target = {
                     "gdn_circular": "gdn_replayssm_spec_decode.commit_gdn_replayssm_circular",
-                    "gdn_fold": "gdn_replayssm_spec_fold.commit_gdn_replayssm_fold_after_verify",
                     "kda_fold": "kda_replayssm_spec_decode.commit_kda_replayssm_after_verify",
                 }[mode]
                 with (
@@ -1337,11 +1334,8 @@ class TestDeclaredParts(CustomTestCase):
                         prepared_step_indices=(torch.tensor([1]), torch.tensor([0])),
                     )
                 self.assertEqual(len(outputs), 1)
-                if mode in ring_keyword:
-                    # The ring rows the forward resolved, not the table's.
-                    torch.testing.assert_close(
-                        ring_rows[0], resolved, check_dtype=False
-                    )
+                # The ring rows the forward resolved, not the table's.
+                torch.testing.assert_close(ring_rows[0], resolved, check_dtype=False)
                 torch.testing.assert_close(
                     outputs[0][0], physical_active, check_dtype=False
                 )

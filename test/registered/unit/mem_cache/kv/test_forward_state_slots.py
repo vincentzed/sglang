@@ -343,8 +343,7 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
         )
 
     def test_replayssm_spec_commit(self):
-        """`commit_mamba_states_after_verify`'s ReplaySSM branches: circular, fold
-        and KDA fold."""
+        """Circular GDN and KDA fold commits use the resolved state slots."""
         accept_lens = torch.tensor([2, 1])
         accept_index = torch.tensor([[0, 1], [2, -1]])
         ring = torch.zeros((1, 8, 4, 2))
@@ -367,16 +366,6 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                 ),
                 "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode."
                 "commit_gdn_replayssm_circular",
-            ),
-            "fold": (
-                dict(
-                    replayssm_spec_fold=True,
-                    replayssm_is_kda=False,
-                    replayssm_is_mamba2=False,
-                    verify_scratch_by_request_unit=False,
-                ),
-                "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_fold."
-                "commit_gdn_replayssm_fold_after_verify",
             ),
             "kda": (
                 dict(
@@ -989,12 +978,6 @@ class TestVerifyScratchSource(CustomTestCase):
                 + "gdn_replayssm_spec_decode.GDNReplaySSMDispatcher.commit_after_verify",
                 "replay_indices",
             ),
-            "fold": (
-                dict(replayssm_spec_fold=True, replayssm_is_kda=False),
-                kernels
-                + "gdn_replayssm_spec_fold.commit_gdn_replayssm_fold_after_verify",
-                None,
-            ),
             "kda": (
                 dict(replayssm_spec_fold=True, replayssm_is_kda=True),
                 kernels + "kda_replayssm_spec_decode.commit_kda_replayssm_after_verify",
@@ -1019,8 +1002,7 @@ class TestVerifyScratchSource(CustomTestCase):
                 self.assertEqual(
                     kwargs["src_indices_raw"].tolist(), [7, 4, _PADDING_UNIT]
                 )
-                if ring_keyword is not None:
-                    self.assertEqual(kwargs[ring_keyword].tolist(), [7, 4, -1])
+                self.assertEqual(kwargs[ring_keyword].tolist(), [7, 4, -1])
 
     def test_direct_replayssm_commit(self):
         kernels = "sglang.kernels.ops.attention.linear."

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GDN ReplaySSM fold-every-commit: replay the ring-written raw inputs of the
-accepted draft prefix into the fp32 checkpoint on commit (replaces the
-per-draft ``intermediate_ssm`` snapshots).
+"""Fold GDN ReplaySSM ring entries into the checkpoint.
 
 The fold is a BITWISE CLONE of ``fused_sigmoid_gating_delta_rule_update_kernel``'s
 GDN branch (same tile, division-form L2 norm, op order). Do NOT reorder into
@@ -230,56 +228,3 @@ def commit_gdn_replayssm_fold_all_layers(
         num_warps=1,
         num_stages=3,
     )
-
-
-def commit_gdn_replayssm_fold_after_verify(
-    *,
-    spec_state,  # MambaPool.SpeculativeState (all layers)
-    state_batch_indices: torch.Tensor,  # [B] per-req mamba slot
-    accept_lens: torch.Tensor,  # [B] int, incl. the bonus token
-    last_correct_step_indices: torch.Tensor,  # [B] conv rollback target step
-    mamba_track_indices: torch.Tensor | None = None,
-    mamba_steps_to_track: torch.Tensor | None = None,
-    src_indices_raw: torch.Tensor | None = None,
-    null_block_id: int = -1,
-) -> None:
-    """Fold each layer's accepted window into ``temporal``, then do the usual
-    conv accept-rollback (+ the track-slot conv scatter under extra_buffer)."""
-    from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
-        fused_conv_window_scatter_with_mask,
-    )
-
-    max_cache_len = spec_state.replayssm_rawv.shape[-2]
-    num_k_heads = spec_state.replayssm_rawk.shape[2]
-    commit_gdn_replayssm_fold_all_layers(
-        checkpoint_state=spec_state.temporal,
-        rawv_cache=spec_state.replayssm_rawv,
-        rawk_cache=spec_state.replayssm_rawk,
-        g_cache=spec_state.replayssm_g,
-        beta_cache=spec_state.replayssm_beta,
-        ssm_state_indices=state_batch_indices,
-        accept_lens=accept_lens,
-        max_cache_len=max_cache_len,
-        num_k_heads=num_k_heads,
-        mamba_track_indices=mamba_track_indices,
-        mamba_steps_to_track=mamba_steps_to_track,
-        null_block_id=null_block_id,
-    )
-    for conv_states, interm_conv in zip(
-        spec_state.conv, spec_state.intermediate_conv_window
-    ):
-        fused_conv_window_scatter_with_mask(
-            conv_states,
-            interm_conv,
-            state_batch_indices,
-            last_correct_step_indices,
-            src_indices_raw,
-        )
-        if mamba_track_indices is not None and mamba_steps_to_track is not None:
-            fused_conv_window_scatter_with_mask(
-                conv_states,
-                interm_conv,
-                mamba_track_indices,
-                mamba_steps_to_track,
-                src_indices_raw,
-            )

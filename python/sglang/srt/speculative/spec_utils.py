@@ -1320,39 +1320,6 @@ def commit_mamba_states_after_verify(
         )
         return
 
-    # Fold-every-commit: replay the accepted prefix from the ring into
-    # `temporal`; the same fold stores the interval-crossing state to the
-    # track slot, so no SSM scatter or force-flush is needed here.
-    if (
-        mamba_pool is not None
-        and mamba_pool.replayssm_spec_fold
-        and not mamba_pool.replayssm_is_kda
-    ):
-        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_fold import (
-            commit_gdn_replayssm_fold_after_verify,
-        )
-
-        spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
-        commit_gdn_replayssm_fold_after_verify(
-            spec_state=spec_state,
-            state_batch_indices=replay_state_indices,
-            accept_lens=accept_lens,
-            last_correct_step_indices=last_correct_step_indices,
-            mamba_track_indices=replay_track_indices,
-            mamba_steps_to_track=mamba_steps_to_track,
-            src_indices_raw=src_indices_raw,
-            null_block_id=-1,
-        )
-        commit_ple_states_after_verify(
-            model_runner.token_to_kv_pool.layer_router,
-            replay_state_indices,
-            last_correct_step_indices,
-            replay_track_indices,
-            mamba_steps_to_track,
-            ple_src_indices_raw,
-        )
-        return
-
     # Circular ReplaySSM (GDN, topk <= 1): the ring owns the SSM state.
     if (
         mamba_pool is not None

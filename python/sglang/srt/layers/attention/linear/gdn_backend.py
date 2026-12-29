@@ -1259,50 +1259,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
         metadata = self.forward_metadata
         mamba_pool = self.state_pool
         mamba_cache = mamba_pool.mamba_cache
-        is_gdn_replayssm = not mamba_pool.replayssm_is_kda
-        use_replayssm_fold = (
-            mamba_cache.replayssm_rawv is not None
-            and mamba_pool.replayssm_spec_fold
-            and is_gdn_replayssm
-        )
         use_replayssm_spec = (
             mamba_cache.replayssm_d is not None
             and mamba_pool.replayssm_cache_base is not None
-            and is_gdn_replayssm
+            and not mamba_pool.replayssm_is_kda
         )
-        self._use_strided_target_verify_qkv = self._target_verify_supports_strided_qkv(
-            retrieve_parent_token=metadata.retrieve_parent_token,
-            use_replayssm_fold=use_replayssm_fold,
-            use_replayssm_spec=use_replayssm_spec,
-            ssm_dtype=mamba_cache.temporal.dtype,
-            draft_token_num=forward_batch.spec_info.draft_token_num,
-        )
-
-    def _replayssm_fold_uses_cutedsl(
-        self, ssm_dtype: torch.dtype, draft_token_num: int
-    ) -> bool:
-        return (
-            self.kernel_dispatcher.verify_kernel_is_flashinfer
-            and ssm_dtype == torch.bfloat16
-            and draft_token_num >= 3
-        )
-
-    def _target_verify_supports_strided_qkv(
-        self,
-        *,
-        retrieve_parent_token: Optional[torch.Tensor],
-        use_replayssm_fold: bool,
-        use_replayssm_spec: bool,
-        ssm_dtype: torch.dtype,
-        draft_token_num: int,
-    ) -> bool:
-        # ReplaySSM Triton routes accept strides; the CuTeDSL fold does not.
-        if use_replayssm_fold:
-            return not self._replayssm_fold_uses_cutedsl(ssm_dtype, draft_token_num)
-        if use_replayssm_spec:
-            return True
-        return self.kernel_dispatcher.target_verify_supports_strided_qkv(
-            retrieve_parent_token
+        self._use_strided_target_verify_qkv = (
+            use_replayssm_spec
+            or self.kernel_dispatcher.target_verify_supports_strided_qkv(
+                metadata.retrieve_parent_token
+            )
         )
 
     def forward_decode(
@@ -1908,11 +1874,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
             k_tuple_cache = mamba_cache_params.intermediate_ssm_k
             g_tuple_cache = mamba_cache_params.intermediate_ssm_g
             mamba_pool = self.state_pool
-            use_replayssm_fold = (
-                mamba_cache_params.replayssm_rawv is not None
-                and mamba_pool.replayssm_spec_fold
-                and not mamba_pool.replayssm_is_kda
-            )
             use_replayssm_spec = (
                 mamba_cache_params.replayssm_d is not None
                 and mamba_pool.replayssm_cache_base is not None
@@ -1981,24 +1942,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         if is_target_verify:
             query, key, value = self._split_eager_qkv(layer, mixed_qkv)
-            # ReplaySSM verify protocols: fold-every-commit (ring-write during
-            # verify, fold on commit), circular ring, or the snapshotting
-            # fallback when neither ring is allocated.
-            if use_replayssm_fold:
-                core_attn_out = self._replayssm_fold_target_verify(
-                    layer=layer,
-                    query=query,
-                    key=key,
-                    value=value,
-                    a=a,
-                    b=b,
-                    layer_cache=mamba_cache_params,
-                    ssm_states=ssm_states,
-                    cache_indices=cache_indices,
-                    query_start_loc=query_start_loc,
-                    retrieve_parent_token=retrieve_parent_token,
-                )
-            elif use_replayssm_spec:
+            if use_replayssm_spec:
                 core_attn_out = self._replayssm_target_verify(
                     layer=layer,
                     query=query,
@@ -2241,86 +2185,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
             use_qk_l2norm_in_kernel=not qk_normalized,
         )
         return output
-
-    def _replayssm_fold_target_verify(
-        self,
-        *,
-        layer: RadixLinearAttention,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        a: torch.Tensor,
-        b: torch.Tensor,
-        layer_cache: "MambaPool.SpeculativeState",
-        ssm_states: torch.Tensor,
-        cache_indices: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        retrieve_parent_token: Optional[torch.Tensor],
-    ) -> torch.Tensor:
-        """Ring-writing verify; the commit fold replays the accepted prefix
-        into ``temporal``. Uses the vendored CuTe DSL MTP kernel when the
-        dispatcher selected the FlashInfer bf16-state verify, else the Triton
-        recurrent kernel (both store the same raw window)."""
-        from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
-            fused_sigmoid_gating_delta_rule_update,
-        )
-
-        assert retrieve_parent_token is None, (
-            "ReplaySSM fold-every-commit supports a linear draft chain only "
-            "(topk <= 1); EAGLE tree verify must use the recurrent verify."
-        )
-        seq_len = query.shape[1]
-        batch_size = query_start_loc.shape[0] - 1
-        draft_token_num = seq_len // batch_size
-        if self._replayssm_fold_uses_cutedsl(ssm_states.dtype, draft_token_num):
-            from sglang.kernels.ops.attention.cutedsl_gdn_mtp_ring import (
-                gated_delta_rule_mtp,
-            )
-
-            num_v_heads = value.shape[2]
-            head_v_dim = value.shape[3]
-            out = gated_delta_rule_mtp(
-                A_log=layer.A_log.detach(),
-                a=a.view(batch_size, draft_token_num, num_v_heads),
-                dt_bias=layer.dt_bias.detach(),
-                q=query.view(batch_size, draft_token_num, *query.shape[2:]),
-                k=key.view(batch_size, draft_token_num, *key.shape[2:]),
-                v=value.view(batch_size, draft_token_num, num_v_heads, head_v_dim),
-                b=b.view(batch_size, draft_token_num, num_v_heads),
-                initial_state_source=ssm_states,
-                initial_state_indices=cache_indices,
-                use_qk_l2norm_in_kernel=True,
-                disable_state_update=True,
-                cache_ring=True,
-                replayssm_rawv=layer_cache.replayssm_rawv,
-                replayssm_rawk=layer_cache.replayssm_rawk,
-                replayssm_g=layer_cache.replayssm_g,
-                replayssm_beta=layer_cache.replayssm_beta,
-            )
-            return out.view(1, seq_len, num_v_heads, head_v_dim)
-        return fused_sigmoid_gating_delta_rule_update(
-            A_log=layer.A_log,
-            dt_bias=layer.dt_bias,
-            q=query,
-            k=key,
-            v=value,
-            a=a,
-            b=b,
-            initial_state_source=ssm_states,
-            initial_state_indices=cache_indices,
-            cu_seqlens=query_start_loc,
-            use_qk_l2norm_in_kernel=True,
-            softplus_beta=1.0,
-            softplus_threshold=20.0,
-            is_kda=False,
-            disable_state_update=True,
-            cache_ring=True,
-            round_beta_to_input_dtype=self._round_beta_to_input_dtype,
-            replayssm_rawv=layer_cache.replayssm_rawv,
-            replayssm_rawk=layer_cache.replayssm_rawk,
-            replayssm_g=layer_cache.replayssm_g,
-            replayssm_beta=layer_cache.replayssm_beta,
-        )
 
     def _replayssm_target_verify_cuda(
         self,
